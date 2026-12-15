@@ -14,7 +14,7 @@ final class FrameSync {
 
     let sync: SyncCoordinator
     let nearby: NearbySync
-    let cloud: ICloudDriveSync
+    let cloud: any PhotoSyncTransport
     private let link: InvitationLink
     private(set) var receipt: Receipt?
     private(set) var sendingNearby = false
@@ -23,7 +23,7 @@ final class FrameSync {
     init(
         library: LibraryStore, player: SlideshowController,
         adapter: any NearbyLinkAdapting = MultipeerNearbyLinkAdapter(displayName: UIDevice.current.name),
-        cloud: ICloudDriveSync = ICloudDriveSync()
+        cloud: any PhotoSyncTransport = ICloudDriveSync()
     ) {
         link = InvitationLink(base: adapter)
         nearby = NearbySync(linkAdapter: link)
