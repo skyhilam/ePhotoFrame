@@ -1,0 +1,14 @@
+# Build & Xcode artifacts
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+.swiftpm/
+
+# macOS
+.DS_Store
+*.swp
+*~

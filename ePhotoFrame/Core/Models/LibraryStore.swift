@@ -1,0 +1,402 @@
+import Foundation
+import Observation
+import PhotosUI
+import SwiftUI
+
+/// 匯入原相時的原始資料包裝。
+public struct ImportedPhotoInput: Sendable {
+    public let data: Data
+    public let preferredExtension: String?
+
+    public init(data: Data, preferredExtension: String? = nil) {
+        self.data = data
+        self.preferredExtension = preferredExtension
+    }
+}
+
+public enum LibraryStoreError: LocalizedError, Equatable, Sendable {
+    case noValidImages
+    case photoNotFound(UUID)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noValidImages:
+            return "未有可匯入的有效相片。"
+        case .photoNotFound:
+            return "找不到指定的相片。"
+        }
+    }
+}
+
+private struct LibrarySnapshot: Equatable, Sendable {
+    let photos: [Photo]
+    let selectedPhotoID: UUID?
+    let aiSettings: AISettings
+}
+
+/// 管理相片庫狀態、逐張／批量 AI 設定、復原／重做及本機落盤。
+@MainActor
+@Observable
+public final class LibraryStore {
+    public static let maxUndoHistory = 50
+
+    public private(set) var photos: [Photo]
+    public private(set) var selectedPhotoID: UUID?
+    public private(set) var aiSettings: AISettings
+    public private(set) var storageError: String?
+
+    public let storage: any PhotoStoring
+
+    private var undoStack: [LibrarySnapshot] = []
+    private var redoStack: [LibrarySnapshot] = []
+
+    public init(storage: any PhotoStoring = PhotoStorage()) {
+        self.storage = storage
+        let loadResult = storage.load()
+        self.photos = loadResult.manifest.photos
+        self.aiSettings = loadResult.manifest.aiSettings
+        self.storageError = loadResult.recoveryError
+
+        if let savedID = loadResult.manifest.selectedPhotoID,
+           loadResult.manifest.photos.contains(where: { $0.id == savedID }) {
+            self.selectedPhotoID = savedID
+        } else {
+            self.selectedPhotoID = loadResult.manifest.photos.first?.id
+        }
+
+        // 啟動時只於正常載入後清理舊 session 遺留的孤立檔案；損毀復原時保留既有相片檔以便人工檢查。
+        if loadResult.recoveryError == nil {
+            cleanupOrphanedStorageFiles()
+        }
+    }
+
+    public var selectedPhoto: Photo? {
+        guard let selectedPhotoID else { return nil }
+        return photos.first { $0.id == selectedPhotoID }
+    }
+
+    public var selectedIndex: Int? {
+        guard let selectedPhotoID else { return nil }
+        return photos.firstIndex { $0.id == selectedPhotoID }
+    }
+
+    public var canUndo: Bool {
+        !undoStack.isEmpty
+    }
+
+    public var canRedo: Bool {
+        !redoStack.isEmpty
+    }
+
+    public var undoCount: Int {
+        undoStack.count
+    }
+
+    public var redoCount: Int {
+        redoStack.count
+    }
+
+    public func clearStorageError() {
+        storageError = nil
+    }
+
+    // MARK: - 匯入與移除
+
+    @discardableResult
+    public func add(pickerItems: [PhotosPickerItem]) async throws -> [Photo] {
+        var inputs: [ImportedPhotoInput] = []
+        inputs.reserveCapacity(pickerItems.count)
+
+        for item in pickerItems {
+            if let data = try await item.loadTransferable(type: Data.self), !data.isEmpty {
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension
+                inputs.append(ImportedPhotoInput(data: data, preferredExtension: ext))
+            }
+        }
+
+        guard !inputs.isEmpty else {
+            throw LibraryStoreError.noValidImages
+        }
+        return try add(images: inputs)
+    }
+
+    @discardableResult
+    public func add(imageDataList: [Data]) throws -> [Photo] {
+        let inputs = imageDataList.map { ImportedPhotoInput(data: $0) }
+        return try add(images: inputs)
+    }
+
+    @discardableResult
+    public func add(images: [ImportedPhotoInput]) throws -> [Photo] {
+        guard !images.isEmpty else {
+            throw LibraryStoreError.noValidImages
+        }
+
+        var newlyCreated: [Photo] = []
+        newlyCreated.reserveCapacity(images.count)
+
+        for input in images {
+            let photoID = UUID()
+            let originalFilename = try storage.saveOriginal(
+                data: input.data,
+                preferredExtension: input.preferredExtension,
+                id: photoID
+            )
+            let photo = Photo(
+                id: photoID,
+                createdAt: Date(),
+                originalFilename: originalFilename,
+                processedFilename: nil,
+                processedFingerprint: nil,
+                options: aiSettings.batchOptions,
+                isCustomized: false
+            )
+            newlyCreated.append(photo)
+        }
+
+        recordUndoSnapshot()
+        photos.append(contentsOf: newlyCreated)
+        if selectedPhotoID == nil || !photos.contains(where: { $0.id == selectedPhotoID }) {
+            selectedPhotoID = newlyCreated.first?.id ?? photos.first?.id
+        }
+        persistAndCleanup()
+        return newlyCreated
+    }
+
+    public func remove(id: UUID) {
+        guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
+
+        recordUndoSnapshot()
+        photos.remove(at: index)
+
+        if selectedPhotoID == id {
+            if photos.isEmpty {
+                selectedPhotoID = nil
+            } else {
+                let clampedIndex = min(index, photos.count - 1)
+                selectedPhotoID = photos[clampedIndex].id
+            }
+        }
+
+        persistAndCleanup()
+    }
+
+    public func removeSelected() {
+        guard let selectedPhotoID else { return }
+        remove(id: selectedPhotoID)
+    }
+
+    // MARK: - 選取瀏覽
+
+    public func select(id: UUID?) {
+        guard let id else {
+            if selectedPhotoID != nil {
+                selectedPhotoID = nil
+                persistOnly()
+            }
+            return
+        }
+        guard photos.contains(where: { $0.id == id }) else { return }
+        if selectedPhotoID != id {
+            selectedPhotoID = id
+            persistOnly()
+        }
+    }
+
+    public func select(at index: Int) {
+        guard !photos.isEmpty else {
+            select(id: nil)
+            return
+        }
+        let clamped = min(max(0, index), photos.count - 1)
+        select(id: photos[clamped].id)
+    }
+
+    public func selectNext() {
+        guard !photos.isEmpty else { return }
+        let current = selectedIndex ?? 0
+        let nextIndex = (current + 1) % photos.count
+        select(id: photos[nextIndex].id)
+    }
+
+    public func selectPrevious() {
+        guard !photos.isEmpty else { return }
+        let current = selectedIndex ?? 0
+        let prevIndex = (current - 1 + photos.count) % photos.count
+        select(id: photos[prevIndex].id)
+    }
+
+    // MARK: - AI 開關設定
+
+    public func setOption(photo id: UUID, option: EnhancementOptionKind, value: Bool) {
+        guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
+
+        var updated = photos[index]
+        updated.options[option] = value
+        updated.isCustomized = true
+
+        guard updated != photos[index] else { return }
+        recordUndoSnapshot()
+        photos[index] = updated
+        persistAndCleanup()
+    }
+
+    /// 批量套用單項修圖設定。預設只套用至未個別設定的相片，並回傳被略過的已個別設定相片數。
+    @discardableResult
+    public func applyToAll(
+        _ option: EnhancementOptionKind,
+        value: Bool,
+        overrideCustomized: Bool = false
+    ) -> Int {
+        var skippedCount = 0
+        var updatedPhotos = photos
+        var anyPhotoChanged = false
+
+        for index in updatedPhotos.indices {
+            if updatedPhotos[index].isCustomized && !overrideCustomized {
+                skippedCount += 1
+                continue
+            }
+            if updatedPhotos[index].options[option] != value {
+                updatedPhotos[index].options[option] = value
+                anyPhotoChanged = true
+            }
+        }
+
+        var updatedSettings = aiSettings
+        let batchChanged = updatedSettings.batchOptions[option] != value
+        updatedSettings.batchOptions[option] = value
+
+        if anyPhotoChanged || batchChanged {
+            recordUndoSnapshot()
+            photos = updatedPhotos
+            aiSettings = updatedSettings
+            persistAndCleanup()
+        }
+
+        return skippedCount
+    }
+
+    public func setMaster(_ enabled: Bool) {
+        guard aiSettings.masterEnabled != enabled else { return }
+        recordUndoSnapshot()
+        aiSettings.masterEnabled = enabled
+        persistOnly()
+    }
+
+    // MARK: - AI 處理版本寫回
+
+    public func attachProcessedResult(
+        photoID: UUID,
+        processedFilename: String,
+        fingerprint: String
+    ) {
+        guard let index = photos.firstIndex(where: { $0.id == photoID }) else { return }
+        photos[index].processedFilename = processedFilename
+        photos[index].processedFingerprint = fingerprint
+        persistAndCleanup()
+    }
+
+    // MARK: - 復原／重做
+
+    public func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        let current = currentSnapshot()
+        redoStack.append(current)
+        if redoStack.count > Self.maxUndoHistory {
+            redoStack.removeFirst(redoStack.count - Self.maxUndoHistory)
+        }
+        applySnapshot(previous)
+        persistAndCleanup()
+    }
+
+    public func redo() {
+        guard let next = redoStack.popLast() else { return }
+        let current = currentSnapshot()
+        undoStack.append(current)
+        if undoStack.count > Self.maxUndoHistory {
+            undoStack.removeFirst(undoStack.count - Self.maxUndoHistory)
+        }
+        applySnapshot(next)
+        persistAndCleanup()
+    }
+
+    // MARK: - 輔助方法
+
+    public func referencedFilenames() -> (originals: Set<String>, processed: Set<String>) {
+        var originals: Set<String> = []
+        var processed: Set<String> = []
+
+        func collect(from photoList: [Photo]) {
+            for photo in photoList {
+                originals.insert(photo.originalFilename)
+                if let proc = photo.processedFilename {
+                    processed.insert(proc)
+                }
+            }
+        }
+
+        collect(from: photos)
+        for snapshot in undoStack {
+            collect(from: snapshot.photos)
+        }
+        for snapshot in redoStack {
+            collect(from: snapshot.photos)
+        }
+        return (originals, processed)
+    }
+
+    private func currentSnapshot() -> LibrarySnapshot {
+        LibrarySnapshot(
+            photos: photos,
+            selectedPhotoID: selectedPhotoID,
+            aiSettings: aiSettings
+        )
+    }
+
+    private func recordUndoSnapshot() {
+        undoStack.append(currentSnapshot())
+        if undoStack.count > Self.maxUndoHistory {
+            undoStack.removeFirst(undoStack.count - Self.maxUndoHistory)
+        }
+        redoStack.removeAll()
+    }
+
+    private func applySnapshot(_ snapshot: LibrarySnapshot) {
+        photos = snapshot.photos
+        aiSettings = snapshot.aiSettings
+        if let id = snapshot.selectedPhotoID,
+           snapshot.photos.contains(where: { $0.id == id }) {
+            selectedPhotoID = id
+        } else {
+            selectedPhotoID = snapshot.photos.first?.id
+        }
+    }
+
+    private func persistOnly() {
+        let manifest = LibraryManifest(
+            schemaVersion: LibraryManifest.currentSchemaVersion,
+            selectedPhotoID: selectedPhotoID,
+            aiSettings: aiSettings,
+            photos: photos
+        )
+        do {
+            try storage.save(manifest)
+        } catch {
+            storageError = "儲存相片庫設定時發生錯誤：\(error.localizedDescription)"
+        }
+    }
+
+    private func persistAndCleanup() {
+        persistOnly()
+        cleanupOrphanedStorageFiles()
+    }
+
+    private func cleanupOrphanedStorageFiles() {
+        let refs = referencedFilenames()
+        storage.cleanupUnreferencedFiles(
+            referencedOriginals: refs.originals,
+            referencedProcessed: refs.processed
+        )
+    }
+}
