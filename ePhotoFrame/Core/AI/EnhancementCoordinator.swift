@@ -14,8 +14,16 @@ public enum EnhancementOutcome: Equatable, Sendable {
 public final class EnhancementCoordinator {
     public private(set) var inFlightPhotoIDs: Set<UUID> = []
 
+    private struct RequestSignature: Hashable {
+        let options: EnhancementOptions
+        let originalFilename: String
+        let masterEnabled: Bool
+        let consentGranted: Bool
+    }
+
     private struct InFlightEntry {
         let token: UUID
+        let signature: RequestSignature
         let task: Task<EnhancementOutcome, Error>
         var activeWaiters: Int
     }
@@ -82,18 +90,28 @@ public final class EnhancementCoordinator {
         photoID: UUID,
         consentGranted: Bool
     ) async throws -> EnhancementOutcome {
-        if var existing = inFlightEntries[photoID] {
-            existing.activeWaiters += 1
-            inFlightEntries[photoID] = existing
-            return try await awaitEntry(existing, photoID: photoID)
-        }
-
         guard let photo = libraryStore.photos.first(where: { $0.id == photoID }) else {
             throw LibraryStoreError.photoNotFound(photoID)
         }
 
-        let originalData = try libraryStore.storage.loadOriginalData(filename: photo.originalFilename)
         let masterEnabled = libraryStore.aiSettings.masterEnabled
+        let signature = RequestSignature(
+            options: photo.options,
+            originalFilename: photo.originalFilename,
+            masterEnabled: masterEnabled,
+            consentGranted: consentGranted
+        )
+
+        if var existing = inFlightEntries[photoID] {
+            if existing.signature == signature, !existing.task.isCancelled {
+                existing.activeWaiters += 1
+                inFlightEntries[photoID] = existing
+                return try await awaitEntry(existing, photoID: photoID)
+            }
+            existing.task.cancel()
+        }
+
+        let originalData = try libraryStore.storage.loadOriginalData(filename: photo.originalFilename)
         let planner = self.planner
         let apiKeyStore = self.apiKeyStore
         let client = self.client
@@ -169,7 +187,11 @@ public final class EnhancementCoordinator {
                 fileExtension: "jpg"
             )
 
-            await MainActor.run {
+            try await MainActor.run {
+                guard !Task.isCancelled,
+                      self.inFlightEntries[photoID]?.token == entryToken else {
+                    throw CancellationError()
+                }
                 self.libraryStore.attachProcessedResult(
                     photoID: photoID,
                     processedFilename: savedFilename,
@@ -180,7 +202,12 @@ public final class EnhancementCoordinator {
             return .enhanced(processedFilename: savedFilename, fingerprint: fingerprint)
         }
 
-        let entry = InFlightEntry(token: entryToken, task: task, activeWaiters: 1)
+        let entry = InFlightEntry(
+            token: entryToken,
+            signature: signature,
+            task: task,
+            activeWaiters: 1
+        )
         inFlightEntries[photoID] = entry
         return try await awaitEntry(entry, photoID: photoID)
     }
