@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hant-HK</string>
+	<key>CFBundleDisplayName</key>
+	<string>ePhotoFrame</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hant-HK</string>
+		<string>zh-HK</string>
+		<string>zh-Hant</string>
+	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_epf-sync._tcp</string>
+		<string>_epf-sync._udp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>「ePhotoFrame」需要使用區域網絡尋找並連接附近的 iPhone 或 iPad，以直接傳送及同步相片。</string>
+</dict>
+</plist>
