@@ -1,6 +1,6 @@
 # ePhotoFrame
 
-原生 SwiftUI Universal iOS / iPadOS 相框應用程式（介面語言：香港繁體中文）。採用 Local-first 架構保留原相，支援可選 AI 自動修圖（Google Gemini）、iCloud 私有文件同步與附近裝置加密傳送（後續 PR 陸續接入同步與完整介面）。
+原生 SwiftUI Universal iOS / iPadOS 相框應用程式（介面語言：香港繁體中文）。採用 Local-first 架構保留原相，支援可選 AI 自動修圖（Google Gemini）、iCloud 私有文件同步與附近裝置加密傳送（詳見 [同步機制與真機設定指南](docs/SYNC.md)；完整介面將於後續 PR 接入）。
 
 ---
 
@@ -51,6 +51,7 @@ xcodebuild test \
   2. 選取 `ePhotoFrame` target -> **Signing & Capabilities**。
   3. 選擇你的 Apple Developer Team，並將 `PRODUCT_BUNDLE_IDENTIFIER` 改為你的唯一識別碼（例如 `com.yourname.ePhotoFrame`）；`ePhotoFrameTests` 的 Bundle ID 亦請同步更新。
   4. `ePhotoFrame/Resources/ePhotoFrame.entitlements` 已配置真機 iCloud Documents 容器 `iCloud.$(PRODUCT_BUNDLE_IDENTIFIER)`，切換成你的 Bundle ID 後即可配合 iCloud 使用。
+- 更多關於 iCloud 私有同步、附近裝置加密傳輸、模擬器限制及私隱保護細節，請參閱 [同步機制與真機設定指南（docs/SYNC.md）](docs/SYNC.md)。
 
 ---
 
