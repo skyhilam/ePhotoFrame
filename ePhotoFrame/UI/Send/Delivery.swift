@@ -59,9 +59,10 @@ final class Delivery {
             let ids = Array(remaining.prefix { (selected[$0] != nil) == edited })
             if edited {
                 for id in ids {
-                    guard let photo = selected[id], let filename = photo.processedFilename,
+                    guard library.aiSettings.masterEnabled,
+                          let photo = selected[id], let filename = photo.processedFilename,
                           library.photos.contains(photo), library.storage.processedFileExists(filename: filename) else {
-                        error = "修圖版本已更改或遺失，請關閉後重新比較相片。"
+                        error = "修圖設定或版本已更改，或檔案已遺失。請關閉後重新確認相片。"
                         return
                     }
                 }

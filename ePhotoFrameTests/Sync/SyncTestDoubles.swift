@@ -276,6 +276,7 @@ final class LoopbackNearbyNetwork {
     private var isConnected = false
 
     // 測試控制開關
+    private(set) var invitationResponses: [Bool] = []
     var sentControlEvents: [String] = []
     var sentResourceNames: [String] = []
     var suppressAcks = false
@@ -367,6 +368,7 @@ final class LoopbackNearbyNetwork {
             return
         }
 
+        invitationResponses.append(accept)
         if accept {
             isConnected = true
             sender.continuation.yield(.peerStateChanged(

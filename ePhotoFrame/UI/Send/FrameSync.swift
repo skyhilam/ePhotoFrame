@@ -23,7 +23,8 @@ final class FrameSync {
     init(
         library: LibraryStore, player: SlideshowController,
         adapter: any NearbyLinkAdapting = MultipeerNearbyLinkAdapter(displayName: UIDevice.current.name),
-        cloud: any PhotoSyncTransport = ICloudDriveSync()
+        cloud: any PhotoSyncTransport = ICloudDriveSync(),
+        onPhotoAdded: @escaping @MainActor () -> Void = {}
     ) {
         link = InvitationLink(base: adapter)
         nearby = NearbySync(linkAdapter: link)
@@ -32,6 +33,18 @@ final class FrameSync {
             libraryStore: library, slideshowController: player,
             iCloudTransport: cloud, nearbyTransport: nearby
         )
+
+        // At the undo limit a new import evicts a snapshot without changing
+        // undoCount. Record it separately from the previous editor gesture.
+        for transport in [cloud, nearby] {
+            guard let receive = transport.onReceivePhoto else { continue }
+            transport.onReceivePhoto = { photo in
+                let before = library.photos.count
+                let result = receive(photo)
+                if library.photos.count > before { onPhotoAdded() }
+                return result
+            }
+        }
 
         // Count only this connection's actual import outcomes, including
         // already-present photos that Core acknowledges without adding again.

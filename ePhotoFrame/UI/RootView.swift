@@ -50,7 +50,7 @@ struct RootView: View {
                 gallery(session)
             } else {
                 ProgressView().onAppear {
-                    session = FrameSync(library: library, player: player)
+                    session = FrameSync(library: library, player: player) { [edits] in edits.record() }
                 }
             }
         }

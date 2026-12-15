@@ -46,13 +46,15 @@ enum TestFixtures {
 
 /// 攔截 URLSession 請求的 mock protocol，確保所有測試不連真實網絡。
 final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest, Data?) throws -> (HTTPURLResponse, Data)
+
     struct RecordedRequest {
         let request: URLRequest
         let bodyData: Data?
     }
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var requestHandler: ((URLRequest, Data?) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) private static var requestHandler: Handler?
     nonisolated(unsafe) private static var recordedRequests: [RecordedRequest] = []
     nonisolated(unsafe) private static var responseDelayNanoseconds: UInt64 = 0
 
@@ -66,7 +68,7 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
     static func setHandler(
         delayNanoseconds: UInt64 = 0,
-        _ handler: @escaping (URLRequest, Data?) throws -> (HTTPURLResponse, Data)
+        _ handler: @escaping Handler
     ) {
         lock.withLock {
             recordedRequests = []
@@ -93,16 +95,17 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         request
     }
 
-    private var loadingCancelled = false
+    private var cancelled = false
+    private var loadingCancelled: Bool { Self.lock.withLock { cancelled } }
 
     override func startLoading() {
         let bodyData = Self.extractBody(from: request)
-        let (handler, delay) = Self.lock.withLock { () -> (((URLRequest, Data?) throws -> (HTTPURLResponse, Data))?, UInt64) in
+        let (handler, delay) = Self.lock.withLock {
             Self.recordedRequests.append(RecordedRequest(request: request, bodyData: bodyData))
             return (Self.requestHandler, Self.responseDelayNanoseconds)
         }
 
-        let deliver = { [weak self] in
+        let deliver: @Sendable () -> Void = { [weak self] in
             guard let self, !self.loadingCancelled else { return }
             guard let handler else {
                 self.client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
@@ -131,7 +134,7 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {
-        loadingCancelled = true
+        Self.lock.withLock { cancelled = true }
     }
 
     private static func extractBody(from request: URLRequest) -> Data? {

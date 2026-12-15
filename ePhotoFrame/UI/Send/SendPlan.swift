@@ -40,12 +40,15 @@ final class SendPlan {
         while step == .checking && checked < photos.count && !stopped && !Task.isCancelled {
             let photo = photos[checked]
             if photo.options.hasAnyEnabled {
+                guard validateSettings(for: photo) else { return }
                 // Core checks effective options and the cached fingerprint
                 // before requiring consent. This pass cannot make API calls.
                 do {
                     let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: false)
+                    guard step == .checking, !stopped, !Task.isCancelled, validateSettings(for: photo) else { return }
                     record(outcome, for: photo)
                 } catch AIError.consentRequired {
+                    guard step == .checking, !stopped, !Task.isCancelled, validateSettings(for: photo) else { return }
                     uploads.append(photo)
                 } catch {
                     guard step == .checking, !stopped, !Task.isCancelled else { return }
@@ -96,20 +99,26 @@ final class SendPlan {
         step = .processing
     }
 
+    private func validateSettings(for photo: Photo) -> Bool {
+        guard library.aiSettings.masterEnabled,
+              let current = library.photos.first(where: { $0.id == photo.id }),
+              current.options == photo.options, current.originalFilename == photo.originalFilename else {
+            issue = "這張相片或設定已更改，請改用原相或關閉後重新傳送。"
+            step = .issue
+            return false
+        }
+        return true
+    }
+
     func process() async {
         guard step == .processing else { return }
         while processed < uploads.count && !stopped && !Task.isCancelled {
             let photo = uploads[processed]
             needsKey = false
-            guard let current = library.photos.first(where: { $0.id == photo.id }),
-                  current.options == photo.options, current.originalFilename == photo.originalFilename else {
-                issue = "這張相片或設定已更改，請改用原相或關閉後重新傳送。"
-                step = .issue
-                return
-            }
+            guard validateSettings(for: photo) else { return }
             do {
                 let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: true)
-                guard !stopped, !Task.isCancelled else { return }
+                guard step == .processing, !stopped, !Task.isCancelled, validateSettings(for: photo) else { return }
                 record(outcome, for: photo)
                 processed += 1
             } catch {

@@ -139,6 +139,7 @@ final class SyncCoordinatorTests: XCTestCase {
             source: .iCloudDrive
         ))
         XCTAssertEqual(outcome2, .duplicateSkipped)
+        XCTAssertEqual(coordinator.lastImportedPhotoCount, 1)
         XCTAssertEqual(libraryStore.photos.count, 1)
         XCTAssertEqual(slideshowController.photoCount, 1)
 

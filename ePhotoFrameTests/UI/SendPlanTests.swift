@@ -1,0 +1,214 @@
+import XCTest
+@testable import ePhotoFrame
+
+@MainActor
+final class SendPlanTests: XCTestCase {
+    private var library: LibraryStore!
+    private var keys: InMemoryAPIKeyStore!
+    private var enhancer: EnhancementCoordinator!
+
+    override func setUp() async throws {
+        MockURLProtocol.reset()
+        library = try makeTestLibrary()
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
+        keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
+        enhancer = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: keys,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: GeminiImageClient(session: MockURLProtocol.makeSession())
+        )
+    }
+
+    override func tearDown() async throws {
+        MockURLProtocol.reset()
+    }
+
+    private func makePlan() -> SendPlan {
+        SendPlan(library: library, enhancer: enhancer, keys: keys)
+    }
+
+    private func mockSuccess() throws {
+        let image = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let response = try JSONSerialization.data(withJSONObject: [
+            "steps": [["type": "model_output", "content": [
+                ["type": "image", "mime_type": "image/jpeg", "data": image.base64EncodedString()]
+            ]]]
+        ])
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(http), response)
+        }
+    }
+
+    func testConsentGatesUploadAndCacheGoesStraightToReviewWithoutKey() async throws {
+        try mockSuccess()
+        let plan = makePlan()
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        await plan.check()
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.uploads, [photo])
+        await plan.process()
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(plan.processed, 1)
+        XCTAssertEqual(plan.reviewPhotos, library.photos)
+        XCTAssertNotNil(plan.selectedEdits[photo.id]?.processedFilename)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        try keys.deleteAPIKey()
+        let cached = makePlan()
+        await cached.check()
+        XCTAssertEqual(cached.step, .review)
+        XCTAssertTrue(cached.uploads.isEmpty)
+        XCTAssertEqual(cached.selectedEdits, plan.selectedEdits)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        cached.useOriginals()
+        XCTAssertEqual(cached.step, .destination)
+        XCTAssertTrue(cached.selectedEdits.isEmpty)
+        XCTAssertEqual(library.photos, plan.reviewPhotos)
+    }
+
+    func testMasterOffAndSkippedOptionsBypassConsentAndUpload() async throws {
+        library.setMaster(false)
+        XCTAssertEqual(makePlan().step, .destination)
+        library.setMaster(true)
+        library.applyToAll(.quality, value: false)
+        library.applyToAll(.expand, value: false)
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertTrue(plan.uploads.isEmpty)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testMissingKeyBeforeConsentAndKeyRemovedDuringProcessingAllowOriginals() async throws {
+        try keys.deleteAPIKey()
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .missingKey)
+        XCTAssertFalse(plan.issue.isEmpty)
+        plan.consent()
+        XCTAssertEqual(plan.step, .missingKey)
+
+        try keys.saveAPIKey(UUID().uuidString)
+        plan.keySaved()
+        XCTAssertEqual(plan.step, .consent)
+        plan.consent()
+        try keys.deleteAPIKey()
+        await plan.process()
+        XCTAssertEqual(plan.step, .issue)
+        XCTAssertTrue(plan.needsKey)
+        XCTAssertEqual(plan.issue, AIError.missingKey.localizedDescription)
+        plan.useOriginals()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertTrue(plan.selectedEdits.isEmpty)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testHTTPAndOfflineIssuesOfferOriginalsWithoutAutomaticRetry() async throws {
+        let cases: [(Int?, String, Bool)] = [
+            (401, "401", true), (429, "429", false), (503, "503", false), (nil, "離線", false)
+        ]
+        for (status, expected, needsKey) in cases {
+            MockURLProtocol.setHandler { request, _ in
+                guard let status else { throw URLError(.notConnectedToInternet) }
+                let url = try XCTUnwrap(request.url)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+                return (try XCTUnwrap(response), Data(#"{"error":{"message":"private-detail"}}"#.utf8))
+            }
+            let plan = makePlan()
+            await plan.check()
+            plan.consent()
+            await plan.process()
+            XCTAssertEqual(plan.step, .issue)
+            XCTAssertEqual(plan.needsKey, needsKey)
+            XCTAssertTrue(plan.issue.contains(expected))
+            XCTAssertFalse(plan.issue.contains("private-detail"))
+            XCTAssertEqual(plan.processed, 0)
+            plan.useOriginals()
+            await plan.process()
+            XCTAssertEqual(plan.step, .destination)
+            XCTAssertTrue(plan.selectedEdits.isEmpty)
+            XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        }
+    }
+
+    func testChangedOptionsOrMasterAfterConsentRejectUpload() async throws {
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        for changeMaster in [false, true] {
+            let plan = makePlan()
+            await plan.check()
+            plan.consent()
+            if changeMaster {
+                library.setMaster(false)
+            } else {
+                library.setOption(photo: photo.id, option: .quality, value: false)
+            }
+            await plan.process()
+            XCTAssertEqual(plan.step, .issue)
+            XCTAssertTrue(plan.issue.contains("設定已更改"))
+            XCTAssertTrue(plan.edits.isEmpty)
+            plan.resume(skipCurrent: true)
+            await plan.process()
+            XCTAssertEqual(plan.step, .destination)
+            XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        }
+    }
+
+    func testSettingsChangedDuringEnhancementNeverEnterReview() async throws {
+        let library = try XCTUnwrap(library)
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        let client = EditingClient {
+            library.setOption(photo: photo.id, option: .quality, value: false)
+        }
+        let coordinator = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: keys,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: client
+        )
+        let plan = SendPlan(library: library, enhancer: coordinator, keys: keys)
+        await plan.check()
+        plan.consent()
+        await plan.process()
+        XCTAssertFalse(library.photos[0].options.quality)
+        XCTAssertEqual(plan.step, .issue)
+        XCTAssertTrue(plan.reviewPhotos.isEmpty)
+        XCTAssertTrue(plan.selectedEdits.isEmpty)
+    }
+
+    func testLaterImportsStayOutOfPlanAndOnlyNewFingerprintNeedsConsent() async throws {
+        try mockSuccess()
+        let second = try library.add(imageDataList: [TestFixtures.makeImageData(width: 48, height: 48)])[0]
+        let firstPlan = makePlan()
+        await firstPlan.check()
+        firstPlan.consent()
+        await firstPlan.process()
+        XCTAssertEqual(firstPlan.reviewPhotos.count, 2)
+        library.setOption(photo: second.id, option: .quality, value: false)
+        let next = makePlan()
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 32, height: 32)])
+        await next.check()
+        XCTAssertEqual(next.step, .consent)
+        XCTAssertEqual(next.photos.count, 2)
+        XCTAssertEqual(next.uploads.map(\.id), [second.id])
+        XCTAssertEqual(next.reviewPhotos, Array(firstPlan.reviewPhotos.prefix(1)))
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        next.useOriginals()
+        XCTAssertTrue(next.selectedEdits.isEmpty)
+    }
+}
+
+private struct EditingClient: ImageEnhancingClient {
+    let duringRequest: @MainActor @Sendable () -> Void
+
+    func enhanceImage(
+        imageData: Data, mimeType: String, prompt: String, expandToFourByThree: Bool, apiKey: String
+    ) async throws -> EnhancedImageResult {
+        await duringRequest()
+        return EnhancedImageResult(imageData: imageData)
+    }
+}
