@@ -1,0 +1,260 @@
+import XCTest
+@testable import ePhotoFrame
+
+@MainActor
+final class SyncCoordinatorTests: XCTestCase {
+    private var tempDir: URL!
+    private var storage: PhotoStorage!
+    private var libraryStore: LibraryStore!
+    private var slideshowController: SlideshowController!
+
+    override func setUp() async throws {
+        tempDir = try TestFixtures.makeTemporaryDirectory(prefix: "SyncCoordinatorTests")
+        storage = PhotoStorage(baseDirectory: tempDir)
+        libraryStore = LibraryStore(storage: storage)
+        slideshowController = SlideshowController(clock: MockSlideshowClock())
+    }
+
+    override func tearDown() async throws {
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    func testSeparatedSyncStatesAreDistinctAndReachable() async throws {
+        let img = TestFixtures.makeImageData(width: 400, height: 300, color: .systemIndigo)
+        _ = try libraryStore.add(imageDataList: [img])
+
+        let fakeICloud = FakeSyncTransport(kind: .iCloudDrive, availability: .available)
+        let fakeNearby = FakeSyncTransport(kind: .nearby, availability: .available)
+
+        let coordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            slideshowController: slideshowController,
+            iCloudTransport: fakeICloud,
+            nearbyTransport: fakeNearby,
+            deviceNameProvider: { "我的 iPhone" }
+        )
+
+        // 1. 初始未設定
+        XCTAssertEqual(coordinator.iCloudState, .unconfigured)
+        XCTAssertEqual(coordinator.nearbyState, .unconfigured)
+
+        // 2. 不可用（附原因）
+        fakeICloud.availability = .unavailable(reason: "模擬器無 iCloud 權限")
+        await coordinator.refreshAvailability()
+        XCTAssertEqual(coordinator.iCloudState, .unavailable(reason: "模擬器無 iCloud 權限"))
+
+        // 3. 排隊 & 傳送中（進度）& 已上載 iCloud（絕不等於對方已收到）
+        fakeICloud.availability = .available
+        fakeICloud.sendHandler = { batch, _ in
+            fakeICloud.emitEvent(.progress(SyncProgress(
+                completedItems: 0,
+                totalItems: batch.stagedPhotos.count,
+                currentPhotoID: batch.stagedPhotos.first?.item.photoID,
+                currentFilename: batch.stagedPhotos.first?.item.filename
+            )))
+            return .uploadedToICloud(photoCount: batch.stagedPhotos.count, uploadedAt: Date(timeIntervalSince1970: 1000))
+        }
+        let iCloudResult = await coordinator.send(via: .iCloudDrive)
+        XCTAssertEqual(iCloudResult, .uploadedToICloud(photoCount: 1, uploadedAt: Date(timeIntervalSince1970: 1000)))
+        if case .confirmedByPeer = coordinator.iCloudState {
+            XCTFail("iCloud state must never report confirmedByPeer")
+        }
+
+        // 4. 對方已確認收到
+        let targetPeer = SyncPeer(id: "ipad-1", displayName: "客廳的 iPad")
+        let nearbyResult = await coordinator.send(via: .nearby, to: .nearbyPeer(targetPeer))
+        if case .confirmedByPeer(let peerName, let count, _) = nearbyResult {
+            XCTAssertEqual(peerName, "客廳的 iPad")
+            XCTAssertEqual(count, 1)
+        } else {
+            XCTFail("Expected confirmedByPeer, got \(nearbyResult)")
+        }
+
+        // 5. 失敗（附原因與可重試清單）
+        let photoID = libraryStore.photos[0].id
+        fakeNearby.sendHandler = { batch, _ in
+            let failed = SyncFailedItem(
+                photoID: photoID,
+                filename: batch.stagedPhotos[0].item.filename,
+                reason: "連線中斷"
+            )
+            return .failed(reason: "傳送失敗", failures: [failed], succeededPhotoIDs: [])
+        }
+        let failedResult = await coordinator.send(via: .nearby, to: .nearbyPeer(targetPeer))
+        XCTAssertEqual(failedResult.retryablePhotoIDs, [photoID])
+        XCTAssertTrue(coordinator.canRetry(via: .nearby))
+    }
+
+    func testIdempotentImportUpdatesSlideshowImmediatelyAndSurvivesRestart() throws {
+        let fakeNearby = FakeSyncTransport(kind: .nearby)
+        let coordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            slideshowController: slideshowController,
+            transport: fakeNearby
+        )
+        XCTAssertEqual(slideshowController.photoCount, 0)
+
+        let syncPhotoID = UUID()
+        let originalBytes = TestFixtures.makeImageData(width: 400, height: 300, color: .systemOrange)
+        let originalSHA = SyncPayload.sha256Hex(for: originalBytes)
+        let item1 = SyncPhotoItem(
+            photoID: syncPhotoID,
+            version: 1,
+            variant: .original,
+            sha256: originalSHA,
+            filename: "\(syncPhotoID.uuidString).jpg",
+            byteCount: originalBytes.count
+        )
+        let payload1 = SyncPayload(
+            transferID: UUID(),
+            senderDeviceName: "iPhone",
+            items: [item1]
+        )
+
+        // 第一次匯入：新增相片並即時更新輪播數量
+        let outcome1 = fakeNearby.simulateReceive(SyncReceivedPhoto(
+            payload: payload1,
+            item: item1,
+            data: originalBytes,
+            source: .nearby
+        ))
+        guard case .importedNew(let localPhotoID) = outcome1 else {
+            return XCTFail("Expected importedNew, got \(outcome1)")
+        }
+        XCTAssertEqual(libraryStore.photos.count, 1)
+        XCTAssertEqual(slideshowController.photoCount, 1)
+
+        // 同一 ID、同一 SHA 再次匯入（即使不同 transferID）：必須 idempotent 唔重複
+        let duplicatePayload = SyncPayload(
+            transferID: UUID(),
+            senderDeviceName: "iPhone",
+            items: [item1]
+        )
+        let outcome2 = fakeNearby.simulateReceive(SyncReceivedPhoto(
+            payload: duplicatePayload,
+            item: item1,
+            data: originalBytes,
+            source: .iCloudDrive
+        ))
+        XCTAssertEqual(outcome2, .duplicateSkipped)
+        XCTAssertEqual(libraryStore.photos.count, 1)
+        XCTAssertEqual(slideshowController.photoCount, 1)
+
+        // 模擬 App 重開（重新建立 LibraryStore、SlideshowController 同 SyncCoordinator）再匯入同 id 同 sha
+        let restartedStorage = PhotoStorage(baseDirectory: tempDir)
+        let restartedLibrary = LibraryStore(storage: restartedStorage)
+        let restartedSlideshow = SlideshowController(clock: MockSlideshowClock())
+        restartedSlideshow.updatePhotoCount(restartedLibrary.photos.count)
+        let restartedCoordinator = SyncCoordinator(
+            libraryStore: restartedLibrary,
+            slideshowController: restartedSlideshow,
+            transport: FakeSyncTransport(kind: .nearby)
+        )
+        let outcomeAfterRestart = restartedCoordinator.importReceivedPhoto(SyncReceivedPhoto(
+            payload: duplicatePayload,
+            item: item1,
+            data: originalBytes,
+            source: .nearby
+        ))
+        XCTAssertEqual(outcomeAfterRestart, .duplicateSkipped)
+        XCTAssertEqual(restartedLibrary.photos.count, 1)
+        XCTAssertEqual(restartedSlideshow.photoCount, 1)
+
+        // 同 ID 但不同 SHA 的處理版本到達：就地更新現有相片，唔會新增重複相片
+        let processedBytes = TestFixtures.makeImageData(width: 640, height: 480, color: .systemPink)
+        let processedSHA = SyncPayload.sha256Hex(for: processedBytes)
+        let itemProcessed = SyncPhotoItem(
+            photoID: syncPhotoID,
+            version: 2,
+            variant: .processed,
+            sha256: processedSHA,
+            filename: "\(syncPhotoID.uuidString)-proc.jpg",
+            byteCount: processedBytes.count
+        )
+        let outcomeUpdated = restartedCoordinator.importReceivedPhoto(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [itemProcessed]),
+            item: itemProcessed,
+            data: processedBytes,
+            source: .nearby
+        ))
+        XCTAssertEqual(outcomeUpdated, .updatedExisting(localPhotoID: localPhotoID))
+        XCTAssertEqual(restartedLibrary.photos.count, 1)
+        XCTAssertNotNil(restartedLibrary.photos.first?.processedFilename)
+        XCTAssertEqual(restartedLibrary.photos.first?.processedFingerprint, processedSHA)
+
+        // 匯入第 2 張新相片：輪播數量即時變為 2
+        let secondID = UUID()
+        let secondBytes = TestFixtures.makeImageData(width: 500, height: 375, color: .systemGreen)
+        let secondItem = SyncPhotoItem(
+            photoID: secondID,
+            variant: .original,
+            sha256: SyncPayload.sha256Hex(for: secondBytes),
+            filename: "\(secondID.uuidString).jpg",
+            byteCount: secondBytes.count
+        )
+        let outcomeSecond = restartedCoordinator.importReceivedPhoto(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [secondItem]),
+            item: secondItem,
+            data: secondBytes,
+            source: .nearby
+        ))
+        if case .importedNew = outcomeSecond {
+            XCTAssertEqual(restartedLibrary.photos.count, 2)
+            XCTAssertEqual(restartedSlideshow.photoCount, 2)
+        } else {
+            XCTFail("Expected second photo importedNew, got \(outcomeSecond)")
+        }
+    }
+
+    func testImportRejectsSHAMismatchAndInvalidImageBytes() throws {
+        let coordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            slideshowController: slideshowController,
+            transport: FakeSyncTransport(kind: .nearby)
+        )
+
+        let bytes = TestFixtures.makeImageData(width: 300, height: 200, color: .blue)
+        let wrongSHA = String(repeating: "a", count: 64)
+        let badItem = SyncPhotoItem(
+            photoID: UUID(),
+            variant: .original,
+            sha256: wrongSHA,
+            filename: "tampered.jpg",
+            byteCount: bytes.count
+        )
+        let shaOutcome = coordinator.importReceivedPhoto(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [badItem]),
+            item: badItem,
+            data: bytes,
+            source: .nearby
+        ))
+        if case .rejected = shaOutcome {
+            XCTAssertEqual(libraryStore.photos.count, 0)
+            XCTAssertEqual(slideshowController.photoCount, 0)
+        } else {
+            XCTFail("Expected SHA mismatch rejection")
+        }
+
+        let garbage = Data("not-an-image".utf8)
+        let garbageItem = SyncPhotoItem(
+            photoID: UUID(),
+            variant: .original,
+            sha256: SyncPayload.sha256Hex(for: garbage),
+            filename: "bad.jpg",
+            byteCount: garbage.count
+        )
+        let invalidImgOutcome = coordinator.importReceivedPhoto(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [garbageItem]),
+            item: garbageItem,
+            data: garbage,
+            source: .nearby
+        ))
+        if case .rejected = invalidImgOutcome {
+            XCTAssertEqual(libraryStore.photos.count, 0)
+        } else {
+            XCTFail("Expected invalid image rejection")
+        }
+    }
+}
