@@ -552,6 +552,8 @@ public final class NearbySync: PhotoSyncTransport {
     private var ackWaiters: [AckKey: CheckedContinuation<NearbyPhotoAck?, Never>] = [:]
     private var ackTimeouts: [AckKey: Task<Void, Never>] = [:]
     private var ackPeerBindings: [AckKey: String] = [:]
+    private var expectedAckKeys: Set<AckKey> = []
+    private var earlyAcks: [AckKey: NearbyPhotoAck] = [:]
     private var receivedManifests: [UUID: SyncPayload] = [:]
     private var bufferedResources: [UUID: [BufferedResource]] = [:]
 
@@ -766,7 +768,7 @@ public final class NearbySync: PhotoSyncTransport {
                 filename: staged.item.filename
             )
 
-            // 預先準備接收 ACK，避免極快回覆造成遺漏；同時以 Task 進行 sendResource 並等待 ACK。
+            // 預先登記 key，ACK 逾時由 sendResource 完成之後先開始計。
             let ackResult = await sendSingleResourceAndAwaitAck(
                 staged: staged,
                 resourceName: resourceName,
@@ -871,10 +873,9 @@ public final class NearbySync: PhotoSyncTransport {
         itemIndex: Int,
         totalCount: Int
     ) async -> SinglePhotoSendResult {
-        let ackTask = Task<NearbyPhotoAck?, Never> { @MainActor [weak self] in
-            guard let self else { return nil }
-            return await self.awaitAck(for: ackKey, peerID: targetPeer.id)
-        }
+        // 預先登記預期 ACK 鍵，以免接收端極快回覆時遺漏；此階段尚未開始計算 ACK 逾時。
+        expectedAckKeys.insert(ackKey)
+        ackPeerBindings[ackKey] = targetPeer.id
 
         do {
             try await linkAdapter.sendResource(
@@ -893,8 +894,9 @@ public final class NearbySync: PhotoSyncTransport {
                 )))
             }
         } catch {
+            expectedAckKeys.remove(ackKey)
+            earlyAcks.removeValue(forKey: ackKey)
             cancelAckWaiter(for: ackKey)
-            ackTask.cancel()
             let lost = !connectedPeerIDs.contains(targetPeer.id)
             return .failed(
                 reason: lost ? "傳送期間裝置斷線：\(error.localizedDescription)" : "傳送檔案失敗：\(error.localizedDescription)",
@@ -902,7 +904,8 @@ public final class NearbySync: PhotoSyncTransport {
             )
         }
 
-        let ack = await ackTask.value
+        // 檔案傳輸完成後，才開始等候 ACK 並計算 ackTimeout。
+        let ack = await awaitAck(for: ackKey, peerID: targetPeer.id)
         guard let ack else {
             let lost = !connectedPeerIDs.contains(targetPeer.id)
             return .failed(
@@ -929,17 +932,31 @@ public final class NearbySync: PhotoSyncTransport {
     }
 
     private func awaitAck(for key: AckKey, peerID: String) async -> NearbyPhotoAck? {
-        await withCheckedContinuation { continuation in
+        if let earlyAck = earlyAcks.removeValue(forKey: key) {
+            expectedAckKeys.remove(key)
+            ackPeerBindings.removeValue(forKey: key)
+            return earlyAck
+        }
+
+        guard connectedPeerIDs.contains(peerID) else {
+            expectedAckKeys.remove(key)
+            ackPeerBindings.removeValue(forKey: key)
+            return nil
+        }
+
+        return await withCheckedContinuation { continuation in
             if let existing = ackWaiters.removeValue(forKey: key) {
                 existing.resume(returning: nil)
             }
+            expectedAckKeys.insert(key)
             ackWaiters[key] = continuation
             ackPeerBindings[key] = peerID
 
             let timeoutTask = Task { @MainActor [weak self] in
                 let timeoutSeconds = self?.ackTimeout ?? NearbySync.defaultAckTimeout
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                self?.resolveAckWaiter(for: key, ack: nil)
+                guard !Task.isCancelled, let self else { return }
+                self.resolveAckWaiter(for: key, ack: nil)
             }
             ackTimeouts[key]?.cancel()
             ackTimeouts[key] = timeoutTask
@@ -949,6 +966,7 @@ public final class NearbySync: PhotoSyncTransport {
     private func resolveAckWaiter(for key: AckKey, ack: NearbyPhotoAck?) {
         ackTimeouts.removeValue(forKey: key)?.cancel()
         ackPeerBindings.removeValue(forKey: key)
+        expectedAckKeys.remove(key)
         if let waiter = ackWaiters.removeValue(forKey: key) {
             waiter.resume(returning: ack)
         }
@@ -961,14 +979,22 @@ public final class NearbySync: PhotoSyncTransport {
     private func failAckWaiters(forPeerID peerID: String) {
         let keys = ackPeerBindings.filter { $0.value == peerID }.map(\.key)
         for key in keys {
+            earlyAcks.removeValue(forKey: key)
             resolveAckWaiter(for: key, ack: nil)
         }
     }
 
     private func failAllAckWaiters() {
-        for key in Array(ackWaiters.keys) {
+        let keys = Set(ackWaiters.keys)
+            .union(ackPeerBindings.keys)
+            .union(expectedAckKeys)
+            .union(earlyAcks.keys)
+        for key in keys {
             resolveAckWaiter(for: key, ack: nil)
         }
+        expectedAckKeys.removeAll()
+        earlyAcks.removeAll()
+        ackPeerBindings.removeAll()
     }
 
     // MARK: - Event Handling
@@ -1106,7 +1132,11 @@ public final class NearbySync: PhotoSyncTransport {
 
         case .ack(let ack):
             let key = AckKey(transferID: ack.transferID, photoID: ack.photoID)
-            resolveAckWaiter(for: key, ack: ack)
+            if ackWaiters[key] != nil {
+                resolveAckWaiter(for: key, ack: ack)
+            } else if expectedAckKeys.contains(key) {
+                earlyAcks[key] = ack
+            }
         }
     }
 

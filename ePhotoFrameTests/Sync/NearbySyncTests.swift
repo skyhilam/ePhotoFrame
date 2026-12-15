@@ -317,6 +317,90 @@ final class NearbySyncTests: XCTestCase {
         XCTAssertFalse(senderCoordinator.canRetry(via: .nearby))
     }
 
+    func testSlowResourceTransferLongerThanAckTimeoutStillConfirmed() async throws {
+        let (result, network) = try await runSinglePhotoSend(
+            color: .systemOrange,
+            ackTimeout: 0.2
+        ) { network in
+            network.resourceTransferDelay = 0.6
+        }
+
+        guard case .confirmedByPeer(let peerName, let count, _) = result else {
+            return XCTFail("Expected .confirmedByPeer, got \(result)")
+        }
+        XCTAssertEqual(peerName, "客廳的 iPad")
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(receiverLibrary.photos.count, 1)
+        XCTAssertEqual(receiverSlideshow.photoCount, 1)
+
+        let ackEvents = network.sentControlEvents.filter { $0.hasPrefix("ack:") }
+        XCTAssertEqual(ackEvents.count, 1)
+        XCTAssertTrue(ackEvents.allSatisfy { $0.hasSuffix(":true") })
+    }
+
+    func testAckArrivingBeforeSendResourceReturnsIsNotLost() async throws {
+        let (result, network) = try await runSinglePhotoSend(
+            color: .systemTeal,
+            ackTimeout: 0.2
+        ) { network in
+            network.senderCompletionDelayAfterDelivery = 0.6
+        }
+
+        guard case .confirmedByPeer(let peerName, let count, _) = result else {
+            return XCTFail("Expected .confirmedByPeer, got \(result)")
+        }
+        XCTAssertEqual(peerName, "客廳的 iPad")
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(receiverLibrary.photos.count, 1)
+        XCTAssertEqual(receiverSlideshow.photoCount, 1)
+
+        let ackEvents = network.sentControlEvents.filter { $0.hasPrefix("ack:") }
+        XCTAssertEqual(ackEvents.count, 1)
+        XCTAssertTrue(ackEvents.allSatisfy { $0.hasSuffix(":true") })
+    }
+
+    private func runSinglePhotoSend(
+        color: UIColor,
+        ackTimeout: TimeInterval,
+        configureNetwork: (LoopbackNearbyNetwork) -> Void
+    ) async throws -> (SyncState, LoopbackNearbyNetwork) {
+        let img = TestFixtures.makeImageData(width: 400, height: 300, color: color)
+        _ = try senderLibrary.add(imageDataList: [img])
+
+        let network = LoopbackNearbyNetwork()
+        configureNetwork(network)
+
+        let senderNearby = NearbySync(linkAdapter: network.senderEndpoint, invitationTimeout: 2.0, ackTimeout: ackTimeout)
+        let receiverNearby = NearbySync(linkAdapter: network.receiverEndpoint, invitationTimeout: 2.0, ackTimeout: ackTimeout)
+
+        let senderCoordinator = SyncCoordinator(
+            libraryStore: senderLibrary,
+            transport: senderNearby,
+            deviceNameProvider: { "我的 iPhone" }
+        )
+        let receiverCoordinator = SyncCoordinator(
+            libraryStore: receiverLibrary,
+            slideshowController: receiverSlideshow,
+            transport: receiverNearby
+        )
+
+        receiverNearby.startAdvertising()
+        senderNearby.startBrowsing()
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let targetPeer = try XCTUnwrap(senderCoordinator.discoveredPeers.first)
+        let sendTask = Task {
+            await senderCoordinator.send(via: .nearby, to: .nearbyPeer(targetPeer))
+        }
+
+        try await waitUntil { receiverCoordinator.pendingInvitation != nil }
+        let invitation = try XCTUnwrap(receiverCoordinator.pendingInvitation)
+        receiverCoordinator.acceptInvitation(id: invitation.id)
+
+        let result = await sendTask.value
+        return (result, network)
+    }
+
     private func waitUntil(
         timeoutSeconds: TimeInterval = 2.0,
         condition: @escaping @MainActor () -> Bool

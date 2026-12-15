@@ -281,6 +281,8 @@ final class LoopbackNearbyNetwork {
     var suppressAcks = false
     var corruptNextResourceCount = 0
     var disconnectAfterResourceSendCount: Int?
+    var resourceTransferDelay: TimeInterval = 0
+    var senderCompletionDelayAfterDelivery: TimeInterval = 0
 
     init(senderName: String = "我的 iPhone", receiverName: String = "客廳的 iPad") {
         let sender = Endpoint(peerID: "peer-sender", displayName: senderName, network: self)
@@ -429,6 +431,10 @@ final class LoopbackNearbyNetwork {
         onProgress(0.5)
         try await Task.sleep(nanoseconds: 10_000_000)
 
+        if resourceTransferDelay > 0 {
+            try await Task.sleep(nanoseconds: UInt64(resourceTransferDelay * 1_000_000_000))
+        }
+
         if let disconnectAfter = disconnectAfterResourceSendCount,
            currentSendNumber >= disconnectAfter {
             simulateDisconnect()
@@ -457,6 +463,10 @@ final class LoopbackNearbyNetwork {
             stagedFileURL: tempURL,
             errorDescription: nil
         ))
+
+        if senderCompletionDelayAfterDelivery > 0 {
+            try await Task.sleep(nanoseconds: UInt64(senderCompletionDelayAfterDelivery * 1_000_000_000))
+        }
     }
 
     func simulateDisconnect() {

@@ -72,7 +72,7 @@
    - 相框端作為 Advertiser 收到附近裝置的連線請求時，不會自動接收任何檔案，而是將邀請放入 `pendingInvitation` 等候使用者於介面明確按「接受」或「拒絕」。
    - 若 60 秒內未獲確認，系統自動拒絕並清除邀請；一旦拒絕或逾時，傳送張數與資料量必為零。
 4. **先傳 Manifest、逐張 `sendResource`、SHA-256 校驗與逐張 ACK**：
-   - 傳送端先以可靠訊息送出 `SyncPayload` Manifest，再逐張透過 `sendResource` 傳送實際相片檔案並更新進度。
+   - 傳送端先以可靠訊息送出 `SyncPayload` Manifest，再逐張透過 `sendResource` 傳送實際相片檔案並更新進度；ACK 逾時（預設 15 秒）於該檔案 `sendResource` 傳送完成後才開始計算，並預先緩衝在完成回呼前已到達的 ACK。
    - 接收端收到每張相片後，先計算檔案位元組的 SHA-256，與 Manifest 比對完全吻合並成功寫入 `LibraryStore` 後，才回傳對應該 `photo_id` 的正面 ACK。
    - 若檔案損毀（SHA-256 不符）、缺少 ACK 或中途斷線，接收端拒絕匯入損毀資料，傳送端絕不謊報成功，並將已成功確認與失敗待重試的項目分開列明。
 5. **誠實呈現 iCloud 上載與裝置接收差異**：
