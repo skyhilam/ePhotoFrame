@@ -1,0 +1,168 @@
+import Foundation
+import Observation
+
+/// Keep the original selection fixed, even if iCloud adds photos while the
+/// consent sheet is open. A choice here never changes the editor's AI options.
+@MainActor @Observable
+final class SendPlan {
+    enum Step: Equatable {
+        case checking, missingKey, consent, processing, issue, review, destination, sending, result
+    }
+
+    let photos: [Photo]
+    let keys: any APIKeyStore
+    private let library: LibraryStore
+    private let enhancer: EnhancementCoordinator
+    private var stopped = false
+    private(set) var step: Step
+    private(set) var uploads: [Photo] = []
+    private(set) var edits: [UUID: Photo] = [:]
+    private(set) var checked = 0
+    private(set) var processed = 0
+    private(set) var issue = ""
+    private(set) var needsKey = false
+    var originals: Set<UUID> = []
+    var reviewIndex = 0
+
+    init(library: LibraryStore, enhancer: EnhancementCoordinator, keys: any APIKeyStore) {
+        self.library = library
+        self.enhancer = enhancer
+        self.keys = keys
+        photos = library.photos
+        step = library.aiSettings.masterEnabled && photos.contains(where: { $0.options.hasAnyEnabled })
+            ? .checking : .destination
+    }
+
+    var reviewPhotos: [Photo] { photos.compactMap { edits[$0.id] } }
+    var selectedEdits: [UUID: Photo] { edits.filter { !originals.contains($0.key) } }
+
+    func check() async {
+        while step == .checking && checked < photos.count && !stopped && !Task.isCancelled {
+            let photo = photos[checked]
+            if photo.options.hasAnyEnabled {
+                // Core checks effective options and the cached fingerprint
+                // before requiring consent. This pass cannot make API calls.
+                do {
+                    let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: false)
+                    record(outcome, for: photo)
+                } catch AIError.consentRequired {
+                    uploads.append(photo)
+                } catch {
+                    guard step == .checking, !stopped, !Task.isCancelled else { return }
+                    issue = "未能讀取第 \(checked + 1) 張原相，請檢查本機儲存空間或重新加入相片。"
+                    step = .issue
+                    return
+                }
+            }
+            checked += 1
+        }
+        guard step == .checking, !stopped, !Task.isCancelled else { return }
+        if uploads.isEmpty {
+            finishEditing()
+        } else {
+            checkKey()
+        }
+    }
+
+    func keySaved() {
+        if step == .missingKey {
+            checkKey()
+        } else {
+            needsKey = false
+            issue = "已儲存新 Key，請按「重試」再次處理這張相片。"
+        }
+    }
+
+    func checkKey() {
+        do {
+            let hasKey = try keys.loadAPIKey() != nil
+            issue = hasKey ? "" : "尚未設定 Gemini API Key。你也可以跳過修圖，直接傳原相。"
+            step = hasKey ? .consent : .missingKey
+        } catch {
+            issue = "未能讀取 Keychain，請解鎖裝置後再試，或直接傳原相。"
+            step = .missingKey
+        }
+    }
+
+    func cancel() {
+        stopped = true
+        if step == .processing, uploads.indices.contains(processed) {
+            enhancer.cancel(photoID: uploads[processed].id)
+        }
+    }
+
+    func consent() {
+        guard step == .consent else { return }
+        step = .processing
+    }
+
+    func process() async {
+        guard step == .processing else { return }
+        while processed < uploads.count && !stopped && !Task.isCancelled {
+            let photo = uploads[processed]
+            needsKey = false
+            guard let current = library.photos.first(where: { $0.id == photo.id }),
+                  current.options == photo.options, current.originalFilename == photo.originalFilename else {
+                issue = "這張相片或設定已更改，請改用原相或關閉後重新傳送。"
+                step = .issue
+                return
+            }
+            do {
+                let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: true)
+                guard !stopped, !Task.isCancelled else { return }
+                record(outcome, for: photo)
+                processed += 1
+            } catch {
+                guard !stopped, !Task.isCancelled else { return }
+                switch error {
+                case AIError.server(let status, _):
+                    issue = "Google 未能完成修圖（HTTP \(status)），請稍後再試。"
+                case let error as AIError:
+                    needsKey = error == .unauthorized || error == .missingKey
+                    issue = error.localizedDescription
+                default:
+                    issue = "未能讀取或儲存相片，請檢查裝置的可用空間。"
+                }
+                step = .issue
+                return
+            }
+        }
+        if !stopped && !Task.isCancelled { finishEditing() }
+    }
+
+    private func record(_ outcome: EnhancementOutcome, for photo: Photo) {
+        switch outcome {
+        case let .enhanced(filename, fingerprint), let .reusedCached(filename, fingerprint):
+            var result = photo
+            result.processedFilename = filename
+            result.processedFingerprint = fingerprint
+            edits[photo.id] = result
+        case .usedOriginal: break
+        }
+    }
+
+    func resume(skipCurrent: Bool) {
+        guard step == .issue else { return }
+        if checked < photos.count {
+            if skipCurrent { checked += 1 }
+            step = .checking
+        } else {
+            if skipCurrent { processed += 1 }
+            step = .processing
+        }
+    }
+
+    private func finishEditing() {
+        step = edits.isEmpty ? .destination : .review
+    }
+
+    func useOriginals() {
+        originals = Set(photos.map(\.id))
+        step = .destination
+    }
+
+    func chooseDestination() { step = .destination }
+    func review() { step = .review }
+    func startSending() { step = .sending }
+    func showResult() { step = .result }
+}

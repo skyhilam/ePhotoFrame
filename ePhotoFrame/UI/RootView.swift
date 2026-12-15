@@ -8,12 +8,24 @@ struct RootView: View {
         case photo, room
         var id: String { rawValue }
     }
+    private enum Sheet: String, Identifiable {
+        case settings, send
+        var id: String { rawValue }
+    }
+
     private struct PreviewRequest: Equatable {
         let photo: Photo?
         let enabled: Bool
     }
 
     @Environment(LibraryStore.self) private var library
+    @Environment(EnhancementCoordinator.self) private var enhancer
+    @Environment(SlideshowController.self) private var player
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("nearbyVisible") private var visible = UIDevice.current.userInterfaceIdiom == .pad
+    @State private var session: FrameSync?
+    @State private var sheet: Sheet?
+    private let keys = KeychainAPIKeyStore()
     @Environment(\.horizontalSizeClass) private var widthClass
     @State private var mode: Mode = UIDevice.current.userInterfaceIdiom == .pad ? .frame : .editor
     @State private var edits = EditorEdits()
@@ -33,23 +45,36 @@ struct RootView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if mode == .editor {
-                EditorView(
-                    preview: currentPreview,
-                    addPhotos: { showingPicker = true },
-                    showPhoto: { presentation = .photo },
-                    showRoom: { presentation = .room },
-                    send: beginSend
-                )
+        Group {
+            if let session {
+                gallery(session)
             } else {
-                frameContent
+                ProgressView().onAppear {
+                    session = FrameSync(library: library, player: player)
+                }
             }
         }
         .background(GalleryBackground())
         .foregroundStyle(Theme.Text.primary)
         .tint(Theme.Accent.gold)
+        .environment(edits)
+    }
+
+    private func gallery(_ session: FrameSync) -> some View {
+        VStack(spacing: 0) {
+            if mode == .editor {
+                header
+                EditorView(
+                    preview: currentPreview,
+                    addPhotos: { showingPicker = true },
+                    showPhoto: { presentation = .photo },
+                    showRoom: { presentation = .room },
+                    send: { sheet = .send }
+                )
+            } else {
+                FrameView(sync: session.sync, onEdit: { mode = .editor }) { header }
+            }
+        }
         .animation(Theme.Motion.fade, value: mode)
         .overlay {
             if importing {
@@ -60,6 +85,28 @@ struct RootView: View {
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
                 }
             }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            await session.sync.startReceiving(for: .iCloudDrive)
+        }
+        .onChange(of: visible, initial: true) { _, enabled in session.setVisibility(enabled) }
+        .onChange(of: mode, initial: true) { _, mode in
+            session.sync.attachSlideshowController(mode == .frame ? player : nil)
+        }
+        .receivePanel(session, enabled: sheet == nil && presentation == nil && !showingPicker)
+        .sheet(item: $sheet) { item in
+            Group {
+                switch item {
+                case .settings:
+                    SettingsView(session: session, keys: keys, visible: $visible)
+                case .send:
+                    SendView(session: session, plan: SendPlan(library: library, enhancer: enhancer, keys: keys))
+                }
+            }
+            .receivePanel(session)
+            .tint(Theme.Accent.gold)
+            .preferredColorScheme(.dark)
         }
         .photosPicker(
             isPresented: $showingPicker, selection: $items, maxSelectionCount: nil,
@@ -109,8 +156,8 @@ struct RootView: View {
                         }
                 }
             }
+            .receivePanel(session)
         }
-        .environment(edits)
     }
 
     private var header: some View {
@@ -188,6 +235,9 @@ struct RootView: View {
                 Button("實景預覽", systemImage: "ipad.landscape") { presentation = .room }
                     .disabled(currentPreview?.display == nil)
             }
+            Divider()
+            Button("設定", systemImage: "gearshape") { sheet = .settings }
+                .keyboardShortcut(",", modifiers: .command)
             Button("編輯提示", systemImage: "questionmark.circle") {
                 notice = "左右掃以切換相片，長按可查看原相。修圖後點按「比較原相」，再左右拖動分隔線。移除相片後可點按「復原」取回。"
             }
@@ -195,28 +245,6 @@ struct RootView: View {
             toolbarIcon("ellipsis")
         }
         .accessibilityLabel("更多選項")
-    }
-
-    // Integration point for the frame player.
-    private var frameContent: some View {
-        VStack(spacing: Theme.Space.gutter) {
-            if library.selectedPhoto == nil {
-                ContentUnavailableView {
-                    Label("相框暫時沒有相片", systemImage: "photo.on.rectangle.angled")
-                } actions: {
-                    Button("加入相片") {
-                        mode = .editor
-                        showingPicker = true
-                    }
-                    .buttonStyle(GoldButtonStyle())
-                    .frame(maxWidth: 280)
-                }
-            } else {
-                roomScene
-            }
-        }
-        .frame(maxWidth: Theme.Space.maxWidth, maxHeight: .infinity)
-        .padding(Theme.Space.gutter)
     }
 
     private var roomScene: some View {
@@ -247,10 +275,5 @@ struct RootView: View {
         } catch {
             notice = "未能加入相片。請確認相片已下載至裝置、格式受支援及有足夠儲存空間，再重新選取。"
         }
-    }
-
-    // The send flow owns destination selection, Google consent and processing.
-    private func beginSend() {
-        notice = "傳送功能尚未接駁。相片仍保留在此裝置，未有上傳或傳送。"
     }
 }
