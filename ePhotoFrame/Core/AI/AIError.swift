@@ -7,6 +7,7 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     case offline
     case unauthorized
     case rateLimited
+    case rejected(status: Int, category: GeminiErrorCategory)
     case server(status: Int, message: String)
     case invalidResponse
     case noImage
@@ -22,18 +23,17 @@ public enum AIError: LocalizedError, Equatable, Sendable {
         case .missingKey:
             return "未設定 Gemini API Key，請先喺設定輸入，或者改為直接傳送原相。"
         case .consentRequired:
-            return "需要你明確同意將相片上傳至 Google Gemini，先至可以自動修圖。"
+            return "需要你明確同意經第三方代理（\(GeminiImageClient.proxyHost)）將相片與 API Key 轉交 Google Gemini，先至可以自動修圖。"
         case .offline:
             return "目前離線或網絡連接中斷，未能執行 AI 修圖，你可以改為直接傳送原相。"
         case .unauthorized:
             return "Gemini API Key 無效或未獲授權（HTTP 401），請檢查設定或改用原相。"
         case .rateLimited:
             return "Gemini API 請求過於頻繁（HTTP 429），請稍後再試或改用原相。"
-        case .server(let status, let message):
-            if message.isEmpty {
-                return "Gemini 伺服器錯誤（HTTP \(status)），你可以改為直接傳送原相。"
-            }
-            return "Gemini 伺服器錯誤（HTTP \(status)）：\(message)"
+        case .rejected(let status, let category):
+            return "\(category.localizedReason)（HTTP \(status) · \(category.code)）"
+        case .server(let status, _):
+            return "Gemini 伺服器錯誤（HTTP \(status)），你可以改為直接傳送原相。"
         case .invalidResponse:
             return "未能解析 Gemini API 回傳資料，你可以改為直接傳送原相。"
         case .noImage:
@@ -49,6 +49,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "請到設定頁面輸入有效的 Gemini API Key，或選擇「直接用原相」。"
         case .consentRequired:
             return "請閱讀上傳私隱說明並點選同意，或關閉 AI 直接使用原相。"
+        case .rejected(_, let category):
+            return category.recoverySuggestion
         case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled:
             return "可稍後重試，或直接保留並傳送原相。"
         }

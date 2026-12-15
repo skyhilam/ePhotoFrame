@@ -20,22 +20,37 @@ public protocol ImageEnhancingClient: Sendable {
     ) async throws -> EnhancedImageResult
 }
 
-/// Google Gemini Nano Banana 3 REST 客戶端（Interactions API）。
-public final class GeminiImageClient: ImageEnhancingClient, @unchecked Sendable {
-    public static let endpointURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
+public protocol GeminiModelChecking: Sendable {
+    func checkModelAccess(apiKey: String) async throws
+}
+
+/// 經既有 Cloud Run HTTPS 代理轉交 Google Gemini Nano Banana 3 REST 請求，不自動直連、不跟隨重新導向。
+public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking, @unchecked Sendable {
+    public static let proxyHost = "gemini-proxy-7q2xnikoga-uc.a.run.app"
+    public static let baseURL = URL(string: "https://\(proxyHost)/v1beta")!
+    public static let endpointURL = URL(string: "https://\(proxyHost)/v1beta/interactions")!
     public static let modelName = "gemini-nano-banana-3"
+    public static let modelCheckURL = URL(string: "https://\(proxyHost)/v1beta/models/\(modelName)")!
     public static let apiRevision = "2026-05-20"
     public static let outputMimeType = "image/jpeg"
 
     private let session: URLSession
-    private let endpointURL: URL
+    public let endpointURL: URL
+    public let modelCheckURL: URL
+    public let bundleIdentifier: String?
+    private let redirectBlocker = RedirectBlockingDelegate()
 
     public init(
         session: URLSession = .shared,
-        endpointURL: URL = GeminiImageClient.endpointURL
+        endpointURL: URL = GeminiImageClient.endpointURL,
+        modelCheckURL: URL? = nil,
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
     ) {
         self.session = session
         self.endpointURL = endpointURL
+        self.modelCheckURL = modelCheckURL ?? Self.defaultModelCheckURL(for: endpointURL)
+        let trimmedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bundleIdentifier = (trimmedBundleID?.isEmpty == false) ? trimmedBundleID : nil
     }
 
     public func enhanceImage(
@@ -45,11 +60,7 @@ public final class GeminiImageClient: ImageEnhancingClient, @unchecked Sendable 
         expandToFourByThree: Bool,
         apiKey: String
     ) async throws -> EnhancedImageResult {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
-            throw AIError.missingKey
-        }
-
+        let trimmedKey = try validateAPIKey(apiKey)
         try checkCancelled()
 
         let requestBody = GeminiInteractionRequest(
@@ -68,23 +79,62 @@ public final class GeminiImageClient: ImageEnhancingClient, @unchecked Sendable 
 
         let bodyData: Data
         do {
-            let encoder = JSONEncoder()
-            bodyData = try encoder.encode(requestBody)
+            bodyData = try JSONEncoder().encode(requestBody)
         } catch {
             throw AIError.invalidResponse
         }
 
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.setValue(trimmedKey, forHTTPHeaderField: "x-goog-api-key")
+        var request = makeBaseRequest(url: endpointURL, method: "POST", apiKey: trimmedKey)
         request.setValue(Self.apiRevision, forHTTPHeaderField: "Api-Revision")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = bodyData
 
+        let (data, httpResponse) = try await performRequest(request)
+
+        if (200...299).contains(httpResponse.statusCode) {
+            return try Self.parseImageResponse(data)
+        }
+        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data)
+    }
+
+    /// 僅發送唯讀 GET 查詢模型資料（無相片、無 prompt、不建立 interaction），成功僅表示可讀取模型資料。
+    public func checkModelAccess(apiKey: String) async throws {
+        let trimmedKey = try validateAPIKey(apiKey)
+        try checkCancelled()
+
+        let request = makeBaseRequest(url: modelCheckURL, method: "GET", apiKey: trimmedKey)
+        let (data, httpResponse) = try await performRequest(request)
+
+        if (200...299).contains(httpResponse.statusCode) {
+            return
+        }
+        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data)
+    }
+
+    private func validateAPIKey(_ apiKey: String) throws -> String {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw AIError.missingKey
+        }
+        return trimmedKey
+    }
+
+    private func makeBaseRequest(url: URL, method: String, apiKey: String) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        if let bundleIdentifier {
+            request.setValue(bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+        }
+        return request
+    }
+
+    private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: redirectBlocker)
         } catch is CancellationError {
             throw AIError.cancelled
         } catch let urlError as URLError {
@@ -98,19 +148,7 @@ public final class GeminiImageClient: ImageEnhancingClient, @unchecked Sendable 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw AIError.invalidResponse
         }
-
-        switch httpResponse.statusCode {
-        case 200...299:
-            return try Self.parseImageResponse(data)
-        case 401:
-            throw AIError.unauthorized
-        case 429:
-            throw AIError.rateLimited
-        default:
-            let rawMessage = Self.extractErrorMessage(from: data)
-            let safeMessage = AIError.sanitizeServerMessage(rawMessage, redacting: trimmedKey)
-            throw AIError.server(status: httpResponse.statusCode, message: safeMessage)
-        }
+        return (data, httpResponse)
     }
 
     private func checkCancelled() throws {
@@ -135,6 +173,41 @@ public final class GeminiImageClient: ImageEnhancingClient, @unchecked Sendable 
         default:
             return .offline
         }
+    }
+
+    private static func mapHTTPFailure(statusCode: Int, data: Data) -> AIError {
+        switch statusCode {
+        case 401:
+            return .unauthorized
+        case 429:
+            return .rateLimited
+        case 400, 403, 404, 413:
+            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data)
+            return .rejected(status: statusCode, category: category)
+        case 300...399:
+            return .server(status: statusCode, message: "GEM-REDIRECT-BLOCKED")
+        default:
+            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data)
+            return .server(status: statusCode, message: category.code)
+        }
+    }
+
+    private static func defaultModelCheckURL(for endpointURL: URL) -> URL {
+        if endpointURL == Self.endpointURL {
+            return Self.modelCheckURL
+        }
+        if endpointURL.lastPathComponent == "interactions" {
+            return endpointURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("models")
+                .appendingPathComponent(Self.modelName)
+        }
+        if endpointURL.lastPathComponent == "v1beta" {
+            return endpointURL
+                .appendingPathComponent("models")
+                .appendingPathComponent(Self.modelName)
+        }
+        return Self.modelCheckURL
     }
 
     static func parseImageResponse(_ data: Data) throws -> EnhancedImageResult {
@@ -184,17 +257,18 @@ public final class GeminiImageClient: ImageEnhancingClient, @unchecked Sendable 
 
         throw AIError.noImage
     }
+}
 
-    private static func extractErrorMessage(from data: Data) -> String {
-        if let envelope = try? JSONDecoder().decode(GeminiErrorEnvelope.self, from: data),
-           let message = envelope.error?.message,
-           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return message
-        }
-        if let text = String(data: data, encoding: .utf8) {
-            return text
-        }
-        return ""
+/// 阻止任何 HTTP 重新導向，避免在重新導向時將 API Key 或相片傳送至第三方主機。
+final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -250,13 +324,5 @@ private struct GeminiInteractionResponse: Decodable {
         let type: String?
         let data: String?
         let mime_type: String?
-    }
-}
-
-private struct GeminiErrorEnvelope: Decodable {
-    let error: ErrorBody?
-
-    struct ErrorBody: Decodable {
-        let message: String?
     }
 }

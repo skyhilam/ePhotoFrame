@@ -124,8 +124,11 @@ final class SendPlan {
             } catch {
                 guard !stopped, !Task.isCancelled else { return }
                 switch error {
-                case AIError.server(let status, _):
-                    issue = "Google 未能完成修圖（HTTP \(status)），請稍後再試。"
+                case let AIError.rejected(_, category):
+                    needsKey = category.needsKeyChange
+                    issue = error.localizedDescription
+                case AIError.server(let status, _) where status >= 500:
+                    issue = "Google 伺服器暫時未能完成修圖（HTTP \(status)），請稍後再試或改用原相。"
                 case let error as AIError:
                     needsKey = error == .unauthorized || error == .missingKey
                     issue = error.localizedDescription
