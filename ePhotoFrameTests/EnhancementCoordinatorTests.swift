@@ -197,4 +197,258 @@ final class EnhancementCoordinatorTests: XCTestCase {
             XCTAssertEqual(error, .cancelled)
         }
     }
+
+    private func makeSuccessResponseData(color: UIColor) throws -> Data {
+        let processedImage = TestFixtures.makeImageData(width: 640, height: 480, color: color)
+        let responseJSON: [String: Any] = [
+            "steps": [[
+                "type": "model_output",
+                "content": [[
+                    "type": "image",
+                    "mime_type": "image/jpeg",
+                    "data": processedImage.base64EncodedString()
+                ]]
+            ]]
+        ]
+        return try JSONSerialization.data(withJSONObject: responseJSON)
+    }
+
+    func testOptionChangeWhileInFlightReplansWithNewOptions() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .orange)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .yellow)
+        MockURLProtocol.setHandler(delayNanoseconds: 300_000_000) { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let firstTask = Task {
+            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        libraryStore.setOption(photo: photoID, option: .quality, value: false)
+        let secondTask = Task {
+            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        }
+
+        do {
+            _ = try await firstTask.value
+            XCTFail("Expected first in-flight request to be cancelled after option change")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        // 舊 entry 被取代退出後，新 entry 仍在進行中，photoID 應保持處理中狀態
+        XCTAssertTrue(coordinator.isProcessing(photoID: photoID))
+
+        let secondOutcome = try await secondTask.value
+        let expectedFingerprint = EnhancementCoordinator.makeFingerprint(
+            originalData: wide,
+            effectiveOptions: EnhancementOptions(quality: false, expand: true, pose: true)
+        )
+        guard case .enhanced(_, let secondFingerprint) = secondOutcome else {
+            return XCTFail("Expected .enhanced for replanned request")
+        }
+        XCTAssertEqual(secondFingerprint, expectedFingerprint)
+
+        let lastBody = try XCTUnwrap(MockURLProtocol.requests().last?.bodyData)
+        let lastJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: lastBody) as? [String: Any])
+        let lastInput = try XCTUnwrap(lastJSON["input"] as? [[String: Any]])
+        let lastPrompt = try XCTUnwrap(lastInput.first?["text"] as? String)
+        XCTAssertFalse(lastPrompt.contains("畫質修復"))
+        XCTAssertTrue(lastPrompt.contains("智能擴圖"))
+        XCTAssertTrue(lastPrompt.contains("自然修姿"))
+
+        let storedPhoto = try XCTUnwrap(libraryStore.photos.first(where: { $0.id == photoID }))
+        XCTAssertEqual(storedPhoto.processedFingerprint, secondFingerprint)
+        XCTAssertFalse(coordinator.isProcessing(photoID: photoID))
+    }
+
+    func testConsentChangeWhileInFlightStartsNewRequest() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .purple)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let detector = GatedPersonDetector()
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: detector),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .magenta)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let firstTask = Task {
+            try await coordinator.enhance(photoID: photoID, consentGranted: false)
+        }
+        await detector.waitUntilFirstCallStarted()
+
+        // 在確定 firstTask 停於 planner 後安排釋放，避免在未修復前共用 task 時永久等待
+        let releaseTask = Task {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            await detector.releaseFirstCall()
+        }
+
+        let secondOutcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        _ = await releaseTask.value
+
+        let expectedFingerprint = EnhancementCoordinator.makeFingerprint(
+            originalData: wide,
+            effectiveOptions: EnhancementOptions(quality: true, expand: true, pose: true)
+        )
+        guard case .enhanced(_, let secondFingerprint) = secondOutcome else {
+            return XCTFail("Expected .enhanced for request with consentGranted = true")
+        }
+        XCTAssertEqual(secondFingerprint, expectedFingerprint)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        do {
+            _ = try await firstTask.value
+            XCTFail("Expected initial unconsented request to be cancelled")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertFalse(coordinator.isProcessing(photoID: photoID))
+    }
+
+    func testCancelledTaskAfterSaveProcessedDoesNotAttachResult() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .brown)
+        let hookStorage = SaveProcessedHookStorage(wrapping: storage)
+        let localStore = LibraryStore(storage: hookStorage)
+        let added = try localStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: localStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .gray)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        hookStorage.onSaveProcessed = {
+            MainActor.assumeIsolated {
+                coordinator.cancel(photoID: photoID)
+            }
+        }
+
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            XCTFail("Expected AIError.cancelled when cancelled before MainActor attachProcessedResult")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        let storedPhoto = try XCTUnwrap(localStore.photos.first(where: { $0.id == photoID }))
+        XCTAssertNil(storedPhoto.processedFilename)
+        XCTAssertNil(storedPhoto.processedFingerprint)
+        XCTAssertFalse(coordinator.isProcessing(photoID: photoID))
+    }
+}
+
+private actor GatedPersonDetector: PersonDetector {
+    private var callIndex = 0
+    private var firstCallStarted = false
+    private var firstCallReleased = false
+    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func containsPerson(in imageData: Data) async -> Bool {
+        callIndex += 1
+        if callIndex == 1 {
+            firstCallStarted = true
+            let waiters = startedWaiters
+            startedWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+
+            if !firstCallReleased {
+                await withCheckedContinuation { continuation in
+                    releaseWaiters.append(continuation)
+                }
+            }
+        }
+        return true
+    }
+
+    func waitUntilFirstCallStarted() async {
+        if firstCallStarted { return }
+        await withCheckedContinuation { continuation in
+            startedWaiters.append(continuation)
+        }
+    }
+
+    func releaseFirstCall() {
+        firstCallReleased = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
+private final class SaveProcessedHookStorage: PhotoStoring, @unchecked Sendable {
+    private let wrapped: PhotoStorage
+    var onSaveProcessed: (@Sendable () -> Void)?
+
+    init(wrapping wrapped: PhotoStorage) {
+        self.wrapped = wrapped
+    }
+
+    var baseDirectory: URL { wrapped.baseDirectory }
+    var originalsDirectory: URL { wrapped.originalsDirectory }
+    var processedDirectory: URL { wrapped.processedDirectory }
+    var libraryFileURL: URL { wrapped.libraryFileURL }
+
+    func load() -> LibraryLoadResult { wrapped.load() }
+    func save(_ manifest: LibraryManifest) throws { try wrapped.save(manifest) }
+
+    func saveOriginal(data: Data, preferredExtension: String?, id: UUID) throws -> String {
+        try wrapped.saveOriginal(data: data, preferredExtension: preferredExtension, id: id)
+    }
+
+    func saveProcessed(data: Data, photoID: UUID, fingerprint: String, fileExtension: String) throws -> String {
+        let filename = try wrapped.saveProcessed(
+            data: data,
+            photoID: photoID,
+            fingerprint: fingerprint,
+            fileExtension: fileExtension
+        )
+        onSaveProcessed?()
+        return filename
+    }
+
+    func loadOriginalData(filename: String) throws -> Data { try wrapped.loadOriginalData(filename: filename) }
+    func loadProcessedData(filename: String) throws -> Data { try wrapped.loadProcessedData(filename: filename) }
+    func originalURL(for filename: String) -> URL { wrapped.originalURL(for: filename) }
+    func processedURL(for filename: String) -> URL { wrapped.processedURL(for: filename) }
+    func processedFileExists(filename: String) -> Bool { wrapped.processedFileExists(filename: filename) }
+
+    func thumbnail(for filename: String, isProcessed: Bool, maxPixelSize: Int) -> CGImage? {
+        wrapped.thumbnail(for: filename, isProcessed: isProcessed, maxPixelSize: maxPixelSize)
+    }
+
+    func cleanupUnreferencedFiles(referencedOriginals: Set<String>, referencedProcessed: Set<String>) {
+        wrapped.cleanupUnreferencedFiles(referencedOriginals: referencedOriginals, referencedProcessed: referencedProcessed)
+    }
 }
