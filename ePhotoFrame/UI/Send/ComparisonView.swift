@@ -54,6 +54,20 @@ struct ComparisonView: View {
         }
     }
 
+    static func selectionTitle(for plan: SendPlan, photoID: UUID) -> String {
+        "目前用：\(plan.resultTitle(for: photoID))"
+    }
+
+    static func staleWarning(selected: Bool) -> String {
+        selected
+            ? "舊修圖與目前設定不符，已明確選用「用舊修圖」傳送。"
+            : "\(PhotoResult.stale.title)：舊修圖與目前設定不符，只有選「用舊修圖」才會傳送。"
+    }
+
+    static func staleMessage(selected: Bool, preview: EditorPreview) -> String {
+        "\(staleWarning(selected: selected))\n\(preview.redo)"
+    }
+
     private func comparisonPage(_ request: Request, index: Int, total: Int) -> some View {
         let last = index == total - 1
         let id = request.photo.id
@@ -66,16 +80,23 @@ struct ComparisonView: View {
                 let selected = plan.usesEdit(id)
                 let result = plan.results[id] ?? preview.result
                 VStack(spacing: Theme.Space.xs) {
-                    Label(plan.resultTitle(for: id), systemImage: selected ? "checkmark.circle.fill" : "photo")
+                    Label(Self.selectionTitle(for: plan, photoID: id), systemImage: selected ? "checkmark.circle.fill" : "photo")
                         .font(Theme.Typography.action)
                         .foregroundStyle(selected ? Theme.Accent.gold : Theme.Text.primary)
-                    if result == .stale {
-                        Label("舊修圖與目前設定不符，只有選「用舊修圖」才會傳送。", systemImage: "clock.badge.exclamationmark")
+                    if result == .enhanced || result == .reusedCached {
+                        Text(selected ? "修圖\(result.title)。" : "已有\(result.title)的修圖，目前已改選原相。")
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Text.secondary)
+                    } else if result == .stale {
+                        Label(Self.staleWarning(selected: selected), systemImage: "clock.badge.exclamationmark")
                             .font(Theme.Typography.body)
                             .foregroundStyle(Theme.Status.warning)
+                        Text(preview.redo)
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Text.secondary)
                     }
-                    if preview.identical {
-                        Text("修圖與原相相同，沒有可見變化。").font(Theme.Typography.body)
+                    if let notice = preview.changeNotice {
+                        Text(notice).font(Theme.Typography.body)
                     }
                 }
                 .padding(Theme.Space.md)
@@ -138,6 +159,12 @@ extension ComparisonView {
         @Environment(LibraryStore.self) private var library
         @State private var preview: EditorPreview?
 
+        static let staleWarning = "\(PhotoResult.stale.title)：修圖與目前設定不符。"
+
+        static func staleMessage(for preview: EditorPreview) -> String {
+            "\(staleWarning)\n\(preview.redo)"
+        }
+
         var body: some View {
             let enabled = library.aiSettings.masterEnabled
             VStack(spacing: Theme.Space.gutter) {
@@ -148,8 +175,14 @@ extension ComparisonView {
                         ComparisonSlider(original: original, processed: processed)
                         if let notice = preview.changeNotice { Text(notice) }
                         if !preview.matchesSettings {
-                            Label("修圖與目前設定不符。", systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(Theme.Status.warning)
+                            VStack(spacing: Theme.Space.xs) {
+                                Label(Self.staleWarning, systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(Theme.Status.warning)
+                                Text(preview.redo)
+                                    .font(Theme.Typography.body)
+                                    .foregroundStyle(Theme.Text.secondary)
+                            }
+                            .accessibilityElement(children: .combine)
                         }
                     } else {
                         Label("未能讀取相片，請返回相片頁檢查檔案。", systemImage: "exclamationmark.triangle")

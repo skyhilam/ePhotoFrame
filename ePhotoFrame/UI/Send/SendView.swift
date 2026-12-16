@@ -134,7 +134,11 @@ struct SendView: View {
                     .buttonStyle(GoldButtonStyle())
                     .disabled(matching == 0)
                     .opacity(matching == 0 ? 0.55 : 1)
-                    .accessibilityLabel("使用已有修圖，\(matching) 張符合目前設定，其餘 \(plan.photos.count - matching) 張用原相")
+                    .accessibilityLabel(matching == 0
+                        ? "使用已有修圖，沒有符合目前設定的修圖"
+                        : matching == plan.photos.count
+                            ? "使用已有修圖，全部 \(matching) 張都符合目前設定"
+                            : "使用已有修圖，\(matching) 張符合目前設定，其餘 \(plan.photos.count - matching) 張用原相")
                     if matching > 0 {
                         Text(matching == plan.photos.count ? "全部修圖都符合目前設定。" : "只用符合目前設定的修圖，其餘 \(plan.photos.count - matching) 張用原相。")
                     } else {

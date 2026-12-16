@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import ePhotoFrame
 
@@ -394,5 +395,81 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(cloudPlan.step, .result)
         cloudPlan.startSending()
         XCTAssertEqual(cloudPlan.step, .sending)
+    }
+
+    func testStaleComparisonIncludesRedoGuidanceAndVersionStatusWithoutAIOrPendingChanges() async throws {
+        let differentEdit = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+        let photo = library.photos[0]
+        let original = try library.storage.loadOriginalData(filename: photo.originalFilename)
+        let merged = "\(EnhancementCoordinator.sha256Hex(for: original))|q=1,e=1,p=0|old|old"
+        let legacyFingerprint = EnhancementCoordinator.sha256Hex(for: Data(merged.utf8))
+        let filename = try library.storage.saveProcessed(
+            data: differentEdit, photoID: photo.id, fingerprint: legacyFingerprint, fileExtension: "jpg"
+        )
+        library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: legacyFingerprint)
+        let legacyPhoto = library.photos[0]
+
+        let plan = makePlan()
+        await plan.loadVersions()
+        plan.review()
+        let stale = await EditorPreview.load(legacyPhoto, masterEnabled: true, storage: library.storage)
+        plan.acceptPreview(stale)
+
+        XCTAssertEqual(plan.results[legacyPhoto.id], .stale)
+        XCTAssertFalse(plan.usesEdit(legacyPhoto.id))
+        XCTAssertNil(stale.changeNotice)
+        XCTAssertEqual(ComparisonView.selectionTitle(for: plan, photoID: legacyPhoto.id), "目前用：原相")
+
+        let unselectedMessage = ComparisonView.staleMessage(selected: false, preview: stale)
+        XCTAssertTrue(unselectedMessage.contains("舊修圖，未套用"))
+        XCTAssertTrue(unselectedMessage.contains("只有選「用舊修圖」才會傳送"))
+        XCTAssertTrue(unselectedMessage.contains(stale.redo))
+        XCTAssertEqual(stale.redo, "要用目前設定重修，請在「相片」按「開始修圖」。")
+        XCTAssertFalse(stale.redo.contains("傳送"))
+
+        let localMessage = ComparisonView.Local.staleMessage(for: stale)
+        XCTAssertTrue(localMessage.contains("舊修圖，未套用"))
+        XCTAssertTrue(localMessage.contains("修圖與目前設定不符"))
+        XCTAssertTrue(localMessage.contains(stale.redo))
+
+        plan.selectEdit(true, for: legacyPhoto.id)
+        XCTAssertTrue(plan.usesEdit(legacyPhoto.id))
+        XCTAssertEqual(ComparisonView.selectionTitle(for: plan, photoID: legacyPhoto.id), "目前用：舊修圖（已明確選用）")
+        let selectedMessage = ComparisonView.staleMessage(selected: true, preview: stale)
+        XCTAssertTrue(selectedMessage.contains("舊修圖與目前設定不符"))
+        XCTAssertTrue(selectedMessage.contains("已明確選用"))
+        XCTAssertFalse(selectedMessage.contains("未套用"))
+        XCTAssertTrue(selectedMessage.contains(stale.redo))
+
+        for size in [CGSize(width: 320, height: 568), CGSize(width: 768, height: 1024)] {
+            let sendHost = UIHostingController(rootView: ComparisonView(plan: plan).environment(library))
+            sendHost.view.frame = CGRect(origin: .zero, size: size)
+            sendHost.view.layoutIfNeeded()
+            let localHost = UIHostingController(rootView: ComparisonView.Local(photo: legacyPhoto).environment(library))
+            localHost.view.frame = CGRect(origin: .zero, size: size)
+            localHost.view.layoutIfNeeded()
+        }
+
+        library.setMaster(false)
+        let masterOff = await EditorPreview.load(library.photos[0], masterEnabled: false, storage: library.storage)
+        XCTAssertTrue(ComparisonView.staleMessage(selected: false, preview: masterOff)
+            .contains("請在「相片」開啟 AI 修圖，再按「開始修圖」重修。"))
+        XCTAssertTrue(ComparisonView.Local.staleMessage(for: masterOff)
+            .contains("請在「相片」開啟 AI 修圖，再按「開始修圖」重修。"))
+
+        library.setMaster(true)
+        for kind in EnhancementOptionKind.allCases {
+            library.setOption(photo: legacyPhoto.id, option: kind, value: false)
+        }
+        let noEffect = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: library.storage)
+        XCTAssertTrue(ComparisonView.staleMessage(selected: false, preview: noEffect)
+            .contains("請在「相片」選擇適用的效果，再按「開始修圖」重修。"))
+
+        _ = try createPendingBatch()
+        let store = PendingSendStore(storage: library.storage)
+        let pendingBytes = try Data(contentsOf: store.fileURL)
+        let afterPending = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: library.storage)
+        XCTAssertTrue(ComparisonView.staleMessage(selected: false, preview: afterPending).contains(afterPending.redo))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), pendingBytes)
     }
 }
