@@ -168,6 +168,8 @@ final class GeminiEndpointTests: XCTestCase {
             ("https://例子.invalid", .nonASCIIOrIDNNotAllowed),
             ("https://proxy.example.invalid/路徑", .nonASCIIOrIDNNotAllowed),
             ("https://xn--fsq.invalid", .nonASCIIOrIDNNotAllowed),
+            // 刻意的主機允許清單例外：localhost 與單段主機 proxy 僅用作拒絕驗證（.invalidHost），
+            // 驗證單段／本機名稱會被拒絕；並非真實主機，亦不會發出任何請求。
             ("https://localhost", .invalidHost),
             ("https://proxy", .invalidHost),
             ("https://proxy.example.invalid.", .invalidHost),
