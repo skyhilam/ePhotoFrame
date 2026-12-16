@@ -376,18 +376,60 @@ public final class LibraryStore {
 
     // MARK: - AI 處理版本與同步接收寫回
 
-    /// 寫入經本機頭面保護管線驗證的自然修姿成果。
+    /// 寫入經本機頭面保護管線驗證的自然修姿成果；須待 `library.json` 成功落盤後才發佈新引用並清理舊檔。
+    public func commitProtectedPoseResult(
+        photoID: UUID,
+        processedFilename: String,
+        fingerprint: String,
+        signature: String
+    ) throws {
+        guard let index = photos.firstIndex(where: { $0.id == photoID }) else {
+            throw LibraryStoreError.photoNotFound(photoID)
+        }
+
+        var updatedPhotos = photos
+        updatedPhotos[index].processedFilename = processedFilename
+        updatedPhotos[index].processedFingerprint = fingerprint
+        updatedPhotos[index].processedOrigin = .protectedPose(signature: signature)
+
+        let manifest = LibraryManifest(
+            schemaVersion: LibraryManifest.currentSchemaVersion,
+            selectedPhotoID: selectedPhotoID,
+            aiSettings: aiSettings,
+            photos: updatedPhotos
+        )
+
+        do {
+            try storage.save(manifest)
+        } catch {
+            // 寫入失敗時保留原有引用與復原堆疊，並只以原有引用清理未被保護的新檔。
+            cleanupOrphanedStorageFiles()
+            throw error
+        }
+
+        photos = updatedPhotos
+        cleanupOrphanedStorageFiles()
+    }
+
+    /// 寫入經本機頭面保護管線驗證的自然修姿成果；儲存失敗時保留原有資料並記錄錯誤訊息。
     public func attachProtectedPoseResult(
         photoID: UUID,
         processedFilename: String,
         fingerprint: String,
         signature: String
     ) {
-        guard let index = photos.firstIndex(where: { $0.id == photoID }) else { return }
-        photos[index].processedFilename = processedFilename
-        photos[index].processedFingerprint = fingerprint
-        photos[index].processedOrigin = .protectedPose(signature: signature)
-        persistAndCleanup()
+        do {
+            try commitProtectedPoseResult(
+                photoID: photoID,
+                processedFilename: processedFilename,
+                fingerprint: fingerprint,
+                signature: signature
+            )
+        } catch LibraryStoreError.photoNotFound {
+            return
+        } catch {
+            storageError = "儲存相片庫設定時發生錯誤：\(error.localizedDescription)"
+        }
     }
 
     /// 寫入同步收件的處理版本並標記為 `.received`（僅供 SyncCoordinator 收件呼叫）。

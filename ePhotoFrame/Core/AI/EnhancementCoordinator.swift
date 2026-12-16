@@ -589,12 +589,25 @@ public final class EnhancementCoordinator {
                 throw error
             }
 
-            self.libraryStore.attachProtectedPoseResult(
-                photoID: photoID,
-                processedFilename: savedFilename,
-                fingerprint: fingerprint,
-                signature: expectedSignature
-            )
+            do {
+                try self.libraryStore.commitProtectedPoseResult(
+                    photoID: photoID,
+                    processedFilename: savedFilename,
+                    fingerprint: fingerprint,
+                    signature: expectedSignature
+                )
+            } catch {
+                let saveError = AIError.librarySaveFailed
+                self.recordFailure(
+                    photoID: photoID,
+                    token: entryToken,
+                    step: step,
+                    stepIndex: 1,
+                    totalSteps: 1,
+                    error: saveError
+                )
+                throw saveError
+            }
             self.clearLastFailure(for: photoID)
 
             return .enhanced(processedFilename: savedFilename, fingerprint: fingerprint)

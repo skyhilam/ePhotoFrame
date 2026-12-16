@@ -14,6 +14,7 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     case noImage
     case unsafeResult(reason: String)
     case settingsChanged
+    case librarySaveFailed
     case cancelled
 
     /// 任何 AI 錯誤都不應阻斷使用者直接傳送原相。
@@ -47,6 +48,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "修圖結果未通過頭面與構圖保護檢查（\(reason)）。未有儲存，已送出的請求可能已收費。"
         case .settingsChanged:
             return "相片或修圖設定在處理期間已更改，已停止後續步驟。"
+        case .librarySaveFailed:
+            return "未能儲存相簿清單，因此未有更新修圖版本。已保留原相及原有版本，已送出的請求可能已收費。"
         case .cancelled:
             return "已取消 AI 修圖。"
         }
@@ -66,6 +69,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return category.recoverySuggestion
         case .unsafeResult:
             return "已保留原相及原有版本，可保留原相或稍後重試。"
+        case .librarySaveFailed:
+            return "已保留原相及原有版本。請檢查裝置可用空間後再自行決定是否重試，重試會再送出一次請求。"
         case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled:
             return "可稍後重試或略過這張。"
         }
