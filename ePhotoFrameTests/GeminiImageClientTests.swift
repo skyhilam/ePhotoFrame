@@ -824,18 +824,25 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertNil(decision)
     }
 
-    func testPromptBuilderIncludesOnlyEnabledOptions() {
-        let allPrompt = PromptBuilder.buildPrompt(for: .default)
-        XCTAssertTrue(allPrompt.contains("畫質修復"))
-        XCTAssertTrue(allPrompt.contains("智能擴圖"))
-        XCTAssertTrue(allPrompt.contains("自然修姿"))
+    func testPromptBuilderProducesSingleFeaturePromptPerStep() throws {
+        let labels = ["畫質修復", "智能擴圖", "自然修姿"]
+        let stepPrompts = EnhancementOptions.default.orderedSteps.map { PromptBuilder.buildPrompt(for: $0) }
+        XCTAssertEqual(stepPrompts.count, 3)
 
-        let qualityOnly = PromptBuilder.buildPrompt(
-            for: EnhancementOptions(quality: true, expand: false, pose: false)
-        )
-        XCTAssertTrue(qualityOnly.contains("畫質修復"))
-        XCTAssertFalse(qualityOnly.contains("智能擴圖"))
-        XCTAssertFalse(qualityOnly.contains("自然修姿"))
+        for (index, prompt) in stepPrompts.enumerated() {
+            let matchedLabels = labels.filter { prompt.contains($0) }
+            XCTAssertEqual(matchedLabels, [labels[index]], "Step \(index) should contain only \(labels[index]): \(prompt)")
+        }
+
+        let qualityOnlySteps = EnhancementOptions(quality: true, expand: false, pose: false).orderedSteps
+        XCTAssertEqual(qualityOnlySteps.count, 1)
+        let qualityOnlyStep = try XCTUnwrap(qualityOnlySteps.first)
+        XCTAssertEqual(qualityOnlyStep, .quality)
+
+        let qualityOnlyPrompt = PromptBuilder.buildPrompt(for: qualityOnlyStep)
+        XCTAssertTrue(qualityOnlyPrompt.contains("畫質修復"))
+        XCTAssertFalse(qualityOnlyPrompt.contains("智能擴圖"))
+        XCTAssertFalse(qualityOnlyPrompt.contains("自然修姿"))
     }
 
     private func assertError(apiKey: String, route: GeminiRoute, verify: (AIError) -> Void) async {
