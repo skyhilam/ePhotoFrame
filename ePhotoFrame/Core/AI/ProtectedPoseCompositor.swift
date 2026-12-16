@@ -4,6 +4,8 @@ import ImageIO
 
 /// 驗證遠端回圖的畫幅、人臉對齊（包含防止臉框下沿進入可修身體區）與背景穩定性，並於保留原相 RGB 色彩空間與位深（8-bit 或 16-bit）的直立緩衝區作頭面保護合成並輸出無損 PNG（若原相未攜帶原始 CGImage，則退回 8-bit sRGB 合成路徑）。
 ///
+/// 記憶體峰值組成（高保真 16-bit 合成階段）：完成 8-bit 背景比較並釋放回圖 8-bit 緩衝區後，僅同時持有呼叫方 8-bit 原相（4 B/px）、唯一持有供原地寫入之高保真原相（8 B/px），以及僅覆蓋可修身體矩形的高保真回圖區域（約 8 × 身體面積比例 B/px），合計約 4 + 8 + 8 × 身體面積比例（B/px），隨後釋放回圖區域緩衝區再進行無損 PNG 編碼。
+///
 /// 像素保真保證範圍：
 /// - 不透明原相（none / noneSkip*）的受保護頭面與背景像素，與「原相以同一色彩空間及位深解碼」的數值逐位元組相同。
 /// - 含透明度的原相（hasAlpha）因 CoreGraphics 僅支援 premultiplied alpha 格式渲染，經 premultiply 與反 premultiply 往返後在半透明像素可能有 ±1 級量子化誤差。
@@ -56,6 +58,58 @@ public enum ProtectedPoseCompositor {
         returnedImageData: Data,
         subjectDetector: any PoseSubjectDetecting
     ) async throws -> Data {
+        let validated = try await validateReturnedAndExtractSource(
+            originalUpright: originalUpright,
+            originalRegions: originalRegions,
+            returnedImageData: returnedImageData,
+            subjectDetector: subjectDetector
+        )
+
+        return try await Task.detached(priority: .userInitiated) {
+            if let rawOriginal = originalUpright.rawSourceImage {
+                return try compositeHighFidelity(
+                    rawOriginal: rawOriginal,
+                    originalOrientation: originalUpright.rawSourceOrientation ?? .up,
+                    expectedWidth: originalUpright.width,
+                    expectedHeight: originalUpright.height,
+                    rawReturnedImage: validated.rawReturnedImage,
+                    rawReturnedOrientation: validated.rawReturnedOrientation,
+                    editableBodyRect: validated.editableBodyRect
+                )
+            } else {
+                guard let returnedRGBA8 = validated.fallbackReturned else {
+                    throw AIError.unsafeResult(reason: "無法讀取模型回傳的圖片")
+                }
+                let compositedBytes = compositeRGBA8(
+                    original: originalUpright,
+                    returned: returnedRGBA8,
+                    editableBodyRect: validated.editableBodyRect
+                )
+
+                do {
+                    return try OrientedImageCodec.encodeLosslessPNG(
+                        rgbaBytes: compositedBytes,
+                        width: originalUpright.width,
+                        height: originalUpright.height
+                    )
+                } catch {
+                    throw AIError.unsafeResult(reason: "無法編碼保護合成後的圖片")
+                }
+            }
+        }.value
+    }
+
+    private static func validateReturnedAndExtractSource(
+        originalUpright: UprightRGBAImage,
+        originalRegions: PoseProtectionRegions,
+        returnedImageData: Data,
+        subjectDetector: any PoseSubjectDetecting
+    ) async throws -> (
+        rawReturnedImage: CGImage,
+        rawReturnedOrientation: CGImagePropertyOrientation,
+        editableBodyRect: PixelRect,
+        fallbackReturned: UprightRGBAImage?
+    ) {
         let preparedReturned: (
             decodedReturned: UprightRGBAImage,
             rawReturnedImage: CGImage,
@@ -100,7 +154,7 @@ public enum ProtectedPoseCompositor {
             throw AIError.unsafeResult(reason: "無法確認回圖中的人物與臉部")
         }
 
-        return try await Task.detached(priority: .userInitiated) {
+        let bodyPx = try await Task.detached(priority: .userInitiated) {
             try validateSecondDetection(secondDetection, against: originalRegions)
 
             let (protectedPx, bodyPx) = pixelRegions(
@@ -122,66 +176,89 @@ public enum ProtectedPoseCompositor {
                 throw AIError.unsafeResult(reason: "回圖背景或構圖位置改變過大")
             }
 
-            if let rawOriginal = originalUpright.rawSourceImage {
-                let originalOrientation = originalUpright.rawSourceOrientation ?? .up
-                let originalPreserved: UprightPreservedImage
-                do {
-                    originalPreserved = try OrientedImageCodec.renderUprightPreservingColor(
-                        rawOriginal,
-                        orientation: originalOrientation
-                    )
-                } catch {
-                    throw AIError.unsafeResult(reason: "無法重建高保真原相緩衝區")
-                }
-
-                guard originalPreserved.width == originalUpright.width,
-                      originalPreserved.height == originalUpright.height else {
-                    throw AIError.unsafeResult(reason: "原相尺寸與高保真緩衝區不一致")
-                }
-
-                let returnedPreserved: UprightPreservedImage
-                do {
-                    returnedPreserved = try OrientedImageCodec.render(
-                        preparedReturned.rawReturnedImage,
-                        orientation: preparedReturned.rawReturnedOrientation,
-                        matching: originalPreserved
-                    )
-                } catch {
-                    throw AIError.unsafeResult(reason: "無法調整回圖至原相色彩空間與解析度")
-                }
-
-                let compositedBytes = compositePreserved(
-                    original: originalPreserved,
-                    returned: returnedPreserved,
-                    editableBodyRect: bodyPx
-                )
-
-                do {
-                    return try OrientedImageCodec.encodeLosslessPNG(
-                        bytes: compositedBytes,
-                        matching: originalPreserved
-                    )
-                } catch {
-                    throw AIError.unsafeResult(reason: "無法編碼保護合成後的圖片")
-                }
-            } else {
-                let compositedBytes = compositeRGBA8(
-                    original: originalUpright,
-                    returned: preparedReturned.decodedReturned,
-                    editableBodyRect: bodyPx
-                )
-
-                do {
-                    return try OrientedImageCodec.encodeLosslessPNG(
-                        rgbaBytes: compositedBytes,
-                        width: originalUpright.width,
-                        height: originalUpright.height
-                    )
-                } catch {
-                    throw AIError.unsafeResult(reason: "無法編碼保護合成後的圖片")
-                }
-            }
+            return bodyPx
         }.value
+
+        // 高保真路徑在背景比較後即不再持有 8-bit 回圖緩衝區，僅 8-bit 退回路徑需要保留。
+        let fallbackReturned: UprightRGBAImage? = originalUpright.rawSourceImage == nil
+            ? preparedReturned.decodedReturned
+            : nil
+
+        return (
+            rawReturnedImage: preparedReturned.rawReturnedImage,
+            rawReturnedOrientation: preparedReturned.rawReturnedOrientation,
+            editableBodyRect: bodyPx,
+            fallbackReturned: fallbackReturned
+        )
+    }
+
+    private static func compositeHighFidelity(
+        rawOriginal: CGImage,
+        originalOrientation: CGImagePropertyOrientation,
+        expectedWidth: Int,
+        expectedHeight: Int,
+        rawReturnedImage: CGImage,
+        rawReturnedOrientation: CGImagePropertyOrientation,
+        editableBodyRect: PixelRect
+    ) throws -> Data {
+        var originalBuffer: (bytes: Data, format: PreservedImageFormat)
+        do {
+            originalBuffer = try OrientedImageCodec.renderUprightBufferPreservingColor(
+                rawOriginal,
+                orientation: originalOrientation
+            )
+        } catch {
+            throw AIError.unsafeResult(reason: "無法重建高保真原相緩衝區")
+        }
+
+        let originalFormat = originalBuffer.format
+        guard originalFormat.width == expectedWidth,
+              originalFormat.height == expectedHeight else {
+            throw AIError.unsafeResult(reason: "原相尺寸與高保真緩衝區不一致")
+        }
+
+        // 限制回圖區域緩衝區的生命週期於合成作用域內，合成完成即釋放後再執行 PNG 編碼。
+        do {
+            let returnedRegion: (bytes: Data, format: PreservedImageFormat)
+            do {
+                returnedRegion = try OrientedImageCodec.renderRegion(
+                    rawReturnedImage,
+                    orientation: rawReturnedOrientation,
+                    targetWidth: originalFormat.width,
+                    targetHeight: originalFormat.height,
+                    region: editableBodyRect,
+                    format: originalFormat
+                )
+            } catch {
+                throw AIError.unsafeResult(reason: "無法調整回圖至原相色彩空間與解析度")
+            }
+
+            compositeBytes(
+                into: &originalBuffer.bytes,
+                returnedBytes: returnedRegion.bytes,
+                width: originalFormat.width,
+                height: originalFormat.height,
+                bitsPerComponent: originalFormat.bitsPerComponent,
+                origBytesPerRow: originalFormat.bytesPerRow,
+                origBytesPerPixel: originalFormat.bytesPerPixel,
+                retBytesPerRow: returnedRegion.format.bytesPerRow,
+                retBytesPerPixel: returnedRegion.format.bytesPerPixel,
+                returnedOriginX: editableBodyRect.minX,
+                returnedOriginY: editableBodyRect.minY,
+                returnedWidth: returnedRegion.format.width,
+                returnedHeight: returnedRegion.format.height,
+                editableBodyRect: editableBodyRect
+            )
+        }
+
+        do {
+            return try OrientedImageCodec.encodeLosslessPNG(
+                bytes: originalBuffer.bytes,
+                matching: originalFormat
+            )
+        } catch {
+            throw AIError.unsafeResult(reason: "無法編碼保護合成後的圖片")
+        }
     }
 
     private static func validateSecondDetection(
@@ -322,13 +399,14 @@ public enum ProtectedPoseCompositor {
         returned: UprightPreservedImage,
         editableBodyRect: PixelRect
     ) -> Data {
+        var output = original.bytes
         guard original.width == returned.width,
               original.height == returned.height,
               original.bitsPerComponent == returned.bitsPerComponent else {
-            return original.bytes
+            return output
         }
-        return compositeBytes(
-            originalBytes: original.bytes,
+        compositeBytes(
+            into: &output,
             returnedBytes: returned.bytes,
             width: original.width,
             height: original.height,
@@ -339,6 +417,7 @@ public enum ProtectedPoseCompositor {
             retBytesPerPixel: returned.bytesPerPixel,
             editableBodyRect: editableBodyRect
         )
+        return output
     }
 
     static func compositeRGBA8(
@@ -346,12 +425,13 @@ public enum ProtectedPoseCompositor {
         returned: UprightRGBAImage,
         editableBodyRect: PixelRect
     ) -> Data {
+        var output = original.rgbaBytes
         guard original.width == returned.width,
               original.height == returned.height else {
-            return original.rgbaBytes
+            return output
         }
-        return compositeBytes(
-            originalBytes: original.rgbaBytes,
+        compositeBytes(
+            into: &output,
             returnedBytes: returned.rgbaBytes,
             width: original.width,
             height: original.height,
@@ -362,6 +442,7 @@ public enum ProtectedPoseCompositor {
             retBytesPerPixel: 4,
             editableBodyRect: editableBodyRect
         )
+        return output
     }
 
     private struct BodyFeatherMask {
@@ -403,8 +484,8 @@ public enum ProtectedPoseCompositor {
         }
     }
 
-    private static func compositeBytes(
-        originalBytes: Data,
+    static func compositeBytes(
+        into output: inout Data,
         returnedBytes: Data,
         width: Int,
         height: Int,
@@ -413,86 +494,104 @@ public enum ProtectedPoseCompositor {
         origBytesPerPixel: Int,
         retBytesPerRow: Int,
         retBytesPerPixel: Int,
+        returnedOriginX: Int = 0,
+        returnedOriginY: Int = 0,
+        returnedWidth: Int? = nil,
+        returnedHeight: Int? = nil,
         editableBodyRect: PixelRect
-    ) -> Data {
-        var output = originalBytes
+    ) {
         let bodyWidth = editableBodyRect.width
         let bodyHeight = editableBodyRect.height
+        let retWidth = returnedWidth ?? width
+        let retHeight = returnedHeight ?? height
         let minBytesPerPixel = bitsPerComponent == 16 ? 8 : 4
         guard width > 0,
               height > 0,
               bodyWidth > 0,
               bodyHeight > 0,
+              retWidth > 0,
+              retHeight > 0,
               (bitsPerComponent == 8 || bitsPerComponent == 16),
               origBytesPerPixel >= minBytesPerPixel,
               retBytesPerPixel >= minBytesPerPixel,
               origBytesPerRow >= width * origBytesPerPixel,
-              retBytesPerRow >= width * retBytesPerPixel,
-              originalBytes.count >= height * origBytesPerRow,
-              returnedBytes.count >= height * retBytesPerRow else {
-            return output
+              retBytesPerRow >= retWidth * retBytesPerPixel,
+              editableBodyRect.minX >= 0,
+              editableBodyRect.minY >= 0,
+              editableBodyRect.maxX <= width,
+              editableBodyRect.maxY <= height,
+              editableBodyRect.minX >= returnedOriginX,
+              editableBodyRect.minY >= returnedOriginY,
+              editableBodyRect.maxX <= returnedOriginX + retWidth,
+              editableBodyRect.maxY <= returnedOriginY + retHeight else {
+            return
+        }
+        let (requiredOrigBytes, origOverflow) = height.multipliedReportingOverflow(by: origBytesPerRow)
+        let (requiredRetBytes, retOverflow) = retHeight.multipliedReportingOverflow(by: retBytesPerRow)
+        guard !origOverflow,
+              !retOverflow,
+              output.count >= requiredOrigBytes,
+              returnedBytes.count >= requiredRetBytes else {
+            return
         }
 
         let mask = BodyFeatherMask(width: width, height: height, editableBodyRect: editableBodyRect)
         let is16Bit = bitsPerComponent == 16
 
         output.withUnsafeMutableBytes { outRaw in
-            originalBytes.withUnsafeBytes { origRaw in
-                returnedBytes.withUnsafeBytes { retRaw in
-                    guard let outPtr = outRaw.bindMemory(to: UInt8.self).baseAddress,
-                          let origPtr = origRaw.bindMemory(to: UInt8.self).baseAddress,
-                          let retPtr = retRaw.bindMemory(to: UInt8.self).baseAddress else {
-                        return
-                    }
+            returnedBytes.withUnsafeBytes { retRaw in
+                guard let outPtr = outRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let retPtr = retRaw.bindMemory(to: UInt8.self).baseAddress else {
+                    return
+                }
 
-                    for dy in 0..<bodyHeight {
-                        let wV = mask.topWeights[dy] * mask.bottomWeights[dy]
-                        if wV <= 0.0 { continue }
+                for dy in 0..<bodyHeight {
+                    let wV = mask.topWeights[dy] * mask.bottomWeights[dy]
+                    if wV <= 0.0 { continue }
 
-                        let y = editableBodyRect.minY + dy
-                        let origRowBase = y * origBytesPerRow
-                        let retRowBase = y * retBytesPerRow
+                    let y = editableBodyRect.minY + dy
+                    let origRowBase = y * origBytesPerRow
+                    let retRowBase = (y - returnedOriginY) * retBytesPerRow
 
-                        for dx in 0..<bodyWidth {
-                            let w = wV * mask.leftWeights[dx] * mask.rightWeights[dx]
-                            if w <= 0.0 { continue }
+                    for dx in 0..<bodyWidth {
+                        let w = wV * mask.leftWeights[dx] * mask.rightWeights[dx]
+                        if w <= 0.0 { continue }
 
-                            let x = editableBodyRect.minX + dx
-                            let origOffset = origRowBase + x * origBytesPerPixel
-                            let retOffset = retRowBase + x * retBytesPerPixel
+                        let x = editableBodyRect.minX + dx
+                        let origOffset = origRowBase + x * origBytesPerPixel
+                        let retOffset = retRowBase + (x - returnedOriginX) * retBytesPerPixel
 
-                            if w >= 1.0 {
-                                if is16Bit {
-                                    for byteIdx in 0..<8 {
-                                        outPtr[origOffset + byteIdx] = retPtr[retOffset + byteIdx]
-                                    }
-                                } else {
-                                    for byteIdx in 0..<4 {
-                                        outPtr[origOffset + byteIdx] = retPtr[retOffset + byteIdx]
-                                    }
+                        if w >= 1.0 {
+                            if is16Bit {
+                                for byteIdx in 0..<8 {
+                                    outPtr[origOffset + byteIdx] = retPtr[retOffset + byteIdx]
                                 }
                             } else {
-                                let invW = 1.0 - w
-                                if is16Bit {
-                                    for channel in 0..<4 {
-                                        let byteIdx = channel * 2
-                                        let origVal = UInt16(origPtr[origOffset + byteIdx])
-                                            | (UInt16(origPtr[origOffset + byteIdx + 1]) << 8)
-                                        let retVal = UInt16(retPtr[retOffset + byteIdx])
-                                            | (UInt16(retPtr[retOffset + byteIdx + 1]) << 8)
-                                        let blended = Int(round(Double(origVal) * invW + Double(retVal) * w))
-                                        let clamped = UInt16(clamping: max(0, min(65535, blended)))
-                                        outPtr[origOffset + byteIdx] = UInt8(clamped & 0xFF)
-                                        outPtr[origOffset + byteIdx + 1] = UInt8(clamped >> 8)
-                                    }
-                                } else {
-                                    for channel in 0..<4 {
-                                        let blended = Int(round(
-                                            Double(origPtr[origOffset + channel]) * invW
-                                                + Double(retPtr[retOffset + channel]) * w
-                                        ))
-                                        outPtr[origOffset + channel] = UInt8(clamping: max(0, min(255, blended)))
-                                    }
+                                for byteIdx in 0..<4 {
+                                    outPtr[origOffset + byteIdx] = retPtr[retOffset + byteIdx]
+                                }
+                            }
+                        } else {
+                            let invW = 1.0 - w
+                            if is16Bit {
+                                for channel in 0..<4 {
+                                    let byteIdx = channel * 2
+                                    let origVal = UInt16(outPtr[origOffset + byteIdx])
+                                        | (UInt16(outPtr[origOffset + byteIdx + 1]) << 8)
+                                    let retVal = UInt16(retPtr[retOffset + byteIdx])
+                                        | (UInt16(retPtr[retOffset + byteIdx + 1]) << 8)
+                                    let blended = Int(round(Double(origVal) * invW + Double(retVal) * w))
+                                    let clamped = UInt16(clamping: max(0, min(65535, blended)))
+                                    outPtr[origOffset + byteIdx] = UInt8(clamped & 0xFF)
+                                    outPtr[origOffset + byteIdx + 1] = UInt8(clamped >> 8)
+                                }
+                            } else {
+                                for channel in 0..<4 {
+                                    let blended = Int(round(
+                                        Double(outPtr[origOffset + channel]) * invW
+                                            + Double(retPtr[retOffset + channel]) * w
+                                    ))
+                                    outPtr[origOffset + channel] = UInt8(clamping: max(0, min(255, blended)))
                                 }
                             }
                         }
@@ -500,8 +599,6 @@ public enum ProtectedPoseCompositor {
                 }
             }
         }
-
-        return output
     }
 
     private static func smoothstepWeight(distance: Int, feather: Int) -> Double {
