@@ -102,8 +102,8 @@ struct SettingsView: View {
     }
 }
 
-private extension RouteSettings.Pending {
-    var title: String {
+extension RouteSettings.Pending {
+    fileprivate var title: String {
         switch self {
         case .activate: "儲存並使用自訂代理？"
         case .direct: "切換至直連 Google？"
@@ -115,10 +115,10 @@ private extension RouteSettings.Pending {
 
     var message: String {
         switch self {
-        case .activate(let base): RouteCopy(route: .custom(base)).confirmation
-        case .direct: RouteCopy(route: .direct).confirmation + "已儲存的代理會保留。"
-        case .delete: RouteCopy(route: .direct).confirmation + "已儲存的 API Key 會保留。"
-        case .unsaved: "儲存後會使用自訂代理。" + RouteCopy.proxyConfirmation
+        case .activate: RouteCopy.proxy.confirmation
+        case .direct: "已儲存的代理會保留。\n\n" + RouteCopy.direct.confirmation
+        case .delete: "已儲存的 API Key 會保留。\n\n" + RouteCopy.direct.confirmation
+        case .unsaved: "儲存後會使用自訂代理。\n\n" + RouteCopy.proxy.confirmation
         case .discard: "目前使用的路線不會改變。"
         }
     }

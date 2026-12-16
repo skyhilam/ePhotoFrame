@@ -43,7 +43,7 @@ struct KeyEditor: View {
                 Label(issue, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Theme.Accent.gold)
             }
-            Text("Key 只儲存在此裝置的 Keychain，不會同步至 iCloud。")
+            Text(RouteCopy.keyGuidance(for: connection?.route))
                 .font(.subheadline)
                 .foregroundStyle(Theme.Text.secondary)
             Button(onSave == nil ? "儲存 Key" : "儲存並繼續", action: save)
@@ -56,7 +56,7 @@ struct KeyEditor: View {
                     connectionSection(connection, route: route)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if connection.route != nil {
-                    Text("請先確認上方的連線設定，再檢查連線。")
+                    Text("請先確認上方的 Gemini 路線，再檢查連線。")
                         .font(.subheadline)
                         .foregroundStyle(Theme.Text.secondary)
                 }
@@ -92,7 +92,7 @@ struct KeyEditor: View {
         let state = check.state
         let checking = state == .checking
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Label(copy.destination, systemImage: "network")
+            Label(copy.modeName, systemImage: "network")
                 .font(Theme.Typography.label)
                 .privacySensitive()
             Text(copy.check)
@@ -107,7 +107,7 @@ struct KeyEditor: View {
                     } else {
                         Image(systemName: "antenna.radiowaves.left.and.right").accessibilityHidden(true)
                     }
-                    Text(checking ? "正在檢查連線" : "檢查連線")
+                    Text(checking ? state.title : KeyConnectionCheck.State.idle.title)
                         .font(Theme.Typography.action)
                 }
                 .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)

@@ -7,8 +7,8 @@ final class RouteCopyTests: XCTestCase {
         let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid:8443/mock-private")
         for route in [GeminiRoute.direct, .custom(base)] {
             let copy = RouteCopy(route: route)
-            let messages = [copy.destination, copy.check, copy.confirmation, copy.consent(count: 3),
-                            copy.missingKey, copy.processing, copy.retry]
+            let messages = [copy.modeName, copy.check, copy.checkHint, copy.confirmation,
+                            RouteCopy.keyGuidance(for: route), copy.upload, copy.retry]
             for message in messages {
                 for token in [GeminiEndpoint.officialHost, "proxy", "example", ".invalid", "8443",
                               "mock-private", "://", "v1beta", "白名單"] {
@@ -16,18 +16,40 @@ final class RouteCopyTests: XCTestCase {
                 }
                 XCTAssertEqual(message.contains("代理"), route.isCustom)
             }
-            XCTAssertEqual(copy.destination, route.isCustom ? "自訂代理" : "直連 Google")
-            XCTAssertTrue(copy.check.contains("不傳送相片或提示詞"))
-            XCTAssertTrue(copy.consent(count: 3).contains("3 張原相"))
+            XCTAssertEqual(copy.modeName, route.isCustom ? "自訂代理" : "直連 Google")
             for message in messages.dropFirst() {
                 XCTAssertTrue(message.contains("Key"))
-                XCTAssertTrue(message.contains(route.isCustom ? "轉交 Google" : "直接傳送至 Google"))
-            }
-            if route.isCustom {
-                XCTAssertTrue(copy.confirmation.contains("可讀取"))
-                XCTAssertTrue(copy.consent(count: 3).contains("可讀取"))
+                XCTAssertTrue(message.contains(route.isCustom ? "經你確認的自訂代理轉交 Google Gemini" : "直接傳送至 Google Gemini"))
             }
         }
+    }
+
+    func testSettingsSeparateStepUploadsFromFrameTransfer() throws {
+        let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        for route in [GeminiRoute.direct, .custom(base)] {
+            let copy = RouteCopy(route: route)
+            for message in [RouteCopy.keyGuidance(for: route), copy.confirmation] {
+                XCTAssertTrue(message.contains("按「開始修圖」並確認後"))
+                XCTAssertTrue(message.contains("每步上傳一次"))
+                XCTAssertTrue(message.contains("第一步上傳原相"))
+                XCTAssertTrue(message.contains("上傳上一步的修圖"))
+                XCTAssertEqual(message.contains("代理可讀取 Key、原相和各步修圖"), route.isCustom)
+                XCTAssertTrue(message.contains("傳送到相框（iCloud／附近）不會使用 Gemini API Key 或修圖路線"))
+            }
+            XCTAssertTrue(copy.check.contains("只查詢模型資料，不傳送相片或提示詞"))
+            XCTAssertEqual(copy.check.contains("代理可讀取 Key"), route.isCustom)
+            XCTAssertEqual(copy.checkHint, "\(copy.modeName)。\(copy.check)")
+            XCTAssertTrue(copy.confirmation.contains(copy.check))
+        }
+    }
+
+    func testKeyGuidanceWithoutRouteDoesNotAssumeDirectConnection() {
+        let message = RouteCopy.keyGuidance(for: nil)
+        XCTAssertTrue(message.contains("Keychain，不會同步至 iCloud"))
+        XCTAssertTrue(message.contains("儲存 Key 不會上傳相片"))
+        XCTAssertTrue(message.contains(RouteCopy.frameTransfer))
+        XCTAssertFalse(message.contains("Google"))
+        XCTAssertFalse(message.contains("代理"))
     }
 }
 
