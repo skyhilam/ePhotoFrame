@@ -17,6 +17,23 @@ final class RouteSettingsTests: XCTestCase {
         return settings
     }
 
+    func testConnectionAnnouncementDescribesModelCheckWithoutExposingHostOrKey() async throws {
+        let base = try GeminiEndpoint.normalizeCustomBase("https://private.invalid:8443/edge")
+        for route in [GeminiRoute.direct, .custom(base)] {
+            let settings = makeSettings(InMemoryGeminiEndpointStore(initialRoute: route))
+            await settings.checkConnection(to: route)
+            let check = settings.check
+            XCTAssertEqual(check.state, .success)
+            XCTAssertEqual(check.accessibilityLabel, "\(check.title)。\(check.state.detail)")
+            XCTAssertTrue(check.accessibilityLabel.contains(RouteCopy(route: route).modeName))
+            XCTAssertTrue(check.accessibilityLabel.contains("沒有上傳相片"))
+            XCTAssertTrue(check.accessibilityLabel.contains("不保證可以修圖"))
+            for token in [GeminiEndpoint.officialHost, "private.invalid", "8443", "edge", "mock-key"] {
+                XCTAssertFalse(check.accessibilityLabel.contains(token))
+            }
+        }
+    }
+
     func testDirectTapCannotReplaceActiveProxyWithoutConfirmation() throws {
         let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.invalid")
         let routes = InMemoryGeminiEndpointStore(initialRoute: .custom(base))
@@ -39,6 +56,8 @@ final class RouteSettingsTests: XCTestCase {
 
         settings.selectCustom()
         XCTAssertEqual(settings.pending, .activate(base))
+        XCTAssertEqual(settings.pending?.message, RouteCopy.proxy.confirmation)
+        XCTAssertFalse(try XCTUnwrap(settings.pending).message.contains("proxy.invalid"))
         XCTAssertEqual(settings.route, .direct)
         XCTAssertNil(settings.checkRoute)
         settings.selectCustom()
@@ -86,6 +105,8 @@ final class RouteSettingsTests: XCTestCase {
         settings.load()
         XCTAssertEqual(settings.draft, input)
         XCTAssertFalse(settings.requestDismiss())
+        XCTAssertTrue(try XCTUnwrap(settings.pending).message.contains(RouteCopy.proxy.confirmation))
+        XCTAssertFalse(try XCTUnwrap(settings.pending).message.contains("proxy.invalid"))
         settings.cancel()
         XCTAssertEqual(settings.draft, input)
         await settings.checkConnection(to: .direct)
@@ -127,6 +148,7 @@ final class RouteSettingsTests: XCTestCase {
         await settings.checkConnection(to: .custom(replacement))
         settings.selectDirect()
         XCTAssertEqual(settings.pending, .direct)
+        XCTAssertTrue(try XCTUnwrap(settings.pending).message.contains(RouteCopy.direct.confirmation))
         settings.cancel()
         XCTAssertEqual(try routes.loadRoute(), .custom(replacement))
         settings.selectDirect()
@@ -138,6 +160,7 @@ final class RouteSettingsTests: XCTestCase {
         await settings.checkConnection(to: .direct)
         settings.requestDelete()
         XCTAssertEqual(settings.pending, .delete)
+        XCTAssertTrue(try XCTUnwrap(settings.pending).message.contains(RouteCopy.direct.confirmation))
         settings.cancel()
         XCTAssertEqual(try routes.loadSavedCustomBase(), replacement)
         settings.requestDelete()

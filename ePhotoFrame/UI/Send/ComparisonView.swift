@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// Local version status shared with the editor canvas.
+enum PhotoResult: Equatable {
+    case enhanced, reusedCached, stale
+    case usedOriginal([EnhancementSkipReason])
+    case failed(String)
+
+    var title: String {
+        switch self {
+        case .enhanced, .reusedCached: "符合目前設定"
+        case .stale: "舊修圖，未套用"
+        case .failed(let detail): detail
+        case .usedOriginal(let reasons):
+            reasons.isEmpty ? "原相" : reasons.map(\.explanation).joined(separator: "、")
+        }
+    }
+}
+
+extension EnhancementSkipReason {
+    var explanation: String {
+        switch self {
+        case .masterDisabled: "AI 修圖已關閉"
+        case .allOptionsDisabled: "未選修圖項目"
+        case .alreadyFourByThree: "原相已是 4:3"
+        case .noPersonDetected: "未偵測到人物"
+        }
+    }
+}
+
 struct ComparisonView: View {
     let plan: SendPlan
     @Environment(LibraryStore.self) private var library
@@ -26,6 +54,20 @@ struct ComparisonView: View {
         }
     }
 
+    static func selectionTitle(for plan: SendPlan, photoID: UUID) -> String {
+        "目前用：\(plan.resultTitle(for: photoID))"
+    }
+
+    static func staleWarning(selected: Bool) -> String {
+        selected
+            ? "舊修圖與目前設定不符，已明確選用「用舊修圖」傳送。"
+            : "\(PhotoResult.stale.title)：舊修圖與目前設定不符，只有選「用舊修圖」才會傳送。"
+    }
+
+    static func staleMessage(selected: Bool, preview: EditorPreview) -> String {
+        "\(staleWarning(selected: selected))\n\(preview.redo)"
+    }
+
     private func comparisonPage(_ request: Request, index: Int, total: Int) -> some View {
         let last = index == total - 1
         let id = request.photo.id
@@ -38,18 +80,18 @@ struct ComparisonView: View {
                 let selected = plan.usesEdit(id)
                 let result = plan.results[id] ?? preview.result
                 VStack(spacing: Theme.Space.xs) {
-                    if let failure = plan.priorFailures[id] {
-                        Label("本次修圖失敗 · \(failure)", systemImage: "exclamationmark.triangle.fill")
-                            .font(Theme.Typography.label)
-                            .foregroundStyle(Theme.Status.danger)
-                    }
-                    Label(plan.resultTitle(for: id), systemImage: result.symbol)
+                    Label(Self.selectionTitle(for: plan, photoID: id), systemImage: selected ? "checkmark.circle.fill" : "photo")
                         .font(Theme.Typography.action)
-                        .foregroundStyle(result.tint)
-                    Text(selected ? "目前用修圖" : "目前用原相")
-                        .font(Theme.Typography.label)
-                    if result == .stale, !preview.skippedReasons.isEmpty {
-                        Text(preview.skippedReasons.map(\.explanation).joined(separator: "、"))
+                        .foregroundStyle(selected ? Theme.Accent.gold : Theme.Text.primary)
+                    if result == .enhanced || result == .reusedCached {
+                        Text(selected ? "修圖\(result.title)。" : "已有\(result.title)的修圖，目前已改選原相。")
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Text.secondary)
+                    } else if result == .stale {
+                        Label(Self.staleWarning(selected: selected), systemImage: "clock.badge.exclamationmark")
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Status.warning)
+                        Text(preview.redo)
                             .font(Theme.Typography.body)
                             .foregroundStyle(Theme.Text.secondary)
                     }
@@ -64,19 +106,12 @@ struct ComparisonView: View {
                 if let original = preview.original, let processed = preview.processed {
                     ComparisonSlider(original: original, processed: processed)
                         .id(request.photo)
-                    if result == .stale {
-                        Text("修圖與目前設定不符。\(preview.redo)")
-                            .font(Theme.Typography.body)
-                            .foregroundStyle(Theme.Text.secondary)
-                    }
-                    if result.canUseEdit || (plan.usingExistingEdits && result == .stale) {
-                        GallerySegments {
-                            GallerySegment(title: "用原相", selected: !selected) {
-                                plan.selectEdit(false, for: id)
-                            }
-                            GallerySegment(title: result == .stale ? "用舊修圖" : "用修圖", selected: selected) {
-                                plan.selectEdit(true, for: id)
-                            }
+                    GallerySegments {
+                        GallerySegment(title: "用原相", selected: !selected) {
+                            plan.selectEdit(false, for: id)
+                        }
+                        GallerySegment(title: result == .stale ? "用舊修圖" : "用修圖", selected: selected) {
+                            plan.selectEdit(true, for: id)
                         }
                     }
                 } else if preview.original == nil {
@@ -94,6 +129,7 @@ struct ComparisonView: View {
                 }
                 .buttonStyle(GoldButtonStyle())
                 .disabled(preview.original == nil)
+                .opacity(preview.original == nil ? 0.55 : 1)
                 .keyboardShortcut(.rightArrow, modifiers: .command)
             } else {
                 ProgressView("正在核對修圖設定…")
@@ -104,6 +140,8 @@ struct ComparisonView: View {
                     .frame(minHeight: Theme.Space.tap)
                     .keyboardShortcut(.leftArrow, modifiers: .command)
             }
+            Button("返回選擇版本") { plan.returnToVersions() }
+                .frame(minHeight: Theme.Space.tap)
         }
         .task(id: request) {
             let loaded = await EditorPreview.load(request.photo, masterEnabled: request.enabled, storage: library.storage)
@@ -121,6 +159,12 @@ extension ComparisonView {
         @Environment(LibraryStore.self) private var library
         @State private var preview: EditorPreview?
 
+        static let staleWarning = "\(PhotoResult.stale.title)：修圖與目前設定不符。"
+
+        static func staleMessage(for preview: EditorPreview) -> String {
+            "\(staleWarning)\n\(preview.redo)"
+        }
+
         var body: some View {
             let enabled = library.aiSettings.masterEnabled
             VStack(spacing: Theme.Space.gutter) {
@@ -131,8 +175,14 @@ extension ComparisonView {
                         ComparisonSlider(original: original, processed: processed)
                         if let notice = preview.changeNotice { Text(notice) }
                         if !preview.matchesSettings {
-                            Label("修圖與目前設定不符。", systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(Theme.Status.warning)
+                            VStack(spacing: Theme.Space.xs) {
+                                Label(Self.staleWarning, systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(Theme.Status.warning)
+                                Text(preview.redo)
+                                    .font(Theme.Typography.body)
+                                    .foregroundStyle(Theme.Text.secondary)
+                            }
+                            .accessibilityElement(children: .combine)
                         }
                     } else {
                         Label("未能讀取相片，請返回相片頁檢查檔案。", systemImage: "exclamationmark.triangle")

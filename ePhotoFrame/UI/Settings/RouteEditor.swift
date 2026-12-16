@@ -1,48 +1,47 @@
 import SwiftUI
 
-/// Shared by settings and sending. Host disclosure is a separate, explicit action.
-struct RouteCopy {
-    let route: GeminiRoute
+/// Keep hosts out of both visible copy and VoiceOver until explicitly revealed.
+enum RouteCopy {
+    case direct, proxy
 
-    static let proxyGuidance = "只使用你信任的 HTTPS 代理。設定只存於此裝置。"
-    static let proxyConfirmation = "檢查時只傳送 API Key，同意修圖後也會傳送原相。自訂代理可讀取這些資料，再轉交 Google。"
-
-    var modeName: String { route.isCustom ? "自訂代理" : "直連 Google" }
-    var destination: String { modeName }
-
-    private var delivery: String {
-        route.isCustom ? "經你設定的自訂代理轉交 Google" : "直接傳送至 Google"
+    init(route: GeminiRoute) {
+        self = route.isCustom ? .proxy : .direct
     }
 
-    private var risk: String {
-        route.isCustom ? "代理可讀取 Key 和原相。" : ""
+    static let proxyGuidance = "只使用你信任的 HTTPS 代理。設定只存於此裝置。"
+    static let keyStorage = "Key 只存於此裝置的 Keychain，不會同步至 iCloud。"
+    static let frameTransfer = "傳送到相框（iCloud／附近）不會使用 Gemini API Key 或修圖路線。"
+
+    static func keyGuidance(for route: GeminiRoute?) -> String {
+        let usage = route.map { RouteCopy(route: $0).upload } ?? "儲存 Key 不會上傳相片。"
+        return "\(keyStorage)\n\(usage)\n\(frameTransfer)"
+    }
+
+    var modeName: String { self == .proxy ? "自訂代理" : "直連 Google" }
+
+    private var delivery: String {
+        self == .proxy ? "經你確認的自訂代理轉交 Google Gemini" : "直接傳送至 Google Gemini"
+    }
+
+    var upload: String {
+        "按「開始修圖」並確認後，API Key 和相片會\(delivery)。"
+            + "每步上傳一次，第一步上傳原相，之後每步上傳上一步的修圖。"
+            + (self == .proxy ? "代理可讀取 Key、原相和各步修圖。" : "")
     }
 
     var check: String {
-        "檢查時，已儲存的 API Key 會\(delivery)。只查詢模型資料，不傳送相片或提示詞。"
-            + (route.isCustom ? "代理可讀取 Key。" : "")
+        "檢查連線只查詢模型資料，不傳送相片或提示詞。已儲存的 API Key 會\(delivery)。"
+            + (self == .proxy ? "代理可讀取 Key。" : "")
     }
 
     var checkHint: String { "\(modeName)。\(check)" }
 
     var confirmation: String {
-        route.isCustom ? Self.proxyConfirmation : "檢查時只傳送 API Key，同意修圖後也會傳送原相。資料會直接傳送至 Google。"
-    }
-
-    func consent(count: Int) -> String {
-        "同意後，API Key 和這 \(count) 張原相會\(delivery)。\(risk)"
-    }
-
-    var missingKey: String {
-        "API Key 只存於本機 Keychain。同意修圖後，Key 和原相會\(delivery)。\(risk)"
-    }
-
-    var processing: String {
-        "API Key 和原相正\(delivery)。取消可停止餘下的修圖，已送出的請求仍可能收費。"
+        "\(check)\n\n\(upload)\n\n\(Self.frameTransfer)"
     }
 
     var retry: String {
-        "按「重試」會將已儲存的 API Key 和這張相片再次\(delivery)，可能會收費。"
+        "按「重試」後，API Key 和該步驟所需的相片會\(delivery)，可能會收費。"
     }
 }
 

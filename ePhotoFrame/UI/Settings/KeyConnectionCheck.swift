@@ -19,7 +19,7 @@ final class KeyConnectionCheck {
         var detail: String {
             switch self {
             case .idle, .checking: ""
-            case .success: "只代表此 Key 可讀取 \(GeminiImageClient.modelName) 模型資料，並不保證可以生成或修圖。"
+            case .success: "此 Key 可讀取 \(GeminiImageClient.modelName) 的模型資料。檢查沒有上傳相片，亦不保證可以修圖。"
             case .failure(let failure): failure.detail
             }
         }
@@ -36,7 +36,7 @@ final class KeyConnectionCheck {
             case .rejected(let category, _): category.connectionReason
             case .missingKey: "請先儲存 API Key"
             case .keychain: "無法讀取 Keychain，請解鎖裝置後再試"
-            case .route: "無法讀取連線路線設定"
+            case .route: "無法讀取 Gemini 路線，請解鎖裝置後再試"
             case .offline: "連線中斷，請檢查網絡"
             case .invalidResponse: "未能驗證模型資料"
             case .server(429): "請求過於頻繁，請稍後再試"

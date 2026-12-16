@@ -5,19 +5,9 @@ struct DestinationView: View {
     let plan: SendPlan
     let delivery: Delivery
 
-    private var photos: [Photo] {
-        guard delivery.error != nil else { return plan.photos }
-        let pending = Set(delivery.remaining)
-        return plan.photos.filter { pending.contains($0.id) }
-    }
-
     var body: some View {
         let pending = delivery.pendingRecord
-        let targets = pending?.validUnconfirmedItems
-        let total = targets?.count ?? photos.count
-        let edits = plan.selectedEdits
-        let count = targets?.filter { $0.variant == .processed }.count
-            ?? photos.filter { edits[$0.id] != nil }.count
+        let total = pending?.validUnconfirmedItems.count ?? plan.destinationPhotos.count
         VStack(alignment: .leading, spacing: Theme.Space.gutter) {
             Text(pending == nil ? "選擇目的地" : "選擇附近裝置")
                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -30,9 +20,9 @@ struct DestinationView: View {
                         .font(.subheadline)
                 }
             }
-            Text("原相 \(total - count) 張 · 修圖 \(count) 張")
-                .font(Theme.Typography.label.monospacedDigit())
-                .foregroundStyle(Theme.Text.secondary)
+            Text(plan.destinationSummary)
+                .font(Theme.Typography.action.monospacedDigit())
+                .foregroundStyle(Theme.Accent.gold)
             if pending == nil {
                 destination("iCloud（同一 Apple ID）", symbol: "icloud.and.arrow.up",
                             detail: session.cloudIssue ?? "上載至私人 iCloud Drive", target: .iCloudDrive)
@@ -68,8 +58,8 @@ struct DestinationView: View {
             if pending != nil {
                 Button("返回續傳紀錄") { plan.returnToPending() }
                     .frame(minHeight: Theme.Space.tap)
-            } else if !plan.edits.isEmpty && delivery.total == 0 {
-                Button("返回比較預覽") { plan.review() }.frame(minHeight: Theme.Space.tap)
+            } else if !plan.existingEdits.isEmpty && delivery.total == 0 {
+                Button("重新選擇版本") { plan.returnToVersions() }.frame(minHeight: Theme.Space.tap)
             }
         }
         .multilineTextAlignment(.leading)
@@ -77,31 +67,14 @@ struct DestinationView: View {
 
     private func destination(_ name: String, symbol: String, detail: String, target: SyncDestination) -> some View {
         let unavailable = target == .iCloudDrive && session.cloudIssue != nil
-        return Button {
+        return SendOption(title: name, symbol: symbol, detail: detail, unavailable: unavailable) {
+            guard plan.outdatedReviewIndex == nil else { return }
             if delivery.pendingRecord != nil {
                 delivery.selectDestination(target)
             } else {
-                delivery.select(target, photos: photos)
+                delivery.select(target, photos: plan.destinationPhotos)
             }
             plan.startSending()
-        } label: {
-            HStack(spacing: Theme.Space.md) {
-                Image(systemName: symbol)
-                    .font(.title2)
-                    .foregroundStyle(unavailable ? Theme.Text.secondary : Theme.Accent.gold)
-                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(name).font(Theme.Typography.action)
-                        .foregroundStyle(unavailable ? Theme.Text.secondary : Theme.Text.primary)
-                    Text(detail).font(.subheadline).foregroundStyle(Theme.Text.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: unavailable ? "exclamationmark.circle" : "chevron.right")
-                    .foregroundStyle(Theme.Text.secondary)
-            }
-            .padding(Theme.Space.gutter)
-            .galleryPanel()
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 }

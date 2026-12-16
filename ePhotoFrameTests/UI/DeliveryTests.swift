@@ -7,6 +7,7 @@ final class DeliveryTests: XCTestCase {
     private var cloud: FakeSyncTransport!
     private var session: FrameSync!
     private var delivery: Delivery!
+    private var probe: SendIsolationProbe!
 
     override func setUp() async throws {
         library = try makeTestLibrary()
@@ -21,6 +22,11 @@ final class DeliveryTests: XCTestCase {
             adapter: LoopbackNearbyNetwork().senderEndpoint, cloud: cloud
         )
         delivery = Delivery()
+        probe = SendIsolationProbe(library: library)
+    }
+
+    override func tearDown() async throws {
+        await probe?.assertIdle()
     }
 
     private func originalPlan() -> SendPlan {
@@ -30,7 +36,8 @@ final class DeliveryTests: XCTestCase {
         return plan
     }
 
-    private func reviewedPlan() async throws -> SendPlan {
+    private func installMatchingEdits() throws {
+        library.applyToAll(.pose, value: false)
         let edited = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
         for photo in library.photos {
             let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
@@ -42,8 +49,13 @@ final class DeliveryTests: XCTestCase {
             )
             library.attachProcessedResult(photoID: photo.id, processedFilename: name, fingerprint: fingerprint)
         }
+    }
+
+    private func reviewedPlan() async throws -> SendPlan {
+        try installMatchingEdits()
         let plan = TestFixtures.localPlan(for: library)
-        await plan.check()
+        await plan.loadVersions()
+        plan.review()
         XCTAssertEqual(plan.step, .review)
         XCTAssertEqual(plan.reviewPhotos, library.photos)
         delivery.select(.iCloudDrive, photos: plan.photos)
@@ -78,11 +90,12 @@ final class DeliveryTests: XCTestCase {
         plan.useOriginals()
         plan.startSending()
         XCTAssertEqual(plan.step, .pending)
-        XCTAssertFalse(plan.offersExistingEdits)
+        XCTAssertTrue(plan.existingEdits.isEmpty)
         plan.continueNearby()
         XCTAssertEqual(plan.step, .destination)
         XCTAssertNil(plan.delivery.destination)
         XCTAssertEqual(plan.delivery.confirmed, 1)
+        XCTAssertEqual(plan.destinationSummary, "原相 1 張 · 修圖 1 張")
         XCTAssertEqual(plan.delivery.remaining, [saved.items[0].id, saved.items[2].id])
         XCTAssertEqual(plan.delivery.pendingRecord?.unconfirmedItems.map(\.variant), [.original, .processed])
         plan.delivery.selectDestination(.iCloudDrive)
@@ -116,12 +129,10 @@ final class DeliveryTests: XCTestCase {
         let missing = try XCTUnwrap(library.photos[0].processedFilename)
         try FileManager.default.removeItem(at: library.storage.processedURL(for: missing))
         let plan = TestFixtures.localPlan(for: library)
-        XCTAssertEqual(plan.step, .destination)
-        XCTAssertTrue(plan.offersExistingEdits)
-        plan.useExistingEdits()
-        await plan.check()
-        plan.consent()
-        await plan.process()
+        XCTAssertEqual(plan.step, .versions)
+        await plan.loadVersions()
+        XCTAssertEqual(plan.matchingCount, 0)
+        plan.review()
         XCTAssertEqual(plan.step, .review)
         XCTAssertEqual(plan.reviewPhotos.map(\.id), Array(library.photos.dropFirst()).map(\.id))
         for photo in plan.reviewPhotos {
@@ -139,31 +150,77 @@ final class DeliveryTests: XCTestCase {
                        plan.photos.filter { plan.selectedEdits[$0.id] != nil }.map(\.id))
         XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).map(\.variant), [.original, .original, .processed])
         XCTAssertTrue(MockURLProtocol.requests().isEmpty)
-        XCTAssertEqual(plan.checked, 0)
         XCTAssertFalse(library.aiSettings.masterEnabled)
     }
 
-    func testExistingEditsBypassMissingKeyAndStopNewChecks() async throws {
-        MockURLProtocol.reset()
-        defer { MockURLProtocol.reset() }
-        _ = try savedBatch()
-        try session.pendingSendStore.clear()
-        let checking = TestFixtures.localPlan(for: library)
-        XCTAssertEqual(checking.step, .checking)
-        XCTAssertTrue(checking.offersExistingEdits)
-        checking.useExistingEdits()
-        await checking.check()
-        XCTAssertEqual(checking.checked, 0)
-        XCTAssertEqual(checking.reviewPhotos, library.photos)
+    func testOriginalSendAndRetryNeverContactGeminiWithNoKeyAndBrokenRoute() async throws {
+        for enabled in [true, false] {
+            library.setMaster(enabled)
+            let plan = SendPlan(library: library)
+            XCTAssertEqual(plan.step, .destination)
+            XCTAssertEqual(plan.destinationSummary, "原相 3 張 · 修圖 0 張")
+            let delivery = plan.delivery
+            delivery.select(.iCloudDrive, photos: plan.destinationPhotos)
+            cloud.sendHandler = { _, _ in .unavailable(reason: "離線") }
+            plan.startSending()
+            XCTAssertEqual(plan.step, .sending)
+            await delivery.send(plan: plan, session: session)
+            plan.showResult()
+            XCTAssertNotNil(delivery.error)
+            XCTAssertEqual(plan.step, .result)
+            cloud.sendHandler = nil
+            plan.startSending()
+            XCTAssertEqual(plan.step, .sending)
+            await delivery.send(plan: plan, session: session)
+            plan.showResult()
+            XCTAssertTrue(delivery.fullyConfirmed)
+            XCTAssertEqual(plan.step, .result)
+            XCTAssertEqual(cloud.sentBatches.last?.payload.items.map(\.variant), [.original, .original, .original])
+        }
+    }
 
-        let missing = TestFixtures.localPlan(for: library)
-        await missing.check()
-        XCTAssertEqual(missing.step, .missingKey)
-        XCTAssertTrue(missing.offersExistingEdits)
+    func testAllOriginalsBypassLocalReviewEvenWithMatchingEdits() async throws {
+        try installMatchingEdits()
+        let plan = SendPlan(library: library)
+        XCTAssertEqual(plan.step, .versions)
+        plan.useOriginals()
+        await plan.loadVersions()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertTrue(plan.results.isEmpty)
+        XCTAssertEqual(plan.destinationSummary, "原相 3 張 · 修圖 0 張")
+        plan.delivery.select(.iCloudDrive, photos: plan.destinationPhotos)
+        plan.startSending()
+        await plan.delivery.send(plan: plan, session: session)
+        XCTAssertTrue(plan.delivery.fullyConfirmed)
+        XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).map(\.variant), [.original, .original, .original])
+        XCTAssertEqual(library.photos, plan.photos)
+    }
+
+    func testQuickChoiceOnlySendsMatchingVersionsAndMissingEditNeverFallsBack() async throws {
+        try installMatchingEdits()
+        let old = library.photos[1]
+        library.setOption(photo: old.id, option: .quality, value: false)
+        let plan = SendPlan(library: library)
+        await plan.loadVersions()
+        XCTAssertEqual(plan.matchingCount, 2)
+        plan.useExistingEdits()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertEqual(plan.destinationSummary, "原相 1 張 · 修圖 2 張")
+        plan.delivery.select(.iCloudDrive, photos: plan.destinationPhotos)
+        await plan.delivery.send(plan: plan, session: session)
+        XCTAssertTrue(plan.delivery.fullyConfirmed)
+        XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).map(\.variant), [.processed, .original, .processed])
+
+        let missing = SendPlan(library: library)
+        await missing.loadVersions()
         missing.useExistingEdits()
-        XCTAssertEqual(missing.step, .review)
-        XCTAssertEqual(missing.reviewPhotos, library.photos)
-        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        let name = try XCTUnwrap(library.photos[0].processedFilename)
+        try FileManager.default.removeItem(at: library.storage.processedURL(for: name))
+        missing.delivery.select(.iCloudDrive, photos: missing.destinationPhotos)
+        await missing.delivery.send(plan: missing, session: session)
+        XCTAssertNotNil(missing.delivery.error)
+        XCTAssertEqual(missing.delivery.confirmed, 0)
+        XCTAssertEqual(cloud.sentBatches.count, 3)
     }
 
     func testFinalAckLeftOnDiskIsCleanedUpWithoutOfferingZeroPhotos() throws {
@@ -174,7 +231,7 @@ final class DeliveryTests: XCTestCase {
         let plan = TestFixtures.localPlan(for: library)
         XCTAssertEqual(session.loadPendingSend(), .none)
         XCTAssertNil(plan.delivery.pendingRecord)
-        XCTAssertEqual(plan.step, .checking)
+        XCTAssertEqual(plan.step, .versions)
     }
 
     func testRestoredEditIsVerifiedAndStaleSheetCannotAbandonAnotherBatch() async throws {
@@ -256,7 +313,7 @@ final class DeliveryTests: XCTestCase {
 
     func testReviewChoicesSendOnlySelectedVersionsInOrderWithoutChangingSettings() async throws {
         let plan = try await reviewedPlan()
-        plan.originals.insert(plan.photos[1].id)
+        plan.selectEdit(false, for: plan.photos[1].id)
         plan.chooseDestination()
         await delivery.send(plan: plan, session: session)
         let items = cloud.sentBatches.flatMap(\.payload.items)
@@ -267,8 +324,34 @@ final class DeliveryTests: XCTestCase {
         XCTAssertTrue(delivery.fullyConfirmed)
     }
 
+    func testReselectDestinationCountsOnlyRemainingMixedVersions() async throws {
+        let plan = try await reviewedPlan()
+        plan.selectEdit(false, for: plan.photos[1].id)
+        plan.chooseDestination()
+        let transfer = plan.delivery
+        transfer.select(.iCloudDrive, photos: plan.destinationPhotos)
+        cloud.sendHandler = { batch, _ in
+            if batch.payload.items.first?.variant == .original { return .unavailable(reason: "離線") }
+            return .uploadedToICloud(photoCount: batch.payload.items.count, uploadedAt: Date())
+        }
+        plan.startSending()
+        await transfer.send(plan: plan, session: session)
+        plan.showResult()
+        XCTAssertEqual(transfer.confirmed, 1)
+        plan.chooseDestination()
+        XCTAssertEqual(plan.destinationSummary, "原相 1 張 · 修圖 1 張")
+        XCTAssertEqual(plan.destinationPhotos, Array(plan.photos.dropFirst()))
+        cloud.sendHandler = nil
+        transfer.select(.iCloudDrive, photos: plan.destinationPhotos)
+        plan.startSending()
+        await transfer.send(plan: plan, session: session)
+        XCTAssertTrue(transfer.fullyConfirmed)
+        XCTAssertEqual(cloud.sentBatches.suffix(2).flatMap(\.payload.items).map(\.variant), [.original, .processed])
+    }
+
     func testMasterOffOrReplacedEditAfterReviewStopsDelivery() async throws {
         let plan = try await reviewedPlan()
+        plan.chooseDestination()
         library.setMaster(false)
         await delivery.send(plan: plan, session: session)
         XCTAssertNotNil(delivery.error)
@@ -351,35 +434,7 @@ final class DeliveryTests: XCTestCase {
         let proc2Data = TestFixtures.makeImageData(width: 80, height: 60, color: .cyan)
         let proc4Data = TestFixtures.makeImageData(width: 80, height: 60, color: .magenta)
 
-        for (photo, procData, tag) in [
-            (photos[0], proc1Data, "fp-1"),
-            (photos[1], proc2Data, "fp-2"),
-            (photos[3], proc4Data, "fp-4")
-        ] {
-            let origData = try senderStorage.loadOriginalData(filename: photo.originalFilename)
-            let fp = EnhancementCoordinator.makeFingerprint(
-                originalData: origData,
-                effectiveOptions: EnhancementOptions(quality: true, expand: false, pose: false)
-            ) + "-\(tag)"
-            let procName = try senderStorage.saveProcessed(
-                data: procData, photoID: photo.id, fingerprint: fp, fileExtension: "jpg"
-            )
-            senderLibrary.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: fp)
-        }
-
-        // 用預設 Fast plan：強制在選擇頁設定好 edits 與 originals（不使用真 Key / 真 AI）
-        let emptyKeys = InMemoryAPIKeyStore()
-        let routes = InMemoryGeminiEndpointStore()
-        let stubDetector = StubPersonDetector(containsPerson: false)
-        let enhancer1 = EnhancementCoordinator(
-            libraryStore: senderLibrary,
-            apiKeyStore: emptyKeys,
-            routeStore: routes,
-            planner: EnhancementPlanner(personDetector: stubDetector),
-            client: GeminiImageClient(session: MockURLProtocol.makeSession())
-        )
-        MockURLProtocol.reset()
-        // 模擬已經過快取/比較：把 0, 1, 3 標為選修圖、2 選原相（先完成設定與快取寫入，再建立 SendPlan）
+        let senderProbe = SendIsolationProbe(library: senderLibrary)
         senderLibrary.applyToAll(.expand, value: false)
         senderLibrary.applyToAll(.pose, value: false)
         senderLibrary.setOption(photo: photos[2].id, option: .quality, value: false)
@@ -396,13 +451,12 @@ final class DeliveryTests: XCTestCase {
             )
             senderLibrary.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: fp)
         }
-        let plan1 = SendPlan(library: senderLibrary, enhancer: enhancer1, keys: emptyKeys, routes: routes)
-        await plan1.check()
-        XCTAssertEqual(plan1.step, .review)
-        plan1.originals.insert(photos[2].id)
-        plan1.chooseDestination()
-        let detectorCountAfterInitialReview = stubDetector.callCount
-        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        let plan1 = SendPlan(library: senderLibrary)
+        await plan1.loadVersions()
+        XCTAssertEqual(plan1.matchingCount, 3)
+        plan1.useExistingEdits()
+        XCTAssertEqual(plan1.step, .destination)
+        XCTAssertEqual(plan1.destinationSummary, "原相 1 張 · 修圖 3 張")
 
         // 建立接收端與迴路網路：在第 3 張時斷線（前 2 張已個別 ACK）
         let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "DeliveryReceiver")
@@ -493,8 +547,11 @@ final class DeliveryTests: XCTestCase {
             return XCTFail("Expected pending record after restart")
         }
 
-        let resumedDelivery = Delivery()
-        resumedDelivery.resume(resumedRecord, session: restartedSession)
+        let restartedProbe = SendIsolationProbe(library: restartedLibrary)
+        let resumedPlan = SendPlan(library: restartedLibrary, pending: .pending(resumedRecord), resumeImmediately: true)
+        XCTAssertEqual(resumedPlan.step, .destination)
+        XCTAssertEqual(resumedPlan.destinationSummary, "原相 1 張 · 修圖 1 張")
+        let resumedDelivery = resumedPlan.delivery
         // 必須清空舊目的地，不可自動發送
         XCTAssertNil(resumedDelivery.destination)
         XCTAssertEqual(resumedDelivery.total, 4)
@@ -518,7 +575,7 @@ final class DeliveryTests: XCTestCase {
         }
 
         let sendTask2 = Task {
-            await resumedDelivery.send(session: restartedSession)
+            await resumedDelivery.send(plan: resumedPlan, session: restartedSession)
         }
         try await waitUntil { restartedReceiver.invitation != nil }
         let inv2 = try XCTUnwrap(restartedReceiver.invitation)
@@ -539,8 +596,8 @@ final class DeliveryTests: XCTestCase {
         XCTAssertEqual(manifestedPayloads[0].items[1].sha256, SyncPayload.sha256Hex(for: proc4Data))
 
         // 續傳全程零 Vision、零 Gemini、零 API Key
-        XCTAssertEqual(stubDetector.callCount, detectorCountAfterInitialReview)
-        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        await senderProbe.assertIdle()
+        await restartedProbe.assertIdle()
 
         // 完成後只清續傳紀錄，保留相庫與相片；接收端共 4 張不重複
         XCTAssertEqual(restartedSession.loadPendingSend(), .none)

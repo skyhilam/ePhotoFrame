@@ -13,17 +13,7 @@ extension XCTestCase {
 extension TestFixtures {
     @MainActor
     static func localPlan(for library: LibraryStore, resumeImmediately: Bool = false) -> SendPlan {
-        let keys = InMemoryAPIKeyStore()
-        let routes = InMemoryGeminiEndpointStore()
-        let enhancer = EnhancementCoordinator(
-            libraryStore: library, apiKeyStore: keys, routeStore: routes,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
-            client: GeminiImageClient(session: MockURLProtocol.makeSession())
-        )
-        return SendPlan(
-            library: library, enhancer: enhancer, keys: keys, routes: routes,
-            resumeImmediately: resumeImmediately
-        )
+        SendPlan(library: library, resumeImmediately: resumeImmediately)
     }
 
     static func receivedPhoto(source: SyncTransportKind = .nearby) -> SyncReceivedPhoto {
@@ -35,4 +25,40 @@ extension TestFixtures {
         let payload = SyncPayload(senderDeviceName: "iPhone", sentAt: Date(), items: [item])
         return SyncReceivedPhoto(payload: payload, item: item, data: data, source: source)
     }
+}
+
+/// Keep a coordinator attached to the same library as the send sheet. A missing
+/// key or broken route must never be consulted, even when retrying or resuming.
+@MainActor
+final class SendIsolationProbe {
+    private let client = RecordingImageEnhancingClient()
+    private let detector = StubPersonDetector(containsPerson: false)
+    private let coordinator: EnhancementCoordinator
+
+    init(library: LibraryStore) {
+        coordinator = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: UnexpectedKeyStore(), routeStore: UnexpectedEndpointStore(),
+            planner: EnhancementPlanner(personDetector: detector), client: client
+        )
+    }
+
+    func assertIdle(file: StaticString = #filePath, line: UInt = #line) async {
+        let calls = await client.calls
+        XCTAssertTrue(calls.isEmpty, file: file, line: line)
+        XCTAssertEqual(detector.callCount, 0, file: file, line: line)
+    }
+}
+
+private struct UnexpectedKeyStore: APIKeyStore {
+    func loadAPIKey() throws -> String? { XCTFail("Unexpected key lookup"); return nil }
+    func saveAPIKey(_ key: String) throws { XCTFail("Unexpected key write") }
+    func deleteAPIKey() throws { XCTFail("Unexpected key deletion") }
+}
+
+private struct UnexpectedEndpointStore: GeminiEndpointStore {
+    func loadRoute() throws -> GeminiRoute { XCTFail("Unexpected route lookup"); throw GeminiEndpointStoreError.readFailed }
+    func loadSavedCustomBase() throws -> URL? { XCTFail("Unexpected custom base lookup"); return nil }
+    func saveCustom(_ url: URL) throws { XCTFail("Unexpected route write") }
+    func selectDirect() throws { XCTFail("Unexpected route write") }
+    func deleteCustom() throws { XCTFail("Unexpected route deletion") }
 }
