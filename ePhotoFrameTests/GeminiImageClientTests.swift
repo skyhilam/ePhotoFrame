@@ -69,7 +69,7 @@ final class GeminiImageClientTests: XCTestCase {
             XCTAssertEqual(item.request.httpMethod, "POST")
             XCTAssertEqual(
                 item.request.url?.absoluteString,
-                "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/interactions"
+                "https://generativelanguage.googleapis.com/v1beta/interactions"
             )
             XCTAssertFalse(item.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
             XCTAssertNil(URLComponents(url: item.request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" }))
@@ -157,7 +157,7 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertEqual(recorded.request.httpMethod, "GET")
         XCTAssertEqual(
             recorded.request.url?.absoluteString,
-            "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/models/gemini-nano-banana-3"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3"
         )
         XCTAssertFalse(recorded.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
         XCTAssertFalse(recorded.request.url?.absoluteString.contains("key=") ?? true)
@@ -512,7 +512,7 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
     }
 
-    func testDefaultProxyURLBundleHeaderAndHTTP400DoesNotLeakRawMessage() async throws {
+    func testDirectGooglePOSTClassifiesInvalidKeyArrayWithoutRetryOrLeakage() async throws {
         let sentinelKey = "AIza-SECRET-SENTINEL-400"
         let rawDetail = "private-server-400-detail"
         let payload = #"[{"error":{"code":400,"message":"API key not valid. \#(rawDetail) \#(sentinelKey)","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#
@@ -523,17 +523,21 @@ final class GeminiImageClientTests: XCTestCase {
         }
 
         await assertError(apiKey: sentinelKey) { error in
-            XCTAssertEqual(error, .rejected(status: 400, category: .invalidKey))
+            XCTAssertTrue(error.localizedDescription.contains("GEM-KEY-INVALID"))
+            XCTAssertTrue(error.allowsOriginalFallback)
             XCTAssertFalse(error.localizedDescription.contains(rawDetail))
             XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
             XCTAssertFalse(String(describing: error).contains(rawDetail))
             XCTAssertFalse(String(describing: error).contains(sentinelKey))
         }
 
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
         let recorded = try XCTUnwrap(MockURLProtocol.requests().first)
+        XCTAssertEqual(recorded.request.httpMethod, "POST")
+        XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "x-goog-api-key"), sentinelKey)
         XCTAssertEqual(
             recorded.request.url?.absoluteString,
-            "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/interactions"
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
         )
         XCTAssertEqual(
             recorded.request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"),
