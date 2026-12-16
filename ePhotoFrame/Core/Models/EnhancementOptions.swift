@@ -44,6 +44,45 @@ public enum EnhancementOptionKind: String, CaseIterable, Codable, Sendable, Iden
     }
 }
 
+/// 單步有序 AI 修圖項目（固定執行次序：畫質修復 → 智能擴圖 → 自然修姿）。
+public enum EnhancementStep: Equatable, Hashable, Sendable, Identifiable {
+    case quality
+    case expand
+    case pose(Set<PoseStyle>)
+
+    public var kind: EnhancementOptionKind {
+        switch self {
+        case .quality: return .quality
+        case .expand: return .expand
+        case .pose: return .pose
+        }
+    }
+
+    public var id: String { kind.rawValue }
+
+    /// 香港繁體中文顯示名稱。
+    public var title: String { kind.title }
+
+    /// 只有智能擴圖步驟需要向模型要求輸出 4:3 畫幅。
+    public var expandToFourByThree: Bool {
+        if case .expand = self { return true }
+        return false
+    }
+
+    /// 單步指紋組件；修姿樣式依 rawValue 排序，確保勾選次序不影響快取指紋。
+    public var fingerprintComponent: String {
+        switch self {
+        case .quality:
+            return "quality"
+        case .expand:
+            return "expand"
+        case .pose(let styles):
+            let sortedStyles = styles.map(\.rawValue).sorted().joined(separator: "+")
+            return sortedStyles.isEmpty ? "pose" : "pose:\(sortedStyles)"
+        }
+    }
+}
+
 /// 自然修姿可多選的獨立效果項目。
 public enum PoseStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case slim
@@ -186,14 +225,35 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         quality || expand || !activePoseStyles.isEmpty
     }
 
-    /// 用作指紋計算的穩定字串表示。
-    public var fingerprintComponent: String {
-        let active = activePoseStyles
-        let base = "q=\(quality ? 1 : 0),e=\(expand ? 1 : 0),p=\(active.isEmpty ? 0 : 1)"
-        guard !active.isEmpty else {
-            return base
+    /// 依固定 UI 次序（畫質修復 → 智能擴圖 → 自然修姿）展開有效的獨立修圖步驟。
+    public var orderedSteps: [EnhancementStep] {
+        var steps: [EnhancementStep] = []
+        for kind in EnhancementOptionKind.allCases {
+            switch kind {
+            case .quality:
+                if quality {
+                    steps.append(.quality)
+                }
+            case .expand:
+                if expand {
+                    steps.append(.expand)
+                }
+            case .pose:
+                let styles = activePoseStyles
+                if !styles.isEmpty {
+                    steps.append(.pose(styles))
+                }
+            }
         }
-        let sortedStyles = active.map(\.rawValue).sorted().joined(separator: "+")
-        return "\(base);ps=\(sortedStyles);pv=\(PromptBuilder.version)"
+        return steps
+    }
+
+    /// 用作指紋計算的穩定字串表示（包含步驟次序、修姿樣式排序及 Prompt 版本）。
+    public var fingerprintComponent: String {
+        let steps = orderedSteps
+        let stepsComponent = steps.isEmpty
+            ? "none"
+            : steps.map(\.fingerprintComponent).joined(separator: ">")
+        return "steps=\(stepsComponent);pv=\(PromptBuilder.version)"
     }
 }

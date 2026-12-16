@@ -10,6 +10,7 @@ public enum EnhancementSkipReason: Equatable, Sendable {
 
 public struct EnhancementPlan: Equatable, Sendable {
     public let effectiveOptions: EnhancementOptions
+    public let steps: [EnhancementStep]
     public let shouldCallAPI: Bool
     public let skippedReasons: [EnhancementSkipReason]
     public let dimensions: ImageDimensions?
@@ -17,12 +18,14 @@ public struct EnhancementPlan: Equatable, Sendable {
 
     public init(
         effectiveOptions: EnhancementOptions,
+        steps: [EnhancementStep]? = nil,
         shouldCallAPI: Bool,
         skippedReasons: [EnhancementSkipReason],
         dimensions: ImageDimensions?,
         mimeType: String
     ) {
         self.effectiveOptions = effectiveOptions
+        self.steps = steps ?? effectiveOptions.orderedSteps
         self.shouldCallAPI = shouldCallAPI
         self.skippedReasons = skippedReasons
         self.dimensions = dimensions
@@ -30,7 +33,7 @@ public struct EnhancementPlan: Equatable, Sendable {
     }
 }
 
-/// 在真正發送網路請求前判斷是否可略過部分或全部 AI 修圖項目。
+/// 在真正發送網路請求前依原相判斷有序步驟，並決定可略過的部分或全部 AI 修圖項目。
 public struct EnhancementPlanner: Sendable {
     private let personDetector: any PersonDetector
 
@@ -50,6 +53,7 @@ public struct EnhancementPlanner: Sendable {
         guard masterEnabled else {
             return EnhancementPlan(
                 effectiveOptions: .allOff,
+                steps: [],
                 shouldCallAPI: false,
                 skippedReasons: [.masterDisabled],
                 dimensions: dimensions,
@@ -69,6 +73,7 @@ public struct EnhancementPlanner: Sendable {
             effective.pose = false
         }
 
+        // 只對原相做一次人物偵測；擴圖後不得重判而遺漏原相已確認的自然修姿。
         if effective.pose {
             let hasPerson = await personDetector.containsPerson(in: imageData)
             if !hasPerson {
@@ -77,12 +82,14 @@ public struct EnhancementPlanner: Sendable {
             }
         }
 
-        guard effective.hasAnyEnabled else {
+        let orderedSteps = effective.orderedSteps
+        guard !orderedSteps.isEmpty else {
             if reasons.isEmpty {
                 reasons.append(.allOptionsDisabled)
             }
             return EnhancementPlan(
                 effectiveOptions: effective,
+                steps: [],
                 shouldCallAPI: false,
                 skippedReasons: reasons,
                 dimensions: dimensions,
@@ -92,6 +99,7 @@ public struct EnhancementPlanner: Sendable {
 
         return EnhancementPlan(
             effectiveOptions: effective,
+            steps: orderedSteps,
             shouldCallAPI: true,
             skippedReasons: reasons,
             dimensions: dimensions,

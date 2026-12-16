@@ -117,28 +117,34 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
 
-        // 同意後呼叫 1 次 API
+        // 同意後依固定次序逐步呼叫：畫質修復 -> 智能擴圖（無人像略過修姿，共 2 次請求）
         let firstOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let filename1, let fp1) = firstOutcome else {
             return XCTFail("Expected .enhanced")
         }
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        let initialRequests = MockURLProtocol.requests()
+        XCTAssertEqual(initialRequests.count, 2)
 
-        // 確認 Prompt 無包含「自然修姿」（因無人）但包含畫質修復及智能擴圖
-        let reqBody = try XCTUnwrap(MockURLProtocol.requests().first?.bodyData)
-        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: reqBody) as? [String: Any])
-        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
-        let prompt = try XCTUnwrap(input.first?["text"] as? String)
-        XCTAssertTrue(prompt.contains("畫質修復"))
-        XCTAssertTrue(prompt.contains("智能擴圖"))
-        XCTAssertFalse(prompt.contains("自然修姿"))
+        let step1JSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(initialRequests[0].bodyData)) as? [String: Any])
+        let step1Prompt = try XCTUnwrap((step1JSON["input"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(step1Prompt.contains("畫質修復"))
+        XCTAssertFalse(step1Prompt.contains("擴圖"))
+        XCTAssertFalse(step1Prompt.contains("修姿"))
+        XCTAssertNil((step1JSON["response_format"] as? [String: Any])?["aspect_ratio"])
+
+        let step2JSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(initialRequests[1].bodyData)) as? [String: Any])
+        let step2Prompt = try XCTUnwrap((step2JSON["input"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(step2Prompt.contains("智能擴圖"))
+        XCTAssertFalse(step2Prompt.contains("畫質"))
+        XCTAssertFalse(step2Prompt.contains("修姿"))
+        XCTAssertEqual((step2JSON["response_format"] as? [String: Any])?["aspect_ratio"] as? String, "4:3")
 
         // 再次觸發同一張相相同設定：應重用指紋快取，唔重複呼叫 API
         let secondOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         XCTAssertEqual(secondOutcome, .reusedCached(processedFilename: filename1, fingerprint: fp1))
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
 
-        // 關閉擴圖後指紋改變，應再次呼叫 API
+        // 關閉擴圖後指紋改變，只餘畫質修復 1 步，應再次呼叫 API 1 次
         libraryStore.setOption(photo: photoID, option: .expand, value: false)
         let thirdOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let filename2, let fp2) = thirdOutcome else {
@@ -146,7 +152,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         XCTAssertNotEqual(fp1, fp2)
         XCTAssertNotEqual(filename1, filename2)
-        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
+
+        let step3JSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(MockURLProtocol.requests().last?.bodyData)) as? [String: Any])
+        let step3Prompt = try XCTUnwrap((step3JSON["input"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(step3Prompt.contains("畫質修復"))
+        XCTAssertFalse(step3Prompt.contains("擴圖"))
+        XCTAssertFalse(step3Prompt.contains("修姿"))
     }
 
     func testSingleInFlightRequestPerPhotoAndCancellation() async throws {
@@ -178,12 +190,12 @@ final class EnhancementCoordinatorTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
 
-        // 同時觸發兩個請求同一張相，實際只應發送 1 次網路請求
+        // 同時觸發兩個請求同一張相，實際只應跑 1 次 3 步流程（共 3 次請求而非 6 次）
         async let first = coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         async let second = coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         let (r1, r2) = try await (first, second)
         XCTAssertEqual(r1, r2)
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
 
         // 更改設定觸發新請求並取消
         libraryStore.setOption(photo: photoID, option: .quality, value: false)
@@ -268,13 +280,20 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(secondFingerprint, expectedFingerprint)
 
-        let lastBody = try XCTUnwrap(MockURLProtocol.requests().last?.bodyData)
-        let lastJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: lastBody) as? [String: Any])
-        let lastInput = try XCTUnwrap(lastJSON["input"] as? [[String: Any]])
-        let lastPrompt = try XCTUnwrap(lastInput.first?["text"] as? String)
-        XCTAssertFalse(lastPrompt.contains("畫質修復"))
-        XCTAssertTrue(lastPrompt.contains("智能擴圖"))
-        XCTAssertTrue(lastPrompt.contains("自然修姿"))
+        let allRequests = MockURLProtocol.requests()
+        XCTAssertGreaterThanOrEqual(allRequests.count, 2)
+        let lastTwo = Array(allRequests.suffix(2))
+        let expandJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(lastTwo[0].bodyData)) as? [String: Any])
+        let expandPrompt = try XCTUnwrap((expandJSON["input"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(expandPrompt.contains("智能擴圖"))
+        XCTAssertFalse(expandPrompt.contains("畫質修復"))
+        XCTAssertFalse(expandPrompt.contains("自然修姿"))
+
+        let poseJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(lastTwo[1].bodyData)) as? [String: Any])
+        let posePrompt = try XCTUnwrap((poseJSON["input"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertTrue(posePrompt.contains("自然修姿"))
+        XCTAssertFalse(posePrompt.contains("畫質修復"))
+        XCTAssertFalse(posePrompt.contains("智能擴圖"))
 
         let storedPhoto = try XCTUnwrap(libraryStore.photos.first(where: { $0.id == photoID }))
         XCTAssertEqual(storedPhoto.processedFingerprint, secondFingerprint)
@@ -322,7 +341,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             return XCTFail("Expected .enhanced for request with consentGranted = true")
         }
         XCTAssertEqual(secondFingerprint, expectedFingerprint)
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
 
         do {
             _ = try await firstTask.value
@@ -396,22 +415,22 @@ final class EnhancementCoordinatorTests: XCTestCase {
         guard case .enhanced(let filename1, let fp1) = first else {
             return XCTFail("Expected .enhanced for initial pose style set")
         }
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
 
         // 相同組合不同次序：應重用快取，不重送 API
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.slim, .posture])
         let sameOrderless = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         XCTAssertEqual(sameOrderless, .reusedCached(processedFilename: filename1, fingerprint: fp1))
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
 
-        // 切換組合後不得誤重用快取，需發出新請求並更新 prompt
+        // 切換組合後不得誤重用快取，需發出新請求並更新修姿 step prompt
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.posture, .sculpt])
         let second = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(_, let fp2) = second else {
             return XCTFail("Expected .enhanced when pose style combination changed")
         }
         XCTAssertNotEqual(fp1, fp2)
-        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        XCTAssertEqual(MockURLProtocol.requests().count, 6)
 
         let lastBody = try XCTUnwrap(MockURLProtocol.requests().last?.bodyData)
         let lastJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: lastBody) as? [String: Any])
@@ -419,7 +438,10 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let lastPrompt = try XCTUnwrap(lastInput.first?["text"] as? String)
         XCTAssertTrue(lastPrompt.contains("矯正體姿"))
         XCTAssertTrue(lastPrompt.contains("明顯修身"))
+        XCTAssertTrue(lastPrompt.contains("保留現有畫幅"))
         XCTAssertFalse(lastPrompt.contains("保持原有身形"))
+        XCTAssertFalse(lastPrompt.contains("畫質修復"))
+        XCTAssertFalse(lastPrompt.contains("智能擴圖"))
     }
 
     func testSkippedPoseStillHitsNonPoseCacheWithZeroAPICalls() async throws {
@@ -441,18 +463,18 @@ final class EnhancementCoordinatorTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
 
-        // 先產生非修姿快取（q=1,e=1,p=0）
+        // 先產生非修姿快取（畫質修復 -> 智能擴圖，共 2 步）
         let first = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let cachedName, let cachedFP) = first else {
             return XCTFail("Expected .enhanced")
         }
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
 
         // 開啟多種修姿效果，但無人像會略過修姿：指紋保持不變，仍應直接命中快取且零 API 呼叫
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.slim, .sculpt, .arrange])
         let second = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         XCTAssertEqual(second, .reusedCached(processedFilename: cachedName, fingerprint: cachedFP))
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
     }
 
     func testPoseStyleChangeWhileInFlightReplansWithNewStyles() async throws {
@@ -538,7 +560,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         XCTAssertNotEqual(newFP, legacyFP)
         XCTAssertNotEqual(newFile, legacyFile)
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
     }
 
     func testLongLivedCoordinatorSwitchesRouteDynamicallyBetweenRequests() async throws {
@@ -560,14 +582,14 @@ final class EnhancementCoordinatorTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
 
-        // 1. 預設直連
+        // 1. 預設直連（2 步）
         _ = try await coordinator.enhance(photoID: added[0].id, approvedRoute: .direct)
         XCTAssertEqual(
             MockURLProtocol.requests().last?.request.url?.absoluteString,
             "https://generativelanguage.googleapis.com/v1beta/interactions"
         )
 
-        // 2. 不重建 coordinator，於 store 中途切換自訂代理，下次請求即時生效
+        // 2. 不重建 coordinator，於 store 中途切換自訂代理，下次請求即時生效（2 步）
         let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/gateway")
         let customRoute = GeminiRoute.custom(customBase)
         try routeStore.saveCustom(customBase)
@@ -578,14 +600,14 @@ final class EnhancementCoordinatorTests: XCTestCase {
             "https://proxy.example.invalid/gateway/v1beta/interactions"
         )
 
-        // 3. 切回直連
+        // 3. 切回直連（2 步）
         try routeStore.selectDirect()
         _ = try await coordinator.enhance(photoID: added[2].id, approvedRoute: .direct)
         XCTAssertEqual(
             MockURLProtocol.requests().last?.request.url?.absoluteString,
             "https://generativelanguage.googleapis.com/v1beta/interactions"
         )
-        XCTAssertEqual(MockURLProtocol.requests().count, 3)
+        XCTAssertEqual(MockURLProtocol.requests().count, 6)
     }
 
     func testChangedProxyRequiresFreshConsentBeforeCallingClient() async throws {
@@ -739,8 +761,11 @@ final class EnhancementCoordinatorTests: XCTestCase {
         guard case .enhanced = secondOutcome else {
             return XCTFail("Expected .enhanced for custom route request")
         }
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
-        XCTAssertEqual(MockURLProtocol.requests().first?.request.url?.host, "proxy.example.invalid")
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
+        XCTAssertEqual(
+            Set(MockURLProtocol.requests().map { $0.request.url?.host }),
+            ["proxy.example.invalid"]
+        )
 
         do {
             _ = try await firstTask.value
@@ -779,6 +804,269 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         XCTAssertEqual(MockURLProtocol.requests().map { $0.request.url?.host }, ["proxy.example.invalid"])
+    }
+
+    func testPreflightReportsSkippedNeedsRequestsWithCheckpointAndCachedWithoutNetworkCalls() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemTeal)
+        let fourByThree = TestFixtures.makeImageData(width: 400, height: 300, color: .systemGreen)
+        let photos = try libraryStore.add(imageDataList: [wide, fourByThree])
+        let photoID = photos[0].id
+        let skipPhotoID = photos[1].id
+
+        libraryStore.setOption(photo: skipPhotoID, option: .quality, value: false)
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let step2Output = TestFixtures.makeImageData(width: 640, height: 480, color: .cyan, format: .jpeg)
+        let step3Output = TestFixtures.makeImageData(width: 640, height: 480, color: .blue, format: .jpeg)
+
+        let recordingClient = RecordingImageEnhancingClient { index, _ in
+            switch index {
+            case 0:
+                return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+            case 1:
+                throw AIError.rateLimited
+            case 2:
+                return EnhancedImageResult(imageData: step2Output, mimeType: "image/jpeg")
+            default:
+                return EnhancedImageResult(imageData: step3Output, mimeType: "image/jpeg")
+            }
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+
+        // 1. 4:3 + 無品質修復 -> 略過擴圖；無人像？此處有人，故剩餘自然修姿
+        let partialSkipPreflight = try await coordinator.preflight(photoID: skipPhotoID)
+        XCTAssertEqual(
+            partialSkipPreflight,
+            .needsRequests(
+                remainingSteps: [.pose([.posture])],
+                totalSteps: 1,
+                skippedReasons: [.alreadyFourByThree]
+            )
+        )
+        XCTAssertEqual(partialSkipPreflight.requestCount, 1)
+        XCTAssertFalse(partialSkipPreflight.isResumingFromCheckpoint)
+
+        // 2. 關閉總開關 -> 全部略過
+        libraryStore.setMaster(false)
+        let masterOffPreflight = try await coordinator.preflight(photoID: photoID)
+        XCTAssertEqual(masterOffPreflight, .skipped(reasons: [.masterDisabled]))
+        XCTAssertEqual(masterOffPreflight.requestCount, 0)
+        libraryStore.setMaster(true)
+
+        // 3. 完整 3 步預檢（無網絡請求）
+        let initialPreflight = try await coordinator.preflight(photoID: photoID)
+        XCTAssertEqual(
+            initialPreflight,
+            .needsRequests(
+                remainingSteps: [.quality, .expand, .pose([.posture])],
+                totalSteps: 3,
+                skippedReasons: []
+            )
+        )
+        XCTAssertEqual(initialPreflight.requestCount, 3)
+        XCTAssertFalse(initialPreflight.isResumingFromCheckpoint)
+        let initialCallCount = await recordingClient.calls.count
+        XCTAssertEqual(initialCallCount, 0)
+
+        // 4. 第 2 步失敗後，preflight 應計入記憶體 checkpoint，只餘第 2、3 步
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
+            XCTFail("Expected rateLimited at step 2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rateLimited)
+        }
+
+        let resumePreflight = try await coordinator.preflight(photoID: photoID)
+        XCTAssertEqual(
+            resumePreflight,
+            .needsRequests(
+                remainingSteps: [.expand, .pose([.posture])],
+                totalSteps: 3,
+                skippedReasons: []
+            )
+        )
+        XCTAssertEqual(resumePreflight.requestCount, 2)
+        XCTAssertTrue(resumePreflight.isResumingFromCheckpoint)
+
+        // 5. 若切換路線，checkpoint 對新路線不適用，preflight 應回報完整 3 步
+        let proxyURL = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        try routeStore.saveCustom(proxyURL)
+        let switchedRoutePreflight = try await coordinator.preflight(photoID: photoID)
+        XCTAssertEqual(switchedRoutePreflight.requestCount, 3)
+        XCTAssertFalse(switchedRoutePreflight.isResumingFromCheckpoint)
+
+        // 切回直連並完成重試後，preflight 應回傳 cached 且不再發網絡請求
+        try routeStore.selectDirect()
+        let outcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
+        guard case .enhanced(let filename, let fingerprint) = outcome else {
+            return XCTFail("Expected .enhanced")
+        }
+        let cachedPreflight = try await coordinator.preflight(photoID: photoID)
+        XCTAssertEqual(cachedPreflight, .cached(processedFilename: filename, fingerprint: fingerprint))
+        XCTAssertEqual(cachedPreflight.requestCount, 0)
+        let totalCalls = await recordingClient.calls.count
+        XCTAssertEqual(totalCalls, 4)
+    }
+
+    func testObservableProgressAndLastFailureAcrossStepsAndRecovery() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemOrange)
+        let photo = try libraryStore.add(imageDataList: [wide])[0]
+
+        @MainActor final class Recorder: Sendable {
+            var coordinator: EnhancementCoordinator?
+            var observedProgress: [EnhancementProgress?] = []
+        }
+        let recorder = Recorder()
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let step2Output = TestFixtures.makeImageData(width: 640, height: 480, color: .green, format: .jpeg)
+        let step3Output = TestFixtures.makeImageData(width: 640, height: 480, color: .blue, format: .jpeg)
+
+        let recordingClient = RecordingImageEnhancingClient { index, _ in
+            await MainActor.run {
+                recorder.observedProgress.append(recorder.coordinator?.currentProgress)
+            }
+            switch index {
+            case 0:
+                return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+            case 1:
+                throw AIError.server(status: 503, message: "busy")
+            case 2:
+                return EnhancedImageResult(imageData: step2Output, mimeType: "image/jpeg")
+            default:
+                return EnhancedImageResult(imageData: step3Output, mimeType: "image/jpeg")
+            }
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+        recorder.coordinator = coordinator
+
+        XCTAssertNil(coordinator.currentProgress)
+        XCTAssertNil(coordinator.lastFailure)
+
+        // 1. 首次執行於第 2 步失敗
+        do {
+            _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+            XCTFail("Expected step 2 failure")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .server(status: 503, message: "busy"))
+        }
+
+        XCTAssertNil(coordinator.currentProgress)
+        XCTAssertEqual(
+            recorder.observedProgress,
+            [
+                EnhancementProgress(photoID: photo.id, step: .quality, stepIndex: 1, totalSteps: 3),
+                EnhancementProgress(photoID: photo.id, step: .expand, stepIndex: 2, totalSteps: 3)
+            ]
+        )
+        let failure = try XCTUnwrap(coordinator.lastFailure)
+        XCTAssertEqual(failure.photoID, photo.id)
+        XCTAssertEqual(failure.step, .expand)
+        XCTAssertEqual(failure.stepIndex, 2)
+        XCTAssertEqual(failure.totalSteps, 3)
+        XCTAssertEqual(failure.error, .server(status: 503, message: "busy"))
+        XCTAssertEqual(coordinator.lastFailure(for: photo.id), failure)
+
+        // 2. 重試應從第 2/3 步續做至第 3/3 步，完成後清除進度與最近失敗
+        _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+
+        XCTAssertNil(coordinator.currentProgress)
+        XCTAssertNil(coordinator.lastFailure)
+        XCTAssertNil(coordinator.lastFailure(for: photo.id))
+        XCTAssertEqual(
+            recorder.observedProgress,
+            [
+                EnhancementProgress(photoID: photo.id, step: .quality, stepIndex: 1, totalSteps: 3),
+                EnhancementProgress(photoID: photo.id, step: .expand, stepIndex: 2, totalSteps: 3),
+                EnhancementProgress(photoID: photo.id, step: .expand, stepIndex: 2, totalSteps: 3),
+                EnhancementProgress(photoID: photo.id, step: .pose([.posture]), stepIndex: 3, totalSteps: 3)
+            ]
+        )
+    }
+
+    func testMidFlightSettingsMutationStopsNextStepWithSettingsChanged() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemBrown)
+        let photo = try libraryStore.add(imageDataList: [wide])[0]
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let localStore = libraryStore!
+        let recordingClient = RecordingImageEnhancingClient { _, _ in
+            await MainActor.run {
+                localStore.setOption(photo: photo.id, option: .pose, value: false)
+            }
+            return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+
+        do {
+            _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+            XCTFail("Expected AIError.settingsChanged")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .settingsChanged)
+            XCTAssertTrue(error.allowsOriginalFallback)
+        }
+
+        let calls = await recordingClient.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(coordinator.lastFailure?.error, .settingsChanged)
+        let stored = try XCTUnwrap(libraryStore.photos.first(where: { $0.id == photo.id }))
+        XCTAssertNil(stored.processedFilename)
+    }
+
+    func testEditorPreviewMarksLegacyMergedEditStaleAndMatchesMultiStepFingerprint() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemTeal)
+        let photo = try libraryStore.add(imageDataList: [wide])[0]
+        // 關閉修姿以避免 EditorPreview 使用真實 Vision 偵測人物，保留「畫質修復 + 智能擴圖」兩步
+        libraryStore.setOption(photo: photo.id, option: .pose, value: false)
+
+        let imageDigest = EnhancementCoordinator.sha256Hex(for: wide)
+        let legacyMergedRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
+        let legacyMergedFP = EnhancementCoordinator.sha256Hex(for: Data(legacyMergedRaw.utf8))
+        let legacyData = TestFixtures.makeImageData(width: 640, height: 480, color: .gray)
+        let legacyFile = try storage.saveProcessed(
+            data: legacyData, photoID: photo.id, fingerprint: legacyMergedFP, fileExtension: "jpg"
+        )
+        libraryStore.attachProcessedResult(photoID: photo.id, processedFilename: legacyFile, fingerprint: legacyMergedFP)
+
+        let stalePreview = await EditorPreview.load(libraryStore.photos[0], masterEnabled: true, storage: storage)
+        XCTAssertFalse(stalePreview.matchesSettings)
+        XCTAssertEqual(stalePreview.result, .stale)
+        XCTAssertNotNil(stalePreview.processed)
+
+        let multiStepFP = EnhancementCoordinator.makeFingerprint(
+            originalData: wide,
+            steps: [.quality, .expand]
+        )
+        let newData = TestFixtures.makeImageData(width: 640, height: 480, color: .green)
+        let newFile = try storage.saveProcessed(
+            data: newData, photoID: photo.id, fingerprint: multiStepFP, fileExtension: "jpg"
+        )
+        libraryStore.attachProcessedResult(photoID: photo.id, processedFilename: newFile, fingerprint: multiStepFP)
+
+        let matchedPreview = await EditorPreview.load(libraryStore.photos[0], masterEnabled: true, storage: storage)
+        XCTAssertTrue(matchedPreview.matchesSettings)
+        XCTAssertEqual(matchedPreview.result, .reusedCached)
     }
 }
 

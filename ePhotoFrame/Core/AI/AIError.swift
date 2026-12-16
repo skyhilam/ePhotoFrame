@@ -12,6 +12,7 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     case server(status: Int, message: String)
     case invalidResponse
     case noImage
+    case settingsChanged
     case cancelled
 
     /// 任何 AI 錯誤都不應阻斷使用者直接傳送原相。
@@ -41,6 +42,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "未能解析 Gemini API 回傳資料，你可以改為直接傳送原相。"
         case .noImage:
             return "Gemini API 未有回傳處理後相片，你可以改為直接傳送原相。"
+        case .settingsChanged:
+            return "相片或修圖設定在處理期間已更改，已停止後續步驟。"
         case .cancelled:
             return "已取消 AI 修圖。"
         }
@@ -54,6 +57,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "請到設定重新選擇「直連 Google」或「自訂代理」，或選擇「直接用原相」。"
         case .consentRequired:
             return "請閱讀上傳私隱說明並點選同意，或關閉 AI 直接使用原相。"
+        case .settingsChanged:
+            return "請按目前設定重新檢查並開始修圖，或改用原相。"
         case .rejected(_, let category):
             return category.recoverySuggestion
         case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled:
@@ -92,6 +97,7 @@ extension AIError {
         case .rateLimited: "請求過於頻繁，請稍後再試或改用原相。"
         case .rejected(_, let category): "\(category.localizedReason)（\(category.code)）"
         case .server: "伺服器未能完成修圖，請稍後再試或改用原相。"
+        case .settingsChanged: "相片或修圖設定已更改，請按目前設定重新檢查或改用原相。"
         default: localizedDescription
         }
     }
