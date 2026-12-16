@@ -2,6 +2,57 @@ import Foundation
 import XCTest
 @testable import ePhotoFrame
 
+/// 令本檔可喺修正前嘅基準編譯：基準冇 commitProtectedPoseResult 時會用下面嘅預設實作（舊行為），失敗測試會因斷言失敗而變紅；HEAD 會用 LibraryStore 真正會 throw 嘅方法。
+@MainActor
+private protocol ProtectedPoseCommitting: AnyObject {
+    func commitProtectedPoseResult(
+        photoID: UUID,
+        processedFilename: String,
+        fingerprint: String,
+        signature: String
+    ) throws
+    func attachProtectedPoseResult(
+        photoID: UUID,
+        processedFilename: String,
+        fingerprint: String,
+        signature: String
+    )
+}
+
+extension ProtectedPoseCommitting {
+    func commitProtectedPoseResult(
+        photoID: UUID,
+        processedFilename: String,
+        fingerprint: String,
+        signature: String
+    ) throws {
+        attachProtectedPoseResult(
+            photoID: photoID,
+            processedFilename: processedFilename,
+            fingerprint: fingerprint,
+            signature: signature
+        )
+    }
+}
+
+extension LibraryStore: ProtectedPoseCommitting {}
+
+@MainActor
+private func commitThroughWitness(
+    _ store: some ProtectedPoseCommitting,
+    photoID: UUID,
+    processedFilename: String,
+    fingerprint: String,
+    signature: String
+) throws {
+    try store.commitProtectedPoseResult(
+        photoID: photoID,
+        processedFilename: processedFilename,
+        fingerprint: fingerprint,
+        signature: signature
+    )
+}
+
 @MainActor
 final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     private var tempDir: URL!
@@ -28,6 +79,11 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
 
     private func processedFilesOnDisk() -> [String] {
         (try? FileManager.default.contentsOfDirectory(atPath: realStorage.processedDirectory.path)) ?? []
+    }
+
+    /// 令本檔喺基準無需直接引用新增 enum case 亦可編譯，同時於 HEAD 精準辨識儲存失敗錯誤。
+    private func isLibrarySaveFailed(_ error: AIError) -> Bool {
+        String(describing: error) == "librarySaveFailed"
     }
 
     // MARK: - (a) & (b) Coordinator 層失敗防護與模擬重啟
@@ -66,11 +122,15 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         storage.resetSaveCallCount()
         storage.shouldFailSave = true
 
+        let thrownError: AIError
         do {
             let outcome = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
-            XCTFail("Expected AIError.librarySaveFailed, got \(outcome)")
+            return XCTFail("Expected librarySaveFailed, got \(outcome)")
         } catch let error as AIError {
-            XCTAssertEqual(error, .librarySaveFailed)
+            XCTAssertTrue(isLibrarySaveFailed(error), "Unexpected AIError: \(error)")
+            thrownError = error
+        } catch {
+            return XCTFail("Expected AIError, got \(error)")
         }
 
         // 不得自動重試，假 client 與 storage.save(manifest) 各只應被呼叫 1 次
@@ -80,10 +140,12 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
 
         // lastFailure(for:) 應記錄本次儲存失敗，且不應留下處理中狀態
         let recordedFailure = try XCTUnwrap(coordinator.lastFailure(for: photo.id))
-        XCTAssertEqual(recordedFailure.error, .librarySaveFailed)
+        XCTAssertEqual(recordedFailure.error, thrownError)
+        XCTAssertTrue(isLibrarySaveFailed(try XCTUnwrap(recordedFailure.error)))
         XCTAssertEqual(recordedFailure.stepIndex, 1)
         XCTAssertEqual(recordedFailure.totalSteps, 1)
-        XCTAssertEqual(coordinator.lastFailure?.error, .librarySaveFailed)
+        XCTAssertEqual(coordinator.lastFailure?.error, thrownError)
+        XCTAssertTrue(isLibrarySaveFailed(try XCTUnwrap(coordinator.lastFailure?.error)))
         XCTAssertFalse(coordinator.isProcessing(photoID: photo.id))
 
         // 記憶體資料保持原有原相及舊修圖版本
@@ -164,10 +226,12 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         storage.shouldFailSave = true
 
         do {
-            _ = try await coordinator.enhance(photoID: added[0].id, approvedRoute: .direct)
-            XCTFail("Expected AIError.librarySaveFailed")
+            let outcome = try await coordinator.enhance(photoID: added[0].id, approvedRoute: .direct)
+            XCTFail("Expected librarySaveFailed, got \(outcome)")
         } catch let error as AIError {
-            XCTAssertEqual(error, .librarySaveFailed)
+            XCTAssertTrue(isLibrarySaveFailed(error), "Unexpected AIError: \(error)")
+        } catch {
+            XCTFail("Expected AIError, got \(error)")
         }
 
         XCTAssertEqual(try Data(contentsOf: pendingStore.fileURL), pendingDataBefore)
@@ -188,7 +252,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
             fileExtension: "png"
         )
         let oldSig = ProtectedPoseSignature.make(styles: [.posture])
-        try libraryStore.commitProtectedPoseResult(
+        try commitThroughWitness(
+            libraryStore,
             photoID: photo.id,
             processedFilename: oldFilename,
             fingerprint: "old-fp",
@@ -211,7 +276,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         storage.shouldFailSave = true
 
         XCTAssertThrowsError(
-            try libraryStore.commitProtectedPoseResult(
+            try commitThroughWitness(
+                libraryStore,
                 photoID: photo.id,
                 processedFilename: candidateFilename,
                 fingerprint: "candidate-fp",
@@ -243,7 +309,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
             fileExtension: "png"
         )
         let sigA = ProtectedPoseSignature.make(styles: [.posture])
-        try libraryStore.commitProtectedPoseResult(
+        try commitThroughWitness(
+            libraryStore,
             photoID: photoA.id,
             processedFilename: sharedFilename,
             fingerprint: "shared-fp",
@@ -259,7 +326,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         storage.shouldFailSave = true
 
         XCTAssertThrowsError(
-            try libraryStore.commitProtectedPoseResult(
+            try commitThroughWitness(
+                libraryStore,
                 photoID: photoB.id,
                 processedFilename: sharedFilename,
                 fingerprint: "new-fp-b",
@@ -288,7 +356,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         storage.shouldFailSave = true
 
         XCTAssertThrowsError(
-            try libraryStore.commitProtectedPoseResult(
+            try commitThroughWitness(
+                libraryStore,
                 photoID: photoB.id,
                 processedFilename: sharedFilename,
                 fingerprint: "new-fp-b-2",
@@ -305,7 +374,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     func testCommitProtectedPoseResultThrowsPhotoNotFoundForUnknownID() {
         let missingID = UUID()
         XCTAssertThrowsError(
-            try libraryStore.commitProtectedPoseResult(
+            try commitThroughWitness(
+                libraryStore,
                 photoID: missingID,
                 processedFilename: "missing.png",
                 fingerprint: "fp",
@@ -328,7 +398,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
             fileExtension: "png"
         )
         let oldSig = ProtectedPoseSignature.make(styles: [.posture])
-        try libraryStore.commitProtectedPoseResult(
+        try commitThroughWitness(
+            libraryStore,
             photoID: photo.id,
             processedFilename: oldFilename,
             fingerprint: "old-fp",
@@ -373,7 +444,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
             fileExtension: "png"
         )
         let oldSig = ProtectedPoseSignature.make(styles: [.posture])
-        try libraryStore.commitProtectedPoseResult(
+        try commitThroughWitness(
+            libraryStore,
             photoID: photo.id,
             processedFilename: oldFilename,
             fingerprint: "old-fp",
@@ -390,7 +462,8 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         )
         let newSig = ProtectedPoseSignature.make(styles: [.slim, .arrange])
 
-        try libraryStore.commitProtectedPoseResult(
+        try commitThroughWitness(
+            libraryStore,
             photoID: photo.id,
             processedFilename: newFilename,
             fingerprint: "new-fp",
@@ -413,8 +486,31 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
 
     // MARK: - AIError 文案檢查
 
-    func testLibrarySaveFailedErrorCopyAndMetadata() {
-        let error = AIError.librarySaveFailed
+    func testLibrarySaveFailedErrorCopyAndMetadata() async throws {
+        let originalData = TestFixtures.makePortraitSceneData(width: 240, height: 320)
+        let photo = try libraryStore.add(imageDataList: [originalData])[0]
+        let client = PosePaintingImageClient()
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
+            client: client
+        )
+
+        storage.shouldFailSave = true
+
+        let error: AIError
+        do {
+            let outcome = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+            return XCTFail("Expected librarySaveFailed error, got \(outcome)")
+        } catch let aiError as AIError {
+            XCTAssertTrue(isLibrarySaveFailed(aiError), "Unexpected AIError: \(aiError)")
+            error = aiError
+        } catch {
+            return XCTFail("Expected AIError, got \(error)")
+        }
+
         XCTAssertTrue(error.allowsOriginalFallback)
         let description = error.errorDescription ?? ""
         let suggestion = error.recoverySuggestion ?? ""
