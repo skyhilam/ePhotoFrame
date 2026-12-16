@@ -92,6 +92,7 @@ public struct EnhancementStepFailure: Equatable, Sendable {
 @Observable
 public final class EnhancementCoordinator {
     public static let pipelineVersion = 2
+    static let maxRetainedCheckpoints = 4
 
     public private(set) var inFlightPhotoIDs: Set<UUID> = []
     public private(set) var currentProgress: EnhancementProgress?
@@ -140,6 +141,11 @@ public final class EnhancementCoordinator {
 
     private var inFlightEntries: [UUID: InFlightEntry] = [:]
     private var checkpoints: [UUID: Checkpoint] = [:]
+    private var checkpointOrder: [UUID] = []
+
+    var retainedCheckpointPhotoIDs: [UUID] {
+        checkpointOrder
+    }
 
     public init(
         libraryStore: LibraryStore,
@@ -193,6 +199,17 @@ public final class EnhancementCoordinator {
         }
     }
 
+    /// 清除指定相片於記憶體保留的續做 checkpoint 與次序紀錄，但不會取消進行中的任務，亦不會清除失敗紀錄。
+    public func discardCheckpoint(for photoID: UUID) {
+        removeCheckpoint(for: photoID)
+    }
+
+    /// 清除所有於記憶體保留的續做 checkpoint 與次序紀錄，但不會取消進行中的任務，亦不會清除失敗紀錄。
+    public func discardAllCheckpoints() {
+        checkpoints.removeAll()
+        checkpointOrder.removeAll()
+    }
+
     public static func sha256Hex(for data: Data) -> String {
         SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }
@@ -231,6 +248,7 @@ public final class EnhancementCoordinator {
 
     /// 只讀本機預檢：判斷相片會重用快取、全數略過，抑或需要發送哪些剩餘步驟（已計入記憶體 checkpoint）。
     public func preflight(photoID: UUID) async throws -> EnhancementPreflight {
+        pruneDeletedPhotoCheckpoints()
         guard let photo = libraryStore.photos.first(where: { $0.id == photoID }) else {
             throw LibraryStoreError.photoNotFound(photoID)
         }
@@ -291,6 +309,7 @@ public final class EnhancementCoordinator {
         photoID: UUID,
         approvedRoute: GeminiRoute?
     ) async throws -> EnhancementOutcome {
+        pruneDeletedPhotoCheckpoints()
         guard let photo = libraryStore.photos.first(where: { $0.id == photoID }) else {
             throw LibraryStoreError.photoNotFound(photoID)
         }
@@ -352,7 +371,7 @@ public final class EnhancementCoordinator {
             )
 
             guard plan.shouldCallAPI, !plan.steps.isEmpty else {
-                self.checkpoints.removeValue(forKey: photoID)
+                self.removeCheckpoint(for: photoID)
                 self.clearLastFailure(for: photoID)
                 return .usedOriginal(reasons: plan.skippedReasons)
             }
@@ -368,7 +387,7 @@ public final class EnhancementCoordinator {
                let existingFilename = latestPhoto.processedFilename,
                latestPhoto.processedFingerprint == fingerprint,
                self.libraryStore.storage.processedFileExists(filename: existingFilename) {
-                self.checkpoints.removeValue(forKey: photoID)
+                self.removeCheckpoint(for: photoID)
                 self.clearLastFailure(for: photoID)
                 return .reusedCached(processedFilename: existingFilename, fingerprint: fingerprint)
             }
@@ -403,7 +422,7 @@ public final class EnhancementCoordinator {
                     currentData = checkpoint.lastOutputData
                     currentMimeType = checkpoint.lastOutputMimeType
                 } else {
-                    self.checkpoints.removeValue(forKey: photoID)
+                    self.removeCheckpoint(for: photoID)
                 }
             }
 
@@ -428,7 +447,7 @@ public final class EnhancementCoordinator {
                     }
 
                     guard currentRoute == approvedRoute else {
-                        self.checkpoints.removeValue(forKey: photoID)
+                        self.removeCheckpoint(for: photoID)
                         throw AIError.consentRequired
                     }
 
@@ -475,16 +494,18 @@ public final class EnhancementCoordinator {
                     currentMimeType = result.mimeType
 
                     if stepIndex + 1 < plan.steps.count {
-                        self.checkpoints[photoID] = Checkpoint(
-                            photoID: photoID,
-                            originalDigest: originalDigest,
-                            steps: plan.steps,
-                            modelName: self.modelName,
-                            apiRevision: self.apiRevision,
-                            approvedRoute: approvedRoute,
-                            completedStepCount: stepIndex + 1,
-                            lastOutputData: currentData,
-                            lastOutputMimeType: currentMimeType
+                        self.storeCheckpoint(
+                            Checkpoint(
+                                photoID: photoID,
+                                originalDigest: originalDigest,
+                                steps: plan.steps,
+                                modelName: self.modelName,
+                                apiRevision: self.apiRevision,
+                                approvedRoute: approvedRoute,
+                                completedStepCount: stepIndex + 1,
+                                lastOutputData: currentData,
+                                lastOutputMimeType: currentMimeType
+                            )
                         )
                     }
                 } catch is CancellationError {
@@ -553,7 +574,7 @@ public final class EnhancementCoordinator {
                 processedFilename: savedFilename,
                 fingerprint: fingerprint
             )
-            self.checkpoints.removeValue(forKey: photoID)
+            self.removeCheckpoint(for: photoID)
             self.clearLastFailure(for: photoID)
 
             return .enhanced(processedFilename: savedFilename, fingerprint: fingerprint)
@@ -567,6 +588,43 @@ public final class EnhancementCoordinator {
         )
         inFlightEntries[photoID] = entry
         return try await awaitEntry(entry, photoID: photoID)
+    }
+
+    /// 寫入或更新 checkpoint 並將該相片移至次序末端；寫入前先清除已刪除相片的殘留項目，並於超出上限時逐一淘汰最舊項。
+    private func storeCheckpoint(_ checkpoint: Checkpoint) {
+        pruneDeletedPhotoCheckpoints()
+        guard libraryStore.photos.contains(where: { $0.id == checkpoint.photoID }) else {
+            removeCheckpoint(for: checkpoint.photoID)
+            return
+        }
+
+        checkpointOrder.removeAll { $0 == checkpoint.photoID }
+        checkpointOrder.append(checkpoint.photoID)
+        checkpoints[checkpoint.photoID] = checkpoint
+
+        while checkpoints.count > Self.maxRetainedCheckpoints, !checkpointOrder.isEmpty {
+            let oldestPhotoID = checkpointOrder.removeFirst()
+            checkpoints.removeValue(forKey: oldestPhotoID)
+        }
+        if checkpoints.count > Self.maxRetainedCheckpoints {
+            for photoID in Array(checkpoints.keys) where checkpoints.count > Self.maxRetainedCheckpoints {
+                checkpoints.removeValue(forKey: photoID)
+            }
+        }
+    }
+
+    private func removeCheckpoint(for photoID: UUID) {
+        checkpoints.removeValue(forKey: photoID)
+        checkpointOrder.removeAll { $0 == photoID }
+    }
+
+    private func pruneDeletedPhotoCheckpoints() {
+        guard !checkpoints.isEmpty || !checkpointOrder.isEmpty else { return }
+        let existingPhotoIDs = Set(libraryStore.photos.map(\.id))
+        checkpointOrder.removeAll { !existingPhotoIDs.contains($0) }
+        for photoID in Array(checkpoints.keys) where !existingPhotoIDs.contains(photoID) {
+            checkpoints.removeValue(forKey: photoID)
+        }
     }
 
     private func validCheckpoint(
@@ -603,7 +661,7 @@ public final class EnhancementCoordinator {
               currentPhoto.options == startOptions,
               currentPhoto.originalFilename == startOriginalFilename,
               libraryStore.aiSettings.masterEnabled == startMasterEnabled else {
-            checkpoints.removeValue(forKey: photoID)
+            removeCheckpoint(for: photoID)
             throw AIError.settingsChanged
         }
     }
