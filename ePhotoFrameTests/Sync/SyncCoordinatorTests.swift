@@ -355,4 +355,113 @@ final class SyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(forwarded[0].sha256, SyncPayload.sha256Hex(for: img1))
         XCTAssertEqual(forwarded[1].sha256, SyncPayload.sha256Hex(for: img2))
     }
+
+    func testReceivedProcessedPhotoMarksOriginReceivedAndBecomesDefaultPlaybackAndSendVariant() async throws {
+        let fakeNearby = FakeSyncTransport(kind: .nearby)
+        let coordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            slideshowController: slideshowController,
+            transport: fakeNearby,
+            deviceNameProvider: { "客廳的 iPad" }
+        )
+
+        // 1. 收到全新 processed 相片（importAsNew，尺寸 <= 320 以便同時驗證 FrameCanvas 與 320px 縮圖）
+        let directID = UUID()
+        let directBytes = TestFixtures.makeImageData(width: 240, height: 180, color: .systemTeal, format: .png)
+        let directSHA = SyncPayload.sha256Hex(for: directBytes)
+        let directItem = SyncPhotoItem(
+            photoID: directID,
+            version: 2,
+            variant: .processed,
+            sha256: directSHA,
+            filename: "\(directID.uuidString)-proc.png",
+            byteCount: directBytes.count
+        )
+        let directOutcome = fakeNearby.simulateReceive(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [directItem]),
+            item: directItem,
+            data: directBytes,
+            source: .nearby
+        ))
+        guard case .importedNew(let localDirectID) = directOutcome else {
+            return XCTFail("Expected importedNew, got \(directOutcome)")
+        }
+
+        // 2. 先收到原相、再收到 processed 更新（updateExisting）
+        let pairedID = UUID()
+        let origBytes = TestFixtures.makeImageData(width: 160, height: 120, color: .systemRed, format: .png)
+        let origItem = SyncPhotoItem(
+            photoID: pairedID,
+            version: 1,
+            variant: .original,
+            sha256: SyncPayload.sha256Hex(for: origBytes),
+            filename: "\(pairedID.uuidString).png",
+            byteCount: origBytes.count
+        )
+        _ = fakeNearby.simulateReceive(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [origItem]),
+            item: origItem,
+            data: origBytes,
+            source: .nearby
+        ))
+
+        let updatedBytes = TestFixtures.makeImageData(width: 280, height: 210, color: .systemYellow, format: .png)
+        let updatedSHA = SyncPayload.sha256Hex(for: updatedBytes)
+        let updatedItem = SyncPhotoItem(
+            photoID: pairedID,
+            version: 2,
+            variant: .processed,
+            sha256: updatedSHA,
+            filename: "\(pairedID.uuidString)-proc.png",
+            byteCount: updatedBytes.count
+        )
+        let updateOutcome = fakeNearby.simulateReceive(SyncReceivedPhoto(
+            payload: SyncPayload(senderDeviceName: "iPhone", items: [updatedItem]),
+            item: updatedItem,
+            data: updatedBytes,
+            source: .nearby
+        ))
+        guard case .updatedExisting(let localPairedID) = updateOutcome else {
+            return XCTFail("Expected updatedExisting, got \(updateOutcome)")
+        }
+
+        XCTAssertEqual(libraryStore.photos.count, 2)
+        XCTAssertEqual(slideshowController.photoCount, 2)
+
+        // 即使本機關閉修姿項目，.received 仍作為預設播放與預設傳送版本
+        libraryStore.setOption(photo: localDirectID, option: .pose, value: false)
+        libraryStore.setOption(photo: localPairedID, option: .pose, value: false)
+
+        for (photo, expectedWidth, expectedSHA) in [
+            (libraryStore.photos[0], 240, directSHA),
+            (libraryStore.photos[1], 280, updatedSHA)
+        ] {
+            XCTAssertEqual(photo.processedOrigin, .received)
+            XCTAssertEqual(photo.defaultProcessedFilename(masterEnabled: true), photo.processedFilename)
+            XCTAssertEqual(FrameCanvas.processedFilename(for: photo, masterEnabled: true), photo.processedFilename)
+
+            let frameImage = await FrameCanvas.makeRequest(for: photo, masterEnabled: true, pixels: 512).load(from: storage)
+            XCTAssertEqual(frameImage?.width, expectedWidth)
+
+            let thumbImage = await EditorPreview.thumbnail(photo, showCurrentEdit: true, storage: storage)
+            XCTAssertEqual(thumbImage?.width, expectedWidth)
+
+            let preview = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+            XCTAssertTrue(preview.matchesSettings)
+            XCTAssertEqual(preview.result, .reusedCached)
+
+            let batch = try SyncPayloadBuilder.prepareBatch(from: libraryStore, photoIDs: [photo.id])
+            XCTAssertEqual(batch.payload.items.first?.variant, .processed)
+            XCTAssertEqual(batch.payload.items.first?.sha256, expectedSHA)
+        }
+
+        // 重載相庫後 .received 來源仍持久化；關閉 masterEnabled 才回落原相
+        let reloaded = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertEqual(reloaded.photos.map(\.processedOrigin), [.received, .received])
+        reloaded.setMaster(false)
+        let pausedBatch = try SyncPayloadBuilder.prepareBatch(from: reloaded)
+        XCTAssertEqual(pausedBatch.payload.items.map(\.variant), [.original, .original])
+        XCTAssertNil(FrameCanvas.processedFilename(for: reloaded.photos[1], masterEnabled: false))
+        _ = coordinator
+    }
 }

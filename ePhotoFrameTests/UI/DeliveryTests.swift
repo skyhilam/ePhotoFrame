@@ -1238,6 +1238,153 @@ final class DeliveryTests: XCTestCase {
         XCTAssertEqual(diskRecord.items.map(\.confirmed), [false, false, false])
     }
 
+    func testExplicitSelectionOfLegacyLocalAndNilOriginEditsSendsProcessedAndFreezesPendingBatch() async throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "ExplicitLegacyDelivery")
+        let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "ExplicitLegacyReceiver")
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: receiverDir)
+        }
+
+        let storage = PhotoStorage(baseDirectory: dir)
+        var senderLibrary = LibraryStore(storage: storage)
+        let orig0 = TestFixtures.makeImageData(width: 64, height: 48, color: .red)
+        let orig1 = TestFixtures.makeImageData(width: 64, height: 48, color: .green)
+        let orig2 = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let added = try senderLibrary.add(imageDataList: [orig0, orig1, orig2])
+
+        let legacyProcData = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+        let nilOriginProcData = TestFixtures.makeImageData(width: 80, height: 60, color: .cyan)
+        let protectedProcData = TestFixtures.makeImageData(width: 80, height: 60, color: .magenta)
+
+        let legacyFP = "legacy-merged-fp"
+        let nilOriginFP = EnhancementCoordinator.makeFingerprint(originalData: orig1, steps: [.pose([.posture])])
+        let protectedFP = EnhancementCoordinator.makeFingerprint(originalData: orig2, steps: [.pose([.posture])])
+
+        let proc0Name = try storage.saveProcessed(data: legacyProcData, photoID: added[0].id, fingerprint: legacyFP, fileExtension: "jpg")
+        let proc1Name = try storage.saveProcessed(data: nilOriginProcData, photoID: added[1].id, fingerprint: nilOriginFP, fileExtension: "jpg")
+        let proc2Name = try storage.saveProcessed(data: protectedProcData, photoID: added[2].id, fingerprint: protectedFP, fileExtension: "png")
+
+        var updatedPhotos = senderLibrary.photos
+        updatedPhotos[0].processedFilename = proc0Name
+        updatedPhotos[0].processedFingerprint = legacyFP
+        updatedPhotos[0].processedOrigin = .legacyLocal
+        updatedPhotos[1].processedFilename = proc1Name
+        updatedPhotos[1].processedFingerprint = nilOriginFP
+        updatedPhotos[1].processedOrigin = nil
+        updatedPhotos[2].processedFilename = proc2Name
+        updatedPhotos[2].processedFingerprint = protectedFP
+        updatedPhotos[2].processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(styles: [.posture]))
+        try storage.save(LibraryManifest(
+            selectedPhotoID: senderLibrary.selectedPhotoID,
+            aiSettings: senderLibrary.aiSettings,
+            photos: updatedPhotos
+        ))
+        senderLibrary = LibraryStore(storage: storage)
+        await senderLibrary.waitForLegacyClassification()
+        XCTAssertEqual(senderLibrary.photos[1].processedOrigin, .legacyLocal)
+        let senderProbe = SendIsolationProbe(library: senderLibrary)
+
+        // 1. iCloud 傳送：預設只識別 protectedPose，於比較頁明確選用 .legacyLocal 及 nil origin 仍可混合送出
+        let cloudPlan = SendPlan(library: senderLibrary)
+        await cloudPlan.loadVersions()
+        XCTAssertEqual(cloudPlan.matchingCount, 1)
+        XCTAssertEqual(cloudPlan.oldCount, 2)
+        cloudPlan.review()
+        cloudPlan.selectEdit(true, for: added[0].id)
+        cloudPlan.selectEdit(true, for: added[1].id)
+        cloudPlan.selectEdit(false, for: added[2].id)
+        cloudPlan.chooseDestination()
+
+        let cloudTransport = FakeSyncTransport(kind: .iCloudDrive)
+        let cloudSession = FrameSync(
+            library: senderLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: LoopbackNearbyNetwork().senderEndpoint,
+            cloud: cloudTransport
+        )
+        let cloudDelivery = Delivery()
+        cloudDelivery.select(.iCloudDrive, photos: cloudPlan.photos)
+        await cloudDelivery.send(plan: cloudPlan, session: cloudSession)
+        XCTAssertTrue(cloudDelivery.fullyConfirmed)
+        XCTAssertEqual(cloudTransport.sentBatches.flatMap(\.payload.items).map(\.variant), [.processed, .processed, .original])
+        XCTAssertEqual(
+            cloudTransport.sentBatches.flatMap(\.payload.items).map(\.sha256),
+            [
+                SyncPayload.sha256Hex(for: legacyProcData),
+                SyncPayload.sha256Hex(for: nilOriginProcData),
+                SyncPayload.sha256Hex(for: orig2)
+            ]
+        )
+
+        // 2. 關閉 AI 總掣後明確選用舊修圖並凍結至 Nearby 續傳紀錄：斷線重開再改選項仍依凍結版本補傳
+        senderLibrary.setMaster(false)
+        let pausedPlan = SendPlan(library: senderLibrary)
+        await pausedPlan.loadVersions()
+        XCTAssertEqual(pausedPlan.matchingCount, 0)
+        XCTAssertEqual(pausedPlan.oldCount, 3)
+        pausedPlan.review()
+        pausedPlan.selectEdit(true, for: added[0].id)
+        pausedPlan.selectEdit(true, for: added[1].id)
+        XCTAssertTrue(pausedPlan.usingExistingEdits)
+        pausedPlan.chooseDestination()
+
+        let receiverLibrary1 = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+        let network1 = LoopbackNearbyNetwork()
+        network1.disconnectAfterResourceSendCount = 2
+        let pair1 = try await connectNearbyPair(
+            senderLibrary: senderLibrary,
+            receiverLibrary: receiverLibrary1,
+            network: network1
+        )
+
+        let nearbyDelivery1 = Delivery()
+        nearbyDelivery1.select(.nearbyPeer(pair1.peer), photos: pausedPlan.photos)
+        try await acceptAndAwaitNearbySend(receiverSession: pair1.receiver, expectedInvitationCount: 3) {
+            await nearbyDelivery1.send(plan: pausedPlan, session: pair1.sender)
+        }
+        XCTAssertEqual(nearbyDelivery1.confirmed, 1)
+        XCTAssertEqual(nearbyDelivery1.remaining, [added[1].id, added[2].id])
+
+        // 模擬重開 App 並更改設定（重新打開總掣及關閉 p1 修姿），凍結中的續傳依然送出已選的 nil-origin processed 與 original
+        let reopenedStorage = PhotoStorage(baseDirectory: dir)
+        let reopenedLibrary = LibraryStore(storage: reopenedStorage)
+        reopenedLibrary.setMaster(true)
+        reopenedLibrary.setOption(photo: added[1].id, option: .pose, value: false)
+        let reopenedProbe = SendIsolationProbe(library: reopenedLibrary)
+
+        let receiverLibrary2 = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+        let pair2 = try await connectNearbyPair(
+            senderLibrary: reopenedLibrary,
+            receiverLibrary: receiverLibrary2
+        )
+        guard case .pending(let pendingRecord) = pair2.sender.loadPendingSend() else {
+            return XCTFail("Expected frozen pending record")
+        }
+        XCTAssertEqual(pendingRecord.unconfirmedItems.map(\.variant), [.processed, .original])
+
+        let resumedPlan = SendPlan(library: reopenedLibrary, pending: .pending(pendingRecord), resumeImmediately: true)
+        resumedPlan.delivery.selectDestination(.nearbyPeer(pair2.peer))
+
+        var resumedItems: [SyncPhotoItem] = []
+        pair2.network.onSentManifest = { payload in resumedItems.append(contentsOf: payload.items) }
+
+        try await acceptAndAwaitNearbySend(receiverSession: pair2.receiver, expectedInvitationCount: 2) {
+            await resumedPlan.delivery.send(plan: resumedPlan, session: pair2.sender)
+        }
+
+        XCTAssertTrue(resumedPlan.delivery.fullyConfirmed)
+        XCTAssertEqual(resumedItems.map(\.photoID), [added[1].id, added[2].id])
+        XCTAssertEqual(resumedItems.map(\.variant), [.processed, .original])
+        XCTAssertEqual(resumedItems[0].sha256, SyncPayload.sha256Hex(for: nilOriginProcData))
+        XCTAssertEqual(receiverLibrary2.photos.count, 3)
+        XCTAssertEqual(receiverLibrary2.photos[0].processedOrigin, .received)
+        XCTAssertEqual(receiverLibrary2.photos[1].processedOrigin, .received)
+
+        await senderProbe.assertIdle()
+        await reopenedProbe.assertIdle()
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(3),
         _ condition: () -> Bool

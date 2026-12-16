@@ -909,12 +909,13 @@ public enum SyncPayloadBuilder {
             }
             return (.processed, processedFilename, processedURL)
         case nil:
-            if masterEnabled,
-               photo.options.hasAnyEnabled,
-               let processedFilename = photo.processedFilename,
+            if let processedFilename = photo.defaultProcessedFilename(masterEnabled: masterEnabled),
+               !processedFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                storage.processedFileExists(filename: processedFilename) {
                 let processedURL = storage.processedURL(for: processedFilename)
-                if FileManager.default.fileExists(atPath: processedURL.path) {
+                var isDirectory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: processedURL.path, isDirectory: &isDirectory),
+                   !isDirectory.boolValue {
                     return (.processed, processedFilename, processedURL)
                 }
             }

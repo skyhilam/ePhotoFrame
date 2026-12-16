@@ -35,7 +35,8 @@ struct EditorPreview {
     static func load(_ photo: Photo, masterEnabled: Bool, storage: any PhotoStoring) async -> EditorPreview {
         let original = storage.thumbnail(for: photo.originalFilename, isProcessed: false, maxPixelSize: 2048)
         let processed = photo.processedFilename.flatMap { name -> CGImage? in
-            guard storage.processedFileExists(filename: name) else { return nil }
+            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  storage.processedFileExists(filename: name) else { return nil }
             return storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 2048)
         }
         var matches = false
@@ -78,6 +79,7 @@ struct EditorPreview {
     // preview, hashing the original image, or running Vision for every thumbnail.
     static func thumbnail(_ photo: Photo, showCurrentEdit: Bool, storage: any PhotoStoring) async -> CGImage? {
         if let name = photo.defaultProcessedFilename(masterEnabled: showCurrentEdit),
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            storage.processedFileExists(filename: name),
            let edit = storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 320) {
             return edit
