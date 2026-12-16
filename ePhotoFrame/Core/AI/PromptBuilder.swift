@@ -1,6 +1,6 @@
 import Foundation
 
-/// 根據單一步驟（或相容設定）建立 Gemini prompt；串行管線每步只傳入對應單一功能的指令。
+/// 根據單一步驟建立 Gemini prompt；串行管線每步只傳入對應單一功能的指令。
 public enum PromptBuilder {
     public static let version = 3
 
@@ -17,18 +17,6 @@ public enum PromptBuilder {
             return header
         }
         return [header, bullet].joined(separator: "\n")
-    }
-
-    public static func buildPrompt(for options: EnhancementOptions) -> String {
-        var lines: [String] = [
-            "請以自然真實的攝影風格處理這張相片，保持原有光線與人物／景物真實感。"
-        ]
-        for step in options.orderedSteps {
-            if let bullet = stepInstructionLine(for: step) {
-                lines.append(bullet)
-            }
-        }
-        return lines.joined(separator: "\n")
     }
 
     private static func stepInstructionLine(for step: EnhancementStep) -> String? {

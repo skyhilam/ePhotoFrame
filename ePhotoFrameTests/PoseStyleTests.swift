@@ -300,12 +300,39 @@ final class PoseStyleTests: XCTestCase {
 
         for options in cases {
             XCTAssertFalse(options.orderedSteps.contains { $0.kind == .pose })
-            let prompt = PromptBuilder.buildPrompt(for: options)
-            XCTAssertTrue(prompt.contains("原有光線"))
-            XCTAssertTrue(prompt.contains("畫質修復"))
-            for word in forbiddenWords {
-                XCTAssertFalse(prompt.contains(word), "Prompt 不應含修姿字眼「\(word)」: \(prompt)")
+            let prompts = options.orderedSteps.map { step in
+                PromptBuilder.buildPrompt(for: step)
             }
+            for prompt in prompts {
+                XCTAssertTrue(prompt.contains("原有光線"))
+                for word in forbiddenWords {
+                    XCTAssertFalse(prompt.contains(word), "Prompt 不應含修姿字眼「\(word)」: \(prompt)")
+                }
+            }
+            XCTAssertTrue(prompts.contains { $0.contains("畫質修復") })
+        }
+    }
+
+    func testPromptBuilderProducesSingleFeatureLabelAndBulletLinePerStep() {
+        let steps: [EnhancementStep] = [
+            .quality,
+            .expand,
+            .pose([.posture]),
+            .pose(Set(PoseStyle.allCases))
+        ]
+        let featureLabels = ["畫質修復", "智能擴圖", "自然修姿"]
+
+        for step in steps {
+            let prompt = PromptBuilder.buildPrompt(for: step)
+            let totalLabelCount = featureLabels.reduce(0) { count, label in
+                count + prompt.components(separatedBy: label).count - 1
+            }
+            XCTAssertEqual(totalLabelCount, 1, "單步 Prompt 只能含一個功能標籤: \(prompt)")
+
+            let bulletLines = prompt
+                .components(separatedBy: "\n")
+                .filter { $0.hasPrefix("• ") }
+            XCTAssertEqual(bulletLines.count, 1, "單步 Prompt 只能有一行以「• 」開頭的指令: \(prompt)")
         }
     }
 
