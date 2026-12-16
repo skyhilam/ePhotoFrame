@@ -40,6 +40,17 @@ public struct UprightRGBAImage: Sendable {
     }
 }
 
+/// 高保真緩衝區（全圖或局部區域）的尺寸與像素格式描述，供無 `CGImage` 持有之原地合成與 PNG 編碼使用。
+struct PreservedImageFormat: Sendable {
+    let width: Int
+    let height: Int
+    let bytesPerRow: Int
+    let bytesPerPixel: Int
+    let bitsPerComponent: Int
+    let colorSpace: CGColorSpace
+    let bitmapInfo: CGBitmapInfo
+}
+
 /// 保留來源 RGB 色彩空間與位深（8-bit 或 16-bit）的直立影像緩衝區，供頭面保護無損合成與 PNG 輸出使用。
 public struct UprightPreservedImage: Sendable {
     public let width: Int
@@ -54,6 +65,18 @@ public struct UprightPreservedImage: Sendable {
 
     public var dimensions: ImageDimensions {
         ImageDimensions(width: width, height: height)
+    }
+
+    var format: PreservedImageFormat {
+        PreservedImageFormat(
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            bytesPerPixel: bytesPerPixel,
+            bitsPerComponent: bitsPerComponent,
+            colorSpace: colorSpace,
+            bitmapInfo: bitmapInfo
+        )
     }
 
     public init(
@@ -178,43 +201,65 @@ public enum OrientedImageCodec {
         _ rawImage: CGImage,
         orientation: CGImagePropertyOrientation = .up
     ) throws -> UprightPreservedImage {
-        guard rawImage.width > 0, rawImage.height > 0 else {
-            throw OrientedImageCodecError.renderFailed
-        }
-
-        let bitsPerComponent = rawImage.bitsPerComponent > 8 ? 16 : 8
-        let bytesPerPixel = bitsPerComponent == 16 ? 8 : 4
-        let alphaInfo: CGImageAlphaInfo
-        switch rawImage.alphaInfo {
-        case .none, .noneSkipLast, .noneSkipFirst:
-            alphaInfo = .noneSkipLast
-        case .premultipliedLast, .premultipliedFirst, .last, .first, .alphaOnly:
-            alphaInfo = .premultipliedLast
-        @unknown default:
-            alphaInfo = .premultipliedLast
-        }
-        let byteOrder: CGBitmapInfo = bitsPerComponent == 16 ? .byteOrder16Little : .byteOrder32Big
-        let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue | byteOrder.rawValue)
-        let colorSpace = resolvePreservedColorSpace(
-            for: rawImage,
-            bitsPerComponent: bitsPerComponent,
-            bytesPerPixel: bytesPerPixel,
-            bitmapInfo: bitmapInfo
-        )
-
-        let swapsDimensions = (5...8).contains(orientation.rawValue)
-        let uprightWidth = swapsDimensions ? rawImage.height : rawImage.width
-        let uprightHeight = swapsDimensions ? rawImage.width : rawImage.height
-
+        let spec = try resolvePreservedSpec(for: rawImage, orientation: orientation)
         return try render(
             rawImage,
             orientation: orientation,
-            targetWidth: uprightWidth,
-            targetHeight: uprightHeight,
-            colorSpace: colorSpace,
-            bitsPerComponent: bitsPerComponent,
-            bytesPerPixel: bytesPerPixel,
-            bitmapInfo: bitmapInfo
+            targetWidth: spec.width,
+            targetHeight: spec.height,
+            colorSpace: spec.colorSpace,
+            bitsPerComponent: spec.bitsPerComponent,
+            bytesPerPixel: spec.bytesPerPixel,
+            bitmapInfo: spec.bitmapInfo
+        )
+    }
+
+    /// 保留來源 RGB 色彩空間與位深將原始 CGImage 渲染為直立位元組緩衝區（不建立 CGImage，確保 Data 唯一持有可供原地合成）。
+    static func renderUprightBufferPreservingColor(
+        _ rawImage: CGImage,
+        orientation: CGImagePropertyOrientation = .up
+    ) throws -> (bytes: Data, format: PreservedImageFormat) {
+        let spec = try resolvePreservedSpec(for: rawImage, orientation: orientation)
+        return try renderRawBuffer(
+            rawImage,
+            orientation: orientation,
+            targetWidth: spec.width,
+            targetHeight: spec.height,
+            region: nil,
+            colorSpace: spec.colorSpace,
+            bitsPerComponent: spec.bitsPerComponent,
+            bytesPerPixel: spec.bytesPerPixel,
+            bitmapInfo: spec.bitmapInfo,
+            interpolationQuality: .none
+        )
+    }
+
+    /// 僅將來源 CGImage 經縮放與 EXIF 方向變換後的指定直立區域（top-down `PixelRect`）渲染至 `region.width × region.height` 緩衝區，不建立 CGImage。
+    static func renderRegion(
+        _ image: CGImage,
+        orientation: CGImagePropertyOrientation = .up,
+        targetWidth: Int,
+        targetHeight: Int,
+        region: ProtectedPoseCompositor.PixelRect,
+        format: PreservedImageFormat
+    ) throws -> (bytes: Data, format: PreservedImageFormat) {
+        let swapsDimensions = (5...8).contains(orientation.rawValue)
+        let uprightSourceWidth = swapsDimensions ? image.height : image.width
+        let uprightSourceHeight = swapsDimensions ? image.width : image.height
+        let sameSize = uprightSourceWidth == targetWidth && uprightSourceHeight == targetHeight
+        let interpolationQuality: CGInterpolationQuality = sameSize ? .none : .high
+
+        return try renderRawBuffer(
+            image,
+            orientation: orientation,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            region: region,
+            colorSpace: format.colorSpace,
+            bitsPerComponent: format.bitsPerComponent,
+            bytesPerPixel: format.bytesPerPixel,
+            bitmapInfo: format.bitmapInfo,
+            interpolationQuality: interpolationQuality
         )
     }
 
@@ -371,6 +416,23 @@ public enum OrientedImageCodec {
         )
     }
 
+    /// 由無 `CGImage` 持有的高保真緩衝區與格式描述輸出無損 PNG（orientation = 1），保留色彩空間並由 ImageIO 嵌入 ICC profile。
+    static func encodeLosslessPNG(
+        bytes: Data,
+        matching format: PreservedImageFormat
+    ) throws -> Data {
+        try encodeLosslessPNG(
+            bytes: bytes,
+            width: format.width,
+            height: format.height,
+            bytesPerRow: format.bytesPerRow,
+            bitsPerComponent: format.bitsPerComponent,
+            bytesPerPixel: format.bytesPerPixel,
+            colorSpace: format.colorSpace,
+            bitmapInfo: format.bitmapInfo
+        )
+    }
+
     /// 由高保真緩衝區本身輸出無損 PNG（orientation = 1），保留色彩空間並由 ImageIO 嵌入 ICC profile。
     public static func encodeLosslessPNG(_ image: UprightPreservedImage) throws -> Data {
         try encodeLosslessPNG(bytes: image.bytes, matching: image)
@@ -512,27 +574,98 @@ public enum OrientedImageCodec {
         )
     }
 
-    private static func renderBuffer(
+    private static func resolvePreservedSpec(
+        for rawImage: CGImage,
+        orientation: CGImagePropertyOrientation
+    ) throws -> (
+        width: Int,
+        height: Int,
+        bitsPerComponent: Int,
+        bytesPerPixel: Int,
+        colorSpace: CGColorSpace,
+        bitmapInfo: CGBitmapInfo
+    ) {
+        guard rawImage.width > 0, rawImage.height > 0 else {
+            throw OrientedImageCodecError.renderFailed
+        }
+
+        let bitsPerComponent = rawImage.bitsPerComponent > 8 ? 16 : 8
+        let bytesPerPixel = bitsPerComponent == 16 ? 8 : 4
+        let alphaInfo: CGImageAlphaInfo
+        switch rawImage.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            alphaInfo = .noneSkipLast
+        case .premultipliedLast, .premultipliedFirst, .last, .first, .alphaOnly:
+            alphaInfo = .premultipliedLast
+        @unknown default:
+            alphaInfo = .premultipliedLast
+        }
+        let byteOrder: CGBitmapInfo = bitsPerComponent == 16 ? .byteOrder16Little : .byteOrder32Big
+        let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue | byteOrder.rawValue)
+        let colorSpace = resolvePreservedColorSpace(
+            for: rawImage,
+            bitsPerComponent: bitsPerComponent,
+            bytesPerPixel: bytesPerPixel,
+            bitmapInfo: bitmapInfo
+        )
+
+        let swapsDimensions = (5...8).contains(orientation.rawValue)
+        let uprightWidth = swapsDimensions ? rawImage.height : rawImage.width
+        let uprightHeight = swapsDimensions ? rawImage.width : rawImage.height
+
+        return (uprightWidth, uprightHeight, bitsPerComponent, bytesPerPixel, colorSpace, bitmapInfo)
+    }
+
+    private static func renderRawBuffer(
         _ image: CGImage,
+        orientation: CGImagePropertyOrientation,
         targetWidth: Int,
         targetHeight: Int,
-        orientation: CGImagePropertyOrientation,
+        region: ProtectedPoseCompositor.PixelRect?,
         colorSpace: CGColorSpace,
         bitsPerComponent: Int,
         bytesPerPixel: Int,
         bitmapInfo: CGBitmapInfo,
         interpolationQuality: CGInterpolationQuality
-    ) throws -> (bytes: Data, bytesPerRow: Int, cgImage: CGImage) {
+    ) throws -> (bytes: Data, format: PreservedImageFormat) {
+        let minBytesPerPixel = bitsPerComponent == 16 ? 8 : 4
         guard image.width > 0,
               image.height > 0,
               targetWidth > 0,
               targetHeight > 0,
-              bytesPerPixel > 0 else {
+              (bitsPerComponent == 8 || bitsPerComponent == 16),
+              bytesPerPixel >= minBytesPerPixel else {
             throw OrientedImageCodecError.renderFailed
         }
 
-        let bytesPerRow = targetWidth * bytesPerPixel
-        var bytes = Data(count: bytesPerRow * targetHeight)
+        let outWidth: Int
+        let outHeight: Int
+        if let region {
+            guard region.minX >= 0,
+                  region.minY >= 0,
+                  region.maxX <= targetWidth,
+                  region.maxY <= targetHeight,
+                  region.width > 0,
+                  region.height > 0 else {
+                throw OrientedImageCodecError.renderFailed
+            }
+            outWidth = region.width
+            outHeight = region.height
+        } else {
+            outWidth = targetWidth
+            outHeight = targetHeight
+        }
+
+        let (bytesPerRow, rowOverflow) = outWidth.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !rowOverflow else {
+            throw OrientedImageCodecError.renderFailed
+        }
+        let (byteCount, countOverflow) = bytesPerRow.multipliedReportingOverflow(by: outHeight)
+        guard !countOverflow else {
+            throw OrientedImageCodecError.renderFailed
+        }
+
+        var bytes = Data(count: byteCount)
         let rawWidth = CGFloat(image.width)
         let rawHeight = CGFloat(image.height)
         let swapsDimensions = (5...8).contains(orientation.rawValue)
@@ -543,8 +676,8 @@ public enum OrientedImageCodec {
             guard let baseAddress = rawBuffer.baseAddress,
                   let context = CGContext(
                       data: baseAddress,
-                      width: targetWidth,
-                      height: targetHeight,
+                      width: outWidth,
+                      height: outHeight,
                       bitsPerComponent: bitsPerComponent,
                       bytesPerRow: bytesPerRow,
                       space: colorSpace,
@@ -555,6 +688,10 @@ public enum OrientedImageCodec {
 
             context.interpolationQuality = interpolationQuality
             context.setBlendMode(.copy)
+            if let region {
+                // PixelRect 為由上而下的像素座標，而 CGContext 原點在左下角，先平移再套用縮放與 EXIF 變換。
+                context.translateBy(x: -CGFloat(region.minX), y: -CGFloat(targetHeight - region.maxY))
+            }
             if targetWidth != uprightSourceWidth || targetHeight != uprightSourceHeight {
                 context.scaleBy(
                     x: CGFloat(targetWidth) / CGFloat(uprightSourceWidth),
@@ -575,17 +712,53 @@ public enum OrientedImageCodec {
             throw OrientedImageCodecError.renderFailed
         }
 
+        let format = PreservedImageFormat(
+            width: outWidth,
+            height: outHeight,
+            bytesPerRow: bytesPerRow,
+            bytesPerPixel: bytesPerPixel,
+            bitsPerComponent: bitsPerComponent,
+            colorSpace: colorSpace,
+            bitmapInfo: bitmapInfo
+        )
+        return (bytes, format)
+    }
+
+    private static func renderBuffer(
+        _ image: CGImage,
+        targetWidth: Int,
+        targetHeight: Int,
+        orientation: CGImagePropertyOrientation,
+        colorSpace: CGColorSpace,
+        bitsPerComponent: Int,
+        bytesPerPixel: Int,
+        bitmapInfo: CGBitmapInfo,
+        interpolationQuality: CGInterpolationQuality
+    ) throws -> (bytes: Data, bytesPerRow: Int, cgImage: CGImage) {
+        let rendered = try renderRawBuffer(
+            image,
+            orientation: orientation,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            region: nil,
+            colorSpace: colorSpace,
+            bitsPerComponent: bitsPerComponent,
+            bytesPerPixel: bytesPerPixel,
+            bitmapInfo: bitmapInfo,
+            interpolationQuality: interpolationQuality
+        )
+
         let cgImage = try makeCGImage(
-            from: bytes,
+            from: rendered.bytes,
             width: targetWidth,
             height: targetHeight,
-            bytesPerRow: bytesPerRow,
+            bytesPerRow: rendered.format.bytesPerRow,
             bitsPerComponent: bitsPerComponent,
             bytesPerPixel: bytesPerPixel,
             colorSpace: colorSpace,
             bitmapInfo: bitmapInfo
         )
-        return (bytes, bytesPerRow, cgImage)
+        return (rendered.bytes, rendered.format.bytesPerRow, cgImage)
     }
 
     private static func extractOrientation(from properties: [CFString: Any]) -> CGImagePropertyOrientation {
