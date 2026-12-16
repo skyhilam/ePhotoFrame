@@ -53,7 +53,22 @@ final class EditorEdits {
         truncatedSteps = available - retained
     }
 
+    func changePhotoPose(_ photo: Photo, styles: Set<PoseStyle>, in store: LibraryStore) {
+        guard let current = store.photos.first(where: { $0.id == photo.id }) else { return }
+        reconcile(store)
+        record(applyPose(styles, to: current, in: store))
+    }
+
+    func changeBatchPose(styles: Set<PoseStyle>, override: Bool, in store: LibraryStore) {
+        reconcile(store)
+        record(applyPose(styles, override: override, in: store))
+    }
+
     func changePhoto(_ photo: Photo, option: EnhancementOptionKind?, enabled: Bool, in store: LibraryStore) {
+        if option == .pose {
+            changePhotoPose(photo, styles: enabled ? photo.options.rememberedPoseStyles : [], in: store)
+            return
+        }
         reconcile(store)
         if let option {
             store.setOption(photo: photo.id, option: option, value: enabled)
@@ -65,7 +80,9 @@ final class EditorEdits {
         if !enabled {
             previousOptions[photo.id] = photo.options
         }
-        let restored = photo.options.hasAnyEnabled ? photo.options : previousOptions[photo.id] ?? .default
+        var restored = photo.options.hasAnyEnabled ? photo.options : previousOptions[photo.id] ?? .default
+        // The library keeps the last combination even while paused, including across undo or relaunch.
+        restored.poseStyles = photo.options.rememberedPoseStyles
         // Enabling just one photo after a global pause must leave the rest off.
         if !store.aiSettings.masterEnabled {
             previousBatch = store.aiSettings.batchOptions
@@ -75,15 +92,21 @@ final class EditorEdits {
         }
         let target = enabled ? restored : EnhancementOptions.allOff
         if let current = store.photos.first(where: { $0.id == photo.id }) {
-            for kind in EnhancementOptionKind.allCases where current.options[kind] != target[kind] {
+            for kind in [EnhancementOptionKind.quality, .expand] where current.options[kind] != target[kind] {
                 store.setOption(photo: photo.id, option: kind, value: target[kind])
                 steps += 1
             }
+            steps += applyPose(target.activePoseStyles, to: current, in: store)
         }
         record(steps)
     }
 
     func changeBatch(option: EnhancementOptionKind?, enabled: Bool, override: Bool, in store: LibraryStore) {
+        if option == .pose {
+            let styles = store.aiSettings.batchOptions.rememberedPoseStyles
+            changeBatchPose(styles: enabled ? styles : [], override: override, in: store)
+            return
+        }
         reconcile(store)
         if let option {
             store.applyToAll(option, value: enabled, overrideCustomized: override)
@@ -94,13 +117,15 @@ final class EditorEdits {
             record()
         } else {
             if !enabled { previousBatch = store.aiSettings.batchOptions }
-            record(apply(enabled ? previousBatch : .allOff, override: override, in: store))
+            var restored = previousBatch
+            restored.poseStyles = store.aiSettings.batchOptions.rememberedPoseStyles
+            record(apply(enabled ? restored : .allOff, override: override, in: store))
         }
     }
 
     private func apply(_ target: EnhancementOptions, override: Bool, in store: LibraryStore) -> Int {
         var steps = 0
-        for kind in EnhancementOptionKind.allCases {
+        for kind in [EnhancementOptionKind.quality, .expand] {
             let value = target[kind]
             if store.aiSettings.batchOptions[kind] != value ||
                 store.photos.contains(where: { (override || !$0.isCustomized) && $0.options[kind] != value }) {
@@ -108,6 +133,32 @@ final class EditorEdits {
                 steps += 1
             }
         }
-        return steps
+        return steps + applyPose(target.activePoseStyles, override: override, in: store)
+    }
+
+    private func applyPose(_ styles: Set<PoseStyle>, to photo: Photo, in store: LibraryStore) -> Int {
+        let enabled = !styles.isEmpty
+        guard photo.options.pose != enabled || photo.options.activePoseStyles != styles else { return 0 }
+        store.setPose(photo: photo.id, enabled: enabled, styles: styles)
+        return 1
+    }
+
+    private func applyPose(_ styles: Set<PoseStyle>, override: Bool, in store: LibraryStore) -> Int {
+        let enabled = !styles.isEmpty
+        func differs(_ options: EnhancementOptions) -> Bool {
+            options.pose != enabled || options.activePoseStyles != styles
+        }
+        // No-op writes do not create snapshots. Counting them would split the previous gesture.
+        guard differs(store.aiSettings.batchOptions) ||
+            store.photos.contains(where: { (override || !$0.isCustomized) && differs($0.options) })
+        else { return 0 }
+        store.applyPoseToAll(enabled: enabled, styles: styles, overrideCustomized: override)
+        return 1
+    }
+}
+
+private extension EnhancementOptions {
+    var rememberedPoseStyles: Set<PoseStyle> {
+        poseStyles.isEmpty ? [.posture] : poseStyles
     }
 }
