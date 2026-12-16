@@ -16,6 +16,103 @@ final class EditorEditsTests: XCTestCase {
         edits.record()
     }
 
+    func testPhotoPoseCombinationIsOneUndoAndRedo() {
+        edits.changePhoto(library.photos[0], option: .quality, enabled: false, in: library)
+        let before = library.photos
+        let count = library.undoCount
+        let styles = Set(PoseStyle.allCases)
+        edits.changePhotoPose(before[1], styles: styles, in: library)
+        let after = library.photos
+        XCTAssertEqual(library.undoCount, count + 1)
+        XCTAssertEqual(after[0], before[0])
+        XCTAssertTrue(after[1].isCustomized)
+        XCTAssertEqual(after[1].options, EnhancementOptions(poseStyles: styles))
+        XCTAssertEqual(library.aiSettings.batchOptions, .default)
+
+        edits.undo(library)
+        XCTAssertEqual(library.photos, before)
+        edits.redo(library)
+        XCTAssertEqual(library.photos, after)
+    }
+
+    func testBatchPoseSkipsOrOverridesCustomPhotoAndNewPhotosInheritSelection() throws {
+        edits.changePhoto(library.photos[0], option: .expand, enabled: false, in: library)
+        edits.changePhotoPose(library.photos[0], styles: [.arrange], in: library)
+        let custom = library.photos[0]
+        let styles: Set<PoseStyle> = [.slim, .posture, .sculpt]
+        edits.changeBatchPose(styles: styles, override: false, in: library)
+        XCTAssertEqual(library.photos[0], custom)
+        XCTAssertEqual(library.photos[1].options, EnhancementOptions(poseStyles: styles))
+        XCTAssertEqual(library.aiSettings.batchOptions, library.photos[1].options)
+        let added = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48)])
+        XCTAssertEqual(added.first?.options.activePoseStyles, styles)
+
+        let before = library.photos
+        let count = library.undoCount
+        // The batch already matches. Only the customized photo needs changing.
+        edits.changeBatchPose(styles: styles, override: true, in: library)
+        let after = library.photos
+        XCTAssertEqual(library.undoCount, count + 1)
+        XCTAssertEqual(after[0].options, EnhancementOptions(expand: false, poseStyles: styles))
+        XCTAssertTrue(after[0].isCustomized)
+        edits.undo(library)
+        XCTAssertEqual(library.photos, before)
+        edits.redo(library)
+        XCTAssertEqual(library.photos, after)
+    }
+
+    func testClearingPoseAndTogglingBackOnKeepsLastCombination() {
+        let styles: Set<PoseStyle> = [.slim, .arrange]
+        edits.changeBatchPose(styles: styles, override: false, in: library)
+        edits.changePhotoPose(library.photos[0], styles: [], in: library)
+        XCTAssertEqual(library.photos[0].options, EnhancementOptions(pose: false, poseStyles: styles))
+        edits.changePhoto(library.photos[0], option: .pose, enabled: true, in: library)
+        XCTAssertEqual(library.photos[0].options.activePoseStyles, styles)
+
+        edits.changeBatchPose(styles: [], override: true, in: library)
+        XCTAssertTrue(library.photos.allSatisfy { !$0.options.pose && $0.options.poseStyles == styles })
+        edits.changeBatch(option: .pose, enabled: true, override: true, in: library)
+        XCTAssertEqual(library.aiSettings.batchOptions.activePoseStyles, styles)
+        XCTAssertTrue(library.photos.allSatisfy { $0.options.activePoseStyles == styles })
+    }
+
+    func testPhotoAndBatchMastersRestorePoseCombinations() {
+        let styles: Set<PoseStyle> = [.posture, .arrange]
+        edits.changeBatchPose(styles: styles, override: false, in: library)
+        edits.changeBatch(option: nil, enabled: false, override: false, in: library)
+        edits.changeBatch(option: nil, enabled: true, override: false, in: library)
+        XCTAssertTrue(library.aiSettings.masterEnabled)
+        XCTAssertEqual(library.aiSettings.batchOptions.activePoseStyles, styles)
+
+        edits.changePhotoPose(library.photos[0], styles: [.sculpt], in: library)
+        let before = library.photos
+        edits.changePhoto(before[0], option: nil, enabled: false, in: library)
+        XCTAssertEqual(library.photos[0].options.poseStyles, [.sculpt])
+        edits.changePhoto(library.photos[0], option: nil, enabled: true, in: library)
+        XCTAssertEqual(library.photos, before)
+
+        edits.changeBatch(option: nil, enabled: false, override: false, in: library)
+        let paused = library.photos
+        XCTAssertEqual(paused[0], before[0])
+        XCTAssertFalse(paused[1].options.hasAnyEnabled)
+        XCTAssertEqual(paused[1].options.poseStyles, styles)
+        edits.changeBatch(option: nil, enabled: true, override: true, in: library)
+        XCTAssertTrue(library.photos.allSatisfy { $0.options.activePoseStyles == styles })
+        edits.undo(library)
+        XCTAssertEqual(library.photos, paused)
+        edits.redo(library)
+        XCTAssertTrue(library.photos.allSatisfy { $0.options.activePoseStyles == styles })
+    }
+
+    func testUnchangedPoseSelectionDoesNotSplitMasterUndo() {
+        let before = library.photos
+        edits.changePhoto(before[0], option: nil, enabled: false, in: library)
+        edits.changePhotoPose(library.photos[0], styles: [], in: library)
+        edits.changeBatchPose(styles: [.posture], override: false, in: library)
+        edits.undo(library)
+        XCTAssertEqual(library.photos, before)
+    }
+
     func testPhotoMasterUndoesAndRedoesAsOneGestureAndRestoresIndividualOptions() {
         let before = library.photos
         edits.changePhoto(before[0], option: nil, enabled: false, in: library)

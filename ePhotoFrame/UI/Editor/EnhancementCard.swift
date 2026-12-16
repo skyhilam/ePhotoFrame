@@ -6,14 +6,15 @@ struct EnhancementCard: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var allPhotos = false
     @State private var pending: BatchChange?
+    @State private var showingPoseStyles = false
+    @State private var submittedStyles: Set<PoseStyle>?
 
     let photo: Photo
     let wide: Bool
 
-    private struct BatchChange {
-        let option: EnhancementOptionKind?
-        let enabled: Bool
-        let count: Int
+    private enum BatchChange {
+        case toggle(EnhancementOptionKind?, Bool)
+        case pose(Set<PoseStyle>)
     }
 
     private var options: EnhancementOptions {
@@ -29,12 +30,7 @@ struct EnhancementCard: View {
             option.map { options[$0] } ?? enabled
         } set: { value in
             if allPhotos {
-                let count = library.photos.filter(\.isCustomized).count
-                if count > 0 {
-                    pending = BatchChange(option: option, enabled: value, count: count)
-                } else {
-                    edits.changeBatch(option: option, enabled: value, override: false, in: library)
-                }
+                requestBatchChange(.toggle(option, value))
             } else {
                 edits.changePhoto(photo, option: option, enabled: value, in: library)
             }
@@ -79,6 +75,9 @@ struct EnhancementCard: View {
             .opacity(enabled ? 1 : 0.55)
             .saturation(enabled ? 1 : 0)
 
+            poseOptions
+                .disabled(!library.aiSettings.masterEnabled)
+
             if !enabled {
                 let exceptions = allPhotos && library.aiSettings.masterEnabled &&
                     library.photos.contains { $0.isCustomized && $0.options.hasAnyEnabled }
@@ -96,8 +95,14 @@ struct EnhancementCard: View {
         .padding(.top, wide ? Theme.Space.lg : Theme.Space.sm)
         .padding(.bottom, wide ? Theme.Space.sm : Theme.Space.gutter)
         .galleryPanel()
+        .sheet(isPresented: $showingPoseStyles, onDismiss: applySubmittedStyles) {
+            PoseStyleSheet(
+                scope: allPhotos ? "全部 \(library.photos.count) 張" : "這張相片",
+                options: options
+            ) { submittedStyles = $0 }
+        }
         .alert(
-            "另有 \(pending?.count ?? 0) 張已個別設定，是否一併覆寫？",
+            "另有 \(library.photos.filter(\.isCustomized).count) 張已個別設定，是否一併覆寫？",
             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
             presenting: pending
         ) { change in
@@ -107,8 +112,81 @@ struct EnhancementCard: View {
         }
     }
 
+    private var poseOptions: some View {
+        let styles = options.poseStyles
+        let names = PoseStyle.allCases.filter { styles.contains($0) }.map(\.title)
+        let selection = names.count == PoseStyle.allCases.count ? "全部 \(names.count) 項" : names.joined(separator: "、")
+        let active = enabled && !options.activePoseStyles.isEmpty
+        let summary = active ? selection : (selection.isEmpty ? "已關閉" : "已關閉 · 保留\(selection)")
+        let title = Text("修姿選項").font(Theme.Typography.label)
+        let detail = Text(summary).font(Theme.Typography.detail).foregroundStyle(Theme.Text.secondary)
+        return Button {
+            showingPoseStyles = true
+        } label: {
+            HStack(spacing: Theme.Space.sm) {
+                Image(systemName: "slider.horizontal.3")
+                    .foregroundStyle(Theme.Accent.gold)
+                ViewThatFits(in: .horizontal) {
+                    if !typeSize.isAccessibilitySize {
+                        HStack(spacing: Theme.Space.sm) {
+                            title.fixedSize()
+                            Spacer(minLength: 0)
+                            detail.fixedSize()
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        title
+                        detail
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Image(systemName: "chevron.forward")
+                    .font(Theme.Typography.detail.bold())
+                    .foregroundStyle(Theme.Text.secondary)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, Theme.Space.md)
+            .padding(.vertical, Theme.Space.sm)
+            .frame(minHeight: Theme.Space.tap)
+            .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("修姿選項")
+        .accessibilityValue(active ? "已選：\(selection)" : summary)
+        .accessibilityHint("可多選修姿效果")
+    }
+
+    // Present the batch alert only after the sheet finishes dismissing.
+    private func applySubmittedStyles() {
+        guard let styles = submittedStyles else { return }
+        submittedStyles = nil
+        if allPhotos {
+            requestBatchChange(.pose(styles))
+        } else {
+            edits.changePhotoPose(photo, styles: styles, in: library)
+        }
+    }
+
+    private func requestBatchChange(_ change: BatchChange) {
+        if library.photos.contains(where: \.isCustomized) {
+            pending = change
+        } else {
+            apply(change, override: false)
+        }
+    }
+
     private func apply(_ change: BatchChange, override: Bool) {
-        edits.changeBatch(option: change.option, enabled: change.enabled, override: override, in: library)
+        switch change {
+        case let .toggle(option, enabled):
+            edits.changeBatch(option: option, enabled: enabled, override: override, in: library)
+        case let .pose(styles):
+            edits.changeBatchPose(styles: styles, override: override, in: library)
+        }
+    }
+
+    private func subtitle(_ kind: EnhancementOptionKind) -> String {
+        kind == .pose ? "按所選效果調整體姿及身形" : kind.subtitle
     }
 
     private func optionRow(_ kind: EnhancementOptionKind) -> some View {
@@ -120,7 +198,7 @@ struct EnhancementCard: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text(kind.title).font(Theme.Typography.action)
-                    Text(kind.subtitle)
+                    Text(subtitle(kind))
                         .font(Theme.Typography.detail)
                         .foregroundStyle(Theme.Text.secondary)
                 }
@@ -160,6 +238,6 @@ struct EnhancementCard: View {
         .buttonStyle(.plain)
         .accessibilityLabel(kind.title)
         .accessibilityValue(active ? "已開啟" : "已關閉")
-        .accessibilityHint(kind.subtitle)
+        .accessibilityHint(subtitle(kind))
     }
 }
