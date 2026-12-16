@@ -4,7 +4,6 @@ struct ComparisonView: View {
     let plan: SendPlan
     @Environment(LibraryStore.self) private var library
     @State private var preview: EditorPreview?
-    @State private var split: CGFloat = 0.5
 
     // Photo equality includes the options, file names and processed fingerprint.
     private struct Request: Equatable {
@@ -63,19 +62,8 @@ struct ComparisonView: View {
                 .galleryPanel()
                 .accessibilityElement(children: .combine)
                 if let original = preview.original, let processed = preview.processed {
-                    PhotoSplit(original: original, processed: processed, split: $split)
-                        .aspectRatio(4 / 3, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-                        .focusable()
-                        .onKeyPress(.leftArrow) { adjust(-0.1); return .handled }
-                        .onKeyPress(.rightArrow) { adjust(0.1); return .handled }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("左邊原相，右邊修圖")
-                        .accessibilityValue("分隔線位置 \(Int((split * 100).rounded()))%")
-                        .accessibilityAdjustableAction { adjust($0 == .increment ? 0.1 : -0.1) }
-                    Text("左邊原相 · 右邊修圖，拖動分隔線比較")
-                        .font(Theme.Typography.body)
-                        .foregroundStyle(Theme.Text.secondary)
+                    ComparisonSlider(original: original, processed: processed)
+                        .id(request.photo)
                     if result == .stale {
                         Text("修圖與目前設定不符。\(preview.redo)")
                             .font(Theme.Typography.body)
@@ -118,12 +106,69 @@ struct ComparisonView: View {
             }
         }
         .task(id: request) {
-            split = 0.5
             let loaded = await EditorPreview.load(request.photo, masterEnabled: request.enabled, storage: library.storage)
             guard !Task.isCancelled else { return }
             plan.acceptPreview(loaded)
             preview = loaded
         }
+    }
+}
+
+/// Read-only comparison of the exact local result, with no version selection.
+extension ComparisonView {
+    struct Local: View {
+        let photo: Photo
+        @Environment(LibraryStore.self) private var library
+        @State private var preview: EditorPreview?
+
+        var body: some View {
+            let enabled = library.aiSettings.masterEnabled
+            VStack(spacing: Theme.Space.gutter) {
+                if !library.photos.contains(photo) {
+                    Label("相片或設定已更改，請返回相片頁查看最新版本。", systemImage: "exclamationmark.triangle")
+                } else if let preview, preview.masterEnabled == enabled {
+                    if let original = preview.original, let processed = preview.processed {
+                        ComparisonSlider(original: original, processed: processed)
+                        if let notice = preview.changeNotice { Text(notice) }
+                        if !preview.matchesSettings {
+                            Label("修圖與目前設定不符。", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(Theme.Status.warning)
+                        }
+                    } else {
+                        Label("未能讀取相片，請返回相片頁檢查檔案。", systemImage: "exclamationmark.triangle")
+                    }
+                } else {
+                    ProgressView("正在載入比較…")
+                }
+            }
+            .task(id: enabled) {
+                let loaded = await EditorPreview.load(photo, masterEnabled: enabled, storage: library.storage)
+                guard !Task.isCancelled else { return }
+                preview = loaded
+            }
+        }
+    }
+}
+
+private struct ComparisonSlider: View {
+    let original: CGImage
+    let processed: CGImage
+    @State private var split: CGFloat = 0.5
+
+    var body: some View {
+        PhotoSplit(original: original, processed: processed, split: $split)
+            .aspectRatio(4 / 3, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
+            .focusable()
+            .onKeyPress(.leftArrow) { adjust(-0.1); return .handled }
+            .onKeyPress(.rightArrow) { adjust(0.1); return .handled }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("左邊原相，右邊修圖")
+            .accessibilityValue("分隔線位置 \(Int((split * 100).rounded()))%")
+            .accessibilityAdjustableAction { adjust($0 == .increment ? 0.1 : -0.1) }
+        Text("左邊原相 · 右邊修圖，拖動分隔線比較")
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Text.secondary)
     }
 
     private func adjust(_ delta: CGFloat) { split = min(1, max(0, split + delta)) }

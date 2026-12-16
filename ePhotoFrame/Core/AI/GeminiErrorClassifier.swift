@@ -80,54 +80,54 @@ public enum GeminiErrorCategory: Equatable, Sendable {
     public var localizedReason: String {
         switch self {
         case .locationUnsupported:
-            return "Google 目前不支援此所在地使用該 Gemini API，請勿嘗試繞過地區限制，你可以改為直接傳送原相。"
+            return "Google 目前不支援此所在地使用該 Gemini API，請勿嘗試繞過地區限制。"
         case .invalidKey:
-            return "Gemini API Key 無效或格式不正確，請檢查並更換有效的 API Key，或直接改用原相。"
+            return "Gemini API Key 無效或格式不正確，請檢查並更換有效的 API Key。"
         case .iosAppRestricted:
             return "此 Gemini API Key 受 iOS 應用程式限制，目前的 Bundle ID 未獲授權，請檢查金鑰設定或更換 API Key。"
         case .proxyForbidden:
             return "自訂代理拒絕存取，請向代理管理者確認此 Key，或改回直連 Google。"
         case .permissionDenied:
-            return "Google 拒絕存取此請求，請檢查 API Key 權限或專案服務是否已啟用，亦可改用原相。"
+            return "Google 拒絕存取此請求，請檢查 API Key 權限或專案服務是否已啟用。"
         case .billingOrPrecondition:
-            return "Gemini 專案尚未符合使用前置條件（例如未啟用帳單或服務限制），目前無法使用，請檢查帳戶設定或改用原相。"
+            return "Gemini 專案尚未符合使用前置條件（例如未啟用帳單或服務限制），目前無法使用，請檢查帳戶設定。"
         case .modelUnavailable:
-            return "找不到或無法存取指定的 Gemini 模型，請確認帳戶權限與設定，或直接改用原相。"
+            return "找不到或無法存取指定的 Gemini 模型，請確認帳戶權限與設定。"
         case .imageRejected:
-            return "Gemini 無法處理這張相片的格式或內容，請更換其他相片或直接改用原相。"
+            return "Gemini 無法處理這張相片的格式或內容，請更換其他相片。"
         case .payloadTooLarge:
-            return "相片或請求檔案過大，超出伺服器傳輸上限，請改用較小的相片或直接傳送原相。"
+            return "相片或請求檔案過大，超出伺服器傳輸上限，請改用較小的相片。"
         case .invalidRequest:
-            return "送往 Gemini 的請求參數不被接受，請檢查設定或 App 版本，亦可直接改用原相。"
+            return "送往 Gemini 的請求參數不被接受，請檢查設定或 App 版本。"
         case .unknown:
-            return "Gemini 未能完成請求，系統無法安全判斷具體原因，建議直接改用原相或查看設定。"
+            return "Gemini 未能完成請求，系統無法安全判斷具體原因。"
         }
     }
 
     public var recoverySuggestion: String {
         switch self {
         case .locationUnsupported:
-            return "請查閱 Google Gemini 支援地區文件，或直接保留並傳送原相。"
+            return "請查閱 Google Gemini 支援地區文件。"
         case .invalidKey:
-            return "請到設定檢查並更換有效的 Gemini API Key，或直接改用原相。"
+            return "請到設定檢查並更換有效的 Gemini API Key。"
         case .iosAppRestricted:
-            return "請到 Google Cloud 主控台確認 iOS Bundle ID 限制，或更換未受限的 API Key，亦可直接用原相。"
+            return "請到 Google Cloud 主控台確認 iOS Bundle ID 限制，或更換未受限的 API Key。"
         case .proxyForbidden:
-            return "請向自訂代理管理者確認此 Key，或在設定改回「直連 Google」，亦可直接用原相。"
+            return "請向自訂代理管理者確認此 Key，或在設定改回「直連 Google」。"
         case .permissionDenied:
-            return "請檢查 Google Cloud 專案的 API 權限與服務啟用狀態，或直接保留並傳送原相。"
+            return "請檢查 Google Cloud 專案的 API 權限與服務啟用狀態。"
         case .billingOrPrecondition:
-            return "請檢查 Google Cloud 帳單或專案前置條件設定，或直接保留並傳送原相。"
+            return "請檢查 Google Cloud 帳單或專案前置條件設定。"
         case .modelUnavailable:
-            return "請確認帳號可使用 \(GeminiImageClient.modelName) 模型，或直接保留並傳送原相。"
+            return "請確認帳號可使用 \(GeminiImageClient.modelName) 模型。"
         case .imageRejected:
-            return "請改用另一張相片或調整格式，亦可直接保留並傳送原相。"
+            return "請改用另一張相片或調整格式。"
         case .payloadTooLarge:
-            return "請改用檔案較小的相片，或直接保留並傳送原相。"
+            return "請改用檔案較小的相片。"
         case .invalidRequest:
-            return "請檢查 App 更新或請求設定，亦可直接保留並傳送原相。"
+            return "請檢查 App 更新或請求設定。"
         case .unknown:
-            return "建議直接保留並傳送原相，或稍後查看設定。"
+            return "請檢查修圖設定或略過這張。"
         }
     }
 }

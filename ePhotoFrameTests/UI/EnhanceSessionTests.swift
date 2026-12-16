@@ -1,0 +1,310 @@
+import XCTest
+@testable import ePhotoFrame
+
+@MainActor
+final class EnhanceSessionTests: XCTestCase {
+    private var library: LibraryStore!
+    private var keys: InMemoryAPIKeyStore!
+    private var routes: InMemoryGeminiEndpointStore!
+    private var client: RecordingImageEnhancingClient!
+    private var detector: RecordingPersonDetector!
+    private var enhancer: EnhancementCoordinator!
+
+    override func setUp() async throws {
+        library = try makeTestLibrary()
+        keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
+        routes = InMemoryGeminiEndpointStore()
+        detector = RecordingPersonDetector(containsPerson: true)
+        client = RecordingImageEnhancingClient(responses: [
+            EnhancedImageResult(imageData: TestFixtures.makeImageData(width: 64, height: 48, color: .blue),
+                                mimeType: "image/jpeg")
+        ])
+        enhancer = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
+            planner: EnhancementPlanner(personDetector: detector), client: client
+        )
+    }
+
+    private func makeSession(_ scope: EnhanceSession.Scope = .all) -> EnhanceSession {
+        EnhanceSession(library: library, enhancer: enhancer, keys: keys, routes: routes, scope: scope)
+    }
+
+    private func start(_ session: EnhanceSession) async throws {
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        session.consent(to: try XCTUnwrap(session.route))
+        await session.run()
+    }
+
+    func testSingleOnlyChecksSelectedOriginalAndFinishesLocallyWithoutCreatingSend() async throws {
+        let selected = TestFixtures.makeImageData(width: 64, height: 36)
+        let photos = try library.add(imageDataList: [TestFixtures.makeImageData(width: 48, height: 48), selected])
+        let session = makeSession(.single(photos[1].id))
+        try await start(session)
+
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertEqual(session.photos, [photos[1]])
+        XCTAssertTrue(detector.recordedInputs.allSatisfy { $0 == selected })
+        XCTAssertEqual(library.photos[0], photos[0])
+        XCTAssertEqual(session.results[photos[1].id]?.edit, library.photos[1])
+        XCTAssertEqual(try library.storage.loadOriginalData(filename: photos[1].originalFilename), selected)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertEqual(calls.first?.imageData, selected)
+        XCTAssertTrue(calls.last?.prompt.contains("自然修姿") == true)
+        XCTAssertEqual(PendingSendStore(storage: library.storage).load(), .none)
+        let reopened = LibraryStore(storage: library.storage)
+        XCTAssertEqual(reopened.photos[1].processedFilename, library.photos[1].processedFilename)
+        XCTAssertNotNil(reopened.photos[1].processedFilename)
+    }
+
+    func testBatchCountsOnlyEffectiveStepsAndKeepsPerPhotoSettingsAndSelection() async throws {
+        let wide = TestFixtures.makeImageData(width: 64, height: 36)
+        let standard = TestFixtures.makeImageData(width: 64, height: 48)
+        let photos = try library.add(imageDataList: [wide, standard, standard])
+        library.setPose(photo: photos[0].id, enabled: true, styles: [.posture, .slim])
+        library.setOption(photo: photos[1].id, option: .pose, value: false)
+        library.setOption(photo: photos[2].id, option: .quality, value: false)
+        library.setOption(photo: photos[2].id, option: .pose, value: false)
+        let session = makeSession()
+        try library.add(imageDataList: [wide])
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.uploads.map(\.id), [photos[0].id, photos[1].id])
+        XCTAssertEqual(session.requestCount, 4)
+        XCTAssertEqual(session.uploads[0].plan.remainingSteps, [.quality, .expand, .pose([.posture, .slim])])
+        XCTAssertEqual(session.results[photos[2].id], .skipped([.alreadyFourByThree]))
+        let before = await client.calls
+        XCTAssertTrue(before.isEmpty)
+        session.consent(to: .direct)
+        await session.run()
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertEqual(calls.map(\.expandToFourByThree), [false, true, false, false])
+        XCTAssertEqual(calls.last?.imageData, standard)
+        XCTAssertNil(library.photos.last?.processedFilename)
+        XCTAssertEqual(session.phase, .completed)
+    }
+
+    func testNoApplicableStepsExplainsSkipsWithoutKeyRouteOrConsent() async throws {
+        detector.setResult(false)
+        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48)])[0]
+        library.setOption(photo: photo.id, option: .quality, value: false)
+        try keys.deleteAPIKey()
+        routes.setSimulatedReadError(.readFailed)
+        let session = makeSession()
+        await session.run()
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertEqual(session.results[photo.id], .skipped([.alreadyFourByThree, .noPersonDetected]))
+        XCTAssertEqual(session.requestCount, 0)
+        library.setMaster(false)
+        let disabled = makeSession()
+        await disabled.run()
+        XCTAssertEqual(disabled.results[photo.id], .skipped([.masterDisabled]))
+        let calls = await client.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testCacheHitNeedsNeitherKeyNorConsent() async throws {
+        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        try await start(makeSession())
+        try keys.deleteAPIKey()
+        routes.setSimulatedReadError(.readFailed)
+        let cached = makeSession()
+        await cached.run()
+        XCTAssertEqual(cached.phase, .completed)
+        XCTAssertEqual(cached.results[photo.id], .cached(library.photos[0]))
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 3)
+    }
+
+    func testSavingKeyStillRequiresConsentAndChangedOptionsCannotUpload() async throws {
+        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        try keys.deleteAPIKey()
+        let session = makeSession()
+        await session.run()
+        XCTAssertEqual(session.phase, .missingKey)
+        try keys.saveAPIKey(UUID().uuidString)
+        session.keySaved()
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        library.setOption(photo: photo.id, option: .quality, value: false)
+        session.consent(to: .direct)
+        await session.run()
+        XCTAssertEqual(session.issue?.error, .settingsChanged)
+        XCTAssertFalse(try XCTUnwrap(session.issue).allowsRetry)
+        let calls = await client.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testRouteChangeBetweenStepsRecountsOnlyOutstandingPhotosAndRequiresConsent() async throws {
+        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let photos = try library.add(imageDataList: [data, data])
+        let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let store = try XCTUnwrap(routes)
+        await client.setHandler { index, _ in
+            if index == 3 { try store.saveCustom(base) }
+            return EnhancedImageResult(imageData: data, mimeType: "image/jpeg")
+        }
+        let session = makeSession()
+        try await start(session)
+        XCTAssertEqual(session.phase, .checking)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.route, .custom(base))
+        XCTAssertEqual(session.uploads.map(\.id), [photos[1].id])
+        XCTAssertEqual(session.requestCount, 3)
+        session.consent(to: .direct)
+        XCTAssertEqual(session.phase, .consent)
+        let before = await client.calls
+        XCTAssertEqual(before.map(\.route), Array(repeating: .direct, count: 4))
+        session.consent(to: .custom(base))
+        await session.run()
+        XCTAssertEqual(session.phase, .completed)
+        let calls = await client.calls
+        XCTAssertEqual(calls.dropFirst(4).map(\.route), Array(repeating: .custom(base), count: 3))
+    }
+
+    func testUnreadableRouteCannotFallBackToDirect() async throws {
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
+        let session = makeSession()
+        routes.setSimulatedReadError(.readFailed)
+        await session.run()
+        XCTAssertEqual(session.issue?.error, .routeUnavailable)
+        XCTAssertNil(session.route)
+        routes.setSimulatedReadError(nil)
+        session.resume(skipping: false)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        let calls = await client.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testStopDuringSecondPhotoKeepsFirstAndCancelsRemainingSteps() async throws {
+        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let photos = try library.add(imageDataList: [data, data])
+        let session = makeSession()
+        await client.setHandler { [weak session] index, _ in
+            if index == 3, let session {
+                await MainActor.run {
+                    XCTAssertEqual(session.progress?.photoID, photos[1].id)
+                    XCTAssertEqual(session.progress?.step, .quality)
+                    session.stop()
+                }
+                try await Task.sleep(for: .seconds(2))
+            }
+            return EnhancedImageResult(imageData: data, mimeType: "image/jpeg")
+        }
+        try await start(session)
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertTrue(session.stopped)
+        XCTAssertNotNil(library.photos[0].processedFilename)
+        XCTAssertNil(library.photos[1].processedFilename)
+        XCTAssertEqual(session.results[photos[1].id], .stopped)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 4)
+    }
+
+    func testManualRetryResumesFailedExpansionThenRunsPoseOnExpandedOutput() async throws {
+        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let quality = TestFixtures.makeImageData(width: 64, height: 36, color: .yellow, format: .png)
+        let expanded = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let photo = try library.add(imageDataList: [data])[0]
+        await client.setHandler { index, _ in
+            if index == 1 { throw AIError.offline }
+            if index == 0 { return EnhancedImageResult(imageData: quality, mimeType: "image/png") }
+            return EnhancedImageResult(imageData: expanded, mimeType: "image/jpeg")
+        }
+        let session = makeSession()
+        try await start(session)
+        XCTAssertEqual(session.phase, .issue)
+        XCTAssertEqual(session.issue?.position, "第 1／1 張 · 第 2／3 步 · 智能擴圖")
+        XCTAssertNil(library.photos[0].processedFilename)
+        await session.run()
+        let before = await client.calls
+        XCTAssertEqual(before.count, 2)
+        let reopened = makeSession()
+        await reopened.run()
+        XCTAssertEqual(reopened.requestCount, 2)
+        session.resume(skipping: false)
+        await session.run()
+        let calls = await client.calls
+        XCTAssertEqual(calls.map(\.expandToFourByThree), [false, true, true, false])
+        guard calls.count == 4 else { return }
+        XCTAssertEqual(calls[2].imageData, quality)
+        XCTAssertEqual(calls[2].mimeType, "image/png")
+        XCTAssertEqual(calls[3].imageData, expanded)
+        XCTAssertEqual(calls[3].mimeType, "image/jpeg")
+        XCTAssertTrue(calls[3].prompt.contains("自然修姿"))
+        XCTAssertNotNil(session.results[photo.id]?.edit)
+        XCTAssertEqual(session.phase, .completed)
+    }
+
+    func testSkippingOnlyFailureCanFinishWithoutEditOrResubmission() async throws {
+        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        await client.setHandler { _, _ in throw AIError.server(status: 503, message: "private detail") }
+        let session = makeSession()
+        try await start(session)
+        session.resume(skipping: true)
+        await session.run()
+        XCTAssertEqual(session.phase, .completed)
+        guard case .failed(let reason) = session.results[photo.id] else { return XCTFail("Missing failure") }
+        XCTAssertFalse(reason.contains("private detail"))
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertNil(library.photos[0].processedFilename)
+    }
+
+    func testLostCheckpointRequiresFreshConsentBeforeRepeatingPaidSteps() async throws {
+        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let photo = try library.add(imageDataList: [data])[0]
+        await client.setHandler { index, _ in
+            if index == 1 { throw AIError.offline }
+            return EnhancedImageResult(imageData: data, mimeType: "image/jpeg")
+        }
+        let session = makeSession()
+        try await start(session)
+        XCTAssertEqual(session.phase, .issue)
+
+        // A second window invalidates the checkpoint with a different route.
+        let other = try GeminiEndpoint.normalizeCustomBase("https://other.example.invalid")
+        do {
+            try await enhancer.enhance(photoID: photo.id, approvedRoute: .custom(other))
+            XCTFail("Unapproved route")
+        } catch AIError.consentRequired {}
+
+        session.resume(skipping: false)
+        await session.run()
+        XCTAssertEqual(session.phase, .checking)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.requestCount, 3)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 2)
+    }
+
+    func testEnhancingPreservesPendingBytesAndPreviouslySelectedEdit() async throws {
+        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let photos = try library.add(imageDataList: [data, data])
+        let old = TestFixtures.makeImageData(width: 64, height: 48, color: .green)
+        let oldName = try library.storage.saveProcessed(data: old, photoID: photos[1].id,
+                                                       fingerprint: "previous", fileExtension: "jpg")
+        library.attachProcessedResult(photoID: photos[1].id, processedFilename: oldName, fingerprint: "previous")
+        let pending = PendingSendStore(storage: library.storage)
+        let hash = SyncPayload.sha256Hex(for: data)
+        try pending.create(items: [
+            PendingSendItem(photoID: photos[0].id, variant: .original, originalFilename: photos[0].originalFilename,
+                            originalSHA256: hash, byteCount: data.count, confirmed: true),
+            PendingSendItem(photoID: photos[1].id, variant: .processed, originalFilename: photos[1].originalFilename,
+                            originalSHA256: hash, processedFilename: oldName, processedSHA256: SyncPayload.sha256Hex(for: old),
+                            processedFingerprint: "previous", byteCount: old.count)
+        ])
+        let before = try Data(contentsOf: pending.fileURL)
+        let session = makeSession()
+        try await start(session)
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertNotEqual(library.photos[1].processedFilename, oldName)
+        XCTAssertEqual(try Data(contentsOf: pending.fileURL), before)
+        XCTAssertEqual(try library.storage.loadProcessedData(filename: oldName), old)
+    }
+}
