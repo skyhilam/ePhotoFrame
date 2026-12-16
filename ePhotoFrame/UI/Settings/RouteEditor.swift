@@ -308,7 +308,7 @@ struct RouteEditor: View {
         }
         HStack(spacing: Theme.Space.xs) {
             let title = settings.savedBase == nil ? "輸入代理網址" : "輸入新網址以更換代理"
-            let input = Binding(get: { settings.draft }, set: settings.edit)
+            let input = Binding(get: { settings.draft }, set: { value in settings.edit(value) })
             Group {
                 if showingURL {
                     TextField(title, text: input)
