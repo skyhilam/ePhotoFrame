@@ -77,3 +77,15 @@
    - 若檔案損毀（SHA-256 不符）、缺少 ACK 或中途斷線，接收端拒絕匯入損毀資料，傳送端絕不謊報成功，並將已成功確認與失敗待重試的項目分開列明。
 5. **誠實呈現 iCloud 上載與裝置接收差異**：
    - iCloud Drive 屬於非同步檔案同步機制，即使 `NSMetadataUbiquitousItemIsUploadedKey` 已為 `true`，亦僅代表檔案已成功上傳至使用者的 iCloud 容器，**系統絕不會假稱 iPad 已經收到或顯示該相片**。
+
+---
+
+## 5. 附近傳送中斷續傳與本機修圖延續
+
+- **續傳紀錄位置（相庫私有、不經 iCloud）**：`PendingSendStore`（[`ePhotoFrame/Core/Storage/PendingSendStore.swift`](../ePhotoFrame/Core/Storage/PendingSendStore.swift)）會將待傳送紀錄原子寫入本機相庫私有目錄下的 `pending-send.json`（預設相對目錄 `Application Support/ePhotoFrame/`），採用 `.atomic` 及 `.completeFileProtectionUntilFirstUserAuthentication` 檔案保護並設定 `isExcludedFromBackup = true`。紀錄僅留在本機相庫，**不經 iCloud Drive 同步、不納入裝置備份，亦不會複製大量相片檔案**；`PhotoStorage.cleanupUnreferencedFiles` 亦會保護續傳紀錄仍引用的原相與修圖檔。
+- **紀錄內容與私隱隔離**：`PendingSendRecord` 依原次序儲存 `photo_id`（有序 `photoID`）、選定 `variant`（`original` 或 `processed`）、本機安全檔名與 SHA-256 指紋（選用修圖時同時保存原相與修圖的檔名、SHA-256 及可選 `processed_fingerprint`）、`byte_count`、`confirmed` 確認進度與無效原因。結構上**絕不包含** Gemini API Key、prompt、邀請授權或目標 peer 身分／名稱。
+- **建立時機與逐張 ACK 即時持久化**：確認附近傳送目的地後、首次發出檔案前建立 `pending-send.json`（寫入失敗即中止而不發送，並拒絕在尚有未完成或損毀紀錄時無聲覆蓋）。傳送期間每收到目標 peer（須與該張綁定來源 peer 一致）回傳且 SHA-256 吻合的 `.photoConfirmed` 確認，即透過 `markConfirmed` **即時原子寫入進度**，不會等待整批結束，亦不以傳送 `progress` 代替接收端 ACK。全部確認後自動清除紀錄；中途斷線、失敗或結束 App 則保留未完成紀錄。
+- **重開續傳須重新取得接受、只補未確認**：重開 App 或傳送畫面時若存在未完成紀錄，會顯示「繼續傳送 N 張」（呈現已確認與尚餘張數）；進入選擇附近裝置後**不沿用舊裝置或舊邀請授權**，必須重新點選裝置並由對方重新明確接受，僅沿用已保存的本機檔案補傳未確認部分（維持原本混合的原相／修圖選擇，繞過 Vision、AI 檢查、Key、同意畫面與 Gemini 呼叫）。
+- **缺檔、檔案變更或紀錄損毀處理**：續傳前會在背景串流重新核對未確認檔案的 SHA-256。個別檔案遺失或內容變更時，不會以原相暗中取代已選修圖，亦不阻擋其餘有效相片，可逐項或批量選擇「改用原相」（僅當原相完整時）或「從續傳移除」（僅更新續傳紀錄，保留相庫檔案）。若 `pending-send.json` 本身損毀，系統會將其隔離備份為 `pending-send.corrupted.<timestamp>.json` 並顯示「無法續傳」提示，不會靜默開新批次。
+- **放棄只清紀錄**：在續傳介面點按「放棄未完成的傳送」並二次確認後，只會清除本機的 `pending-send.json` 續傳紀錄，相庫內的原相、修圖及對方已收到的相片皆會保留。
+- **無續傳紀錄時的「使用已有修圖」**：若本機沒有續傳紀錄（例如於支援續傳前中斷），只要已有儲存於本機的修圖檔，仍可在傳送流程選用「使用已有修圖」直接進入逐張比較並混合傳送原相與修圖版，無須 API Key 亦不呼叫 Gemini（介面會提示修圖可能來自早前設定，且不會杜撰舊版已確認張數）。

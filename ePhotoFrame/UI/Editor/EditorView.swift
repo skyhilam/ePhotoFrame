@@ -10,6 +10,8 @@ struct EditorView: View {
     let showPhoto: () -> Void
     let showRoom: () -> Void
     let send: () -> Void
+    let resumeTitle: String?
+    let resume: () -> Void
 
     var body: some View {
         GeometryReader { geometry in
@@ -26,6 +28,7 @@ struct EditorView: View {
                             VStack(spacing: Theme.Space.gutter) {
                                 EnhancementCard(photo: photo, wide: true)
                                 roomButton(wide: true)
+                                resumeButton
                                 sendButton
                                 privacyNote
                             }
@@ -39,6 +42,7 @@ struct EditorView: View {
                             privacyNote
                             if typeSize.isAccessibilitySize {
                                 roomButton(wide: false)
+                                resumeButton
                                 sendButton
                             }
                         }
@@ -51,9 +55,12 @@ struct EditorView: View {
                 .frame(maxWidth: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !wide && !typeSize.isAccessibilitySize {
-                        HStack(spacing: Theme.Space.md) {
-                            roomButton(wide: false)
-                            sendButton
+                        VStack(spacing: Theme.Space.sm) {
+                            resumeButton
+                            HStack(spacing: Theme.Space.md) {
+                                roomButton(wide: false)
+                                sendButton
+                            }
                         }
                         .padding(.horizontal, margin)
                         .padding(.vertical, Theme.Space.md)
@@ -74,6 +81,7 @@ struct EditorView: View {
 
     private var invitation: some View {
         VStack(spacing: Theme.Space.lg) {
+            resumeButton
             Button(action: addPhotos) {
                 VStack(spacing: Theme.Space.lg) {
                     RoomPreview(image: nil, empty: true)
@@ -123,12 +131,26 @@ struct EditorView: View {
         .multilineTextAlignment(.center)
     }
 
-    private var sendButton: some View {
-        Button(action: send) {
-            Label("傳送 \(library.photos.count) 張相片", systemImage: "paperplane")
+    @ViewBuilder private var resumeButton: some View {
+        if let resumeTitle {
+            Button(resumeTitle, systemImage: "arrow.clockwise.circle", action: resume)
+                .buttonStyle(GoldButtonStyle())
+                .keyboardShortcut(.return, modifiers: .command)
         }
-        .buttonStyle(GoldButtonStyle())
-        .keyboardShortcut(.return, modifiers: .command)
+    }
+
+    @ViewBuilder private var sendButton: some View {
+        let button = Button(action: send) {
+            Label("傳送 \(library.photos.count) 張相片", systemImage: "paperplane")
+                .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                .contentShape(Rectangle())
+        }
+        if resumeTitle == nil {
+            button.buttonStyle(GoldButtonStyle())
+                .keyboardShortcut(.return, modifiers: .command)
+        } else {
+            button.font(Theme.Typography.label)
+        }
     }
 
     private func roomButton(wide: Bool) -> some View {

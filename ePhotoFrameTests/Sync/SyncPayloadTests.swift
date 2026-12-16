@@ -154,4 +154,206 @@ final class SyncPayloadTests: XCTestCase {
             SyncPayload.sha256Hex(for: original)
         )
     }
+
+    func testProcessedVariantOverrideThrowsMissingLocalFileInsteadOfFallingBackToOriginal() throws {
+        let original = TestFixtures.makeImageData(width: 400, height: 300, color: .orange)
+        let added = try libraryStore.add(imageDataList: [original])
+        let photoID = added[0].id
+
+        // 情況 1：未曾儲存修圖檔，指定 .processed 絕不可靜靜改傳原相
+        XCTAssertThrowsError(
+            try SyncPayloadBuilder.prepareBatch(
+                from: libraryStore,
+                photoIDs: [photoID],
+                variantOverride: .processed
+            )
+        ) { error in
+            guard case SyncError.missingLocalFile = error else {
+                return XCTFail("Expected SyncError.missingLocalFile, got \(error)")
+            }
+        }
+
+        // 情況 2：曾經附掛修圖檔名，但磁碟修圖檔已遺失，指定 .processed 必須拋出 missingLocalFile
+        let processed = TestFixtures.makeImageData(width: 400, height: 300, color: .purple)
+        let procName = try storage.saveProcessed(
+            data: processed,
+            photoID: photoID,
+            fingerprint: "fp-missing-test",
+            fileExtension: "jpg"
+        )
+        libraryStore.attachProcessedResult(
+            photoID: photoID,
+            processedFilename: procName,
+            fingerprint: "fp-missing-test"
+        )
+        try FileManager.default.removeItem(at: storage.processedURL(for: procName))
+
+        XCTAssertThrowsError(
+            try SyncPayloadBuilder.prepareBatch(
+                from: libraryStore,
+                photoIDs: [photoID],
+                variantOverride: .processed
+            )
+        ) { error in
+            XCTAssertEqual(error as? SyncError, .missingLocalFile(procName))
+        }
+    }
+
+    func testSelectionBatchMixesVariantsPreservesOrderAndDetectsMissingOrTamperedFiles() async throws {
+        let orig1 = TestFixtures.makeImageData(width: 300, height: 200, color: .red)
+        let orig2 = TestFixtures.makeImageData(width: 300, height: 200, color: .green)
+        let orig3 = TestFixtures.makeImageData(width: 300, height: 200, color: .blue)
+        let proc1 = TestFixtures.makeImageData(width: 400, height: 300, color: .yellow)
+        let proc3 = TestFixtures.makeImageData(width: 400, height: 300, color: .cyan)
+
+        let added = try libraryStore.add(imageDataList: [orig1, orig2, orig3])
+        let p1 = added[0]
+        let p2 = added[1]
+        let p3 = added[2]
+
+        let proc1Name = try storage.saveProcessed(
+            data: proc1, photoID: p1.id, fingerprint: "fp-1", fileExtension: "jpg"
+        )
+        let proc3Name = try storage.saveProcessed(
+            data: proc3, photoID: p3.id, fingerprint: "fp-3", fileExtension: "jpg"
+        )
+
+        // 即使關閉 AI 總開關且 LibraryStore 未記錄 processedFilename，指定清單仍可混合傳送
+        libraryStore.setMaster(false)
+        let selections = [
+            SyncPhotoSelection(
+                photoID: p1.id,
+                variant: .processed,
+                filename: proc1Name,
+                expectedSHA256: SyncPayload.sha256Hex(for: proc1)
+            ),
+            SyncPhotoSelection(
+                photoID: p2.id,
+                variant: .original,
+                filename: p2.originalFilename,
+                expectedSHA256: SyncPayload.sha256Hex(for: orig2)
+            ),
+            SyncPhotoSelection(
+                photoID: p3.id,
+                variant: .processed,
+                filename: proc3Name,
+                expectedSHA256: SyncPayload.sha256Hex(for: proc3)
+            )
+        ]
+
+        let prepared = await SyncPayloadBuilder.prepareValidatedBatch(
+            selections: selections,
+            storage: storage,
+            senderDeviceName: "iPhone"
+        )
+        XCTAssertTrue(prepared.issues.isEmpty)
+        let batch = try XCTUnwrap(prepared.batch)
+        XCTAssertEqual(batch.payload.version, SyncPayload.currentVersion)
+        XCTAssertEqual(batch.payload.items.map(\.photoID), [p1.id, p2.id, p3.id])
+        XCTAssertEqual(batch.payload.items.map(\.variant), [.processed, .original, .processed])
+        XCTAssertEqual(batch.payload.items.map(\.version), [2, 1, 2])
+        XCTAssertEqual(batch.payload.items.map(\.sha256), [
+            SyncPayload.sha256Hex(for: proc1),
+            SyncPayload.sha256Hex(for: orig2),
+            SyncPayload.sha256Hex(for: proc3)
+        ])
+
+        // 竄改 p1 修圖檔、刪除 p3 修圖檔：不得改用原相替代，須回報兩者問題並仍建構 p2
+        try Data("tampered-bytes".utf8).write(to: storage.processedURL(for: proc1Name), options: [.atomic])
+        try FileManager.default.removeItem(at: storage.processedURL(for: proc3Name))
+
+        let validatedAfterDamage = await SyncPayloadBuilder.prepareValidatedBatch(
+            selections: selections,
+            storage: storage,
+            senderDeviceName: "iPhone"
+        )
+        XCTAssertEqual(validatedAfterDamage.issues.count, 2)
+        guard case .fileChanged(let changedName, _, _) = validatedAfterDamage.issues[0].kind else {
+            return XCTFail("Expected .fileChanged for p1")
+        }
+        XCTAssertEqual(changedName, proc1Name)
+        guard case .missingFile(let missingName) = validatedAfterDamage.issues[1].kind else {
+            return XCTFail("Expected .missingFile for p3")
+        }
+        XCTAssertEqual(missingName, proc3Name)
+
+        let partialBatch = try XCTUnwrap(validatedAfterDamage.batch)
+        XCTAssertEqual(partialBatch.payload.items.map(\.photoID), [p2.id])
+        XCTAssertEqual(partialBatch.payload.items.first?.variant, .original)
+    }
+
+    func testStreamingFileHandleSHA256MatchesWholeDataAcrossMultipleChunks() async throws {
+        // 建立大於預設 chunkSize 的本機檔案（約 700 KiB），驗證分段串流與背景計算結果一致
+        var bigBytes = Data(count: 700 * 1024)
+        bigBytes.withUnsafeMutableBytes { rawBuffer in
+            guard let ptr = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<rawBuffer.count {
+                ptr[i] = UInt8((i * 31 + 7) & 0xFF)
+            }
+        }
+
+        let bigURL = tempDir.appendingPathComponent("big-sample.bin")
+        try bigBytes.write(to: bigURL, options: [.atomic])
+
+        let expectedSHA = SyncPayload.sha256Hex(for: bigBytes)
+        let streamedDigest = try await Task.detached {
+            XCTAssertFalse(Thread.isMainThread)
+            return try SyncPayloadBuilder.computeSHA256AndByteCount(forFileAt: bigURL, chunkSize: 16 * 1024)
+        }.value
+
+        XCTAssertEqual(streamedDigest.sha256, expectedSHA)
+        XCTAssertEqual(streamedDigest.byteCount, bigBytes.count)
+    }
+
+    func testCoordinatorSendSelectionsMixesVariantsAndReportsMissingFilesWithoutFallback() async throws {
+        let orig1 = TestFixtures.makeImageData(width: 240, height: 180, color: .red)
+        let orig2 = TestFixtures.makeImageData(width: 240, height: 180, color: .green)
+        let proc1 = TestFixtures.makeImageData(width: 320, height: 240, color: .yellow)
+        let added = try libraryStore.add(imageDataList: [orig1, orig2])
+        let proc1Name = try storage.saveProcessed(
+            data: proc1, photoID: added[0].id, fingerprint: "fp-coord-1", fileExtension: "jpg"
+        )
+
+        let fakeNearby = FakeSyncTransport(kind: .nearby)
+        let coordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            transport: fakeNearby,
+            deviceNameProvider: { "iPhone" }
+        )
+        let peer = SyncPeer(id: "ipad-1", displayName: "iPad")
+
+        let selections = [
+            SyncPhotoSelection(
+                photoID: added[0].id,
+                variant: .processed,
+                filename: proc1Name,
+                expectedSHA256: SyncPayload.sha256Hex(for: proc1)
+            ),
+            SyncPhotoSelection(
+                photoID: added[1].id,
+                variant: .original,
+                filename: added[1].originalFilename,
+                expectedSHA256: SyncPayload.sha256Hex(for: orig2)
+            )
+        ]
+
+        let outcome = await coordinator.send(selections: selections, via: .nearby, to: .nearbyPeer(peer))
+        guard case .confirmedByPeer(_, let count, _) = outcome else {
+            return XCTFail("Expected confirmedByPeer, got \(outcome)")
+        }
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(fakeNearby.sentBatches.count, 1)
+        XCTAssertEqual(fakeNearby.sentBatches[0].payload.items.map(\.variant), [.processed, .original])
+
+        // 刪除修圖檔後再送：只傳有效第 2 張，第 1 張回報缺檔失敗，絕不回退成原相
+        try FileManager.default.removeItem(at: storage.processedURL(for: proc1Name))
+        let partialOutcome = await coordinator.send(selections: selections, via: .nearby, to: .nearbyPeer(peer))
+        guard case .failed(_, let retryable, let succeeded) = partialOutcome else {
+            return XCTFail("Expected partial .failed, got \(partialOutcome)")
+        }
+        XCTAssertEqual(succeeded, [added[1].id])
+        XCTAssertEqual(retryable.map(\.photoID), [added[0].id])
+        XCTAssertEqual(fakeNearby.sentBatches.count, 2)
+        XCTAssertEqual(fakeNearby.sentBatches[1].payload.items.map(\.photoID), [added[1].id])
+    }
 }

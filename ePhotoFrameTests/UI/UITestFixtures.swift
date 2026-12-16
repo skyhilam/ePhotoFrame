@@ -12,7 +12,7 @@ extension XCTestCase {
 
 extension TestFixtures {
     @MainActor
-    static func localPlan(for library: LibraryStore) -> SendPlan {
+    static func localPlan(for library: LibraryStore, resumeImmediately: Bool = false) -> SendPlan {
         let keys = InMemoryAPIKeyStore()
         let routes = InMemoryGeminiEndpointStore()
         let enhancer = EnhancementCoordinator(
@@ -20,7 +20,10 @@ extension TestFixtures {
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
             client: GeminiImageClient(session: MockURLProtocol.makeSession())
         )
-        return SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes)
+        return SendPlan(
+            library: library, enhancer: enhancer, keys: keys, routes: routes,
+            resumeImmediately: resumeImmediately
+        )
     }
 
     static func receivedPhoto(source: SyncTransportKind = .nearby) -> SyncReceivedPhoto {

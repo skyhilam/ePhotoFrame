@@ -2,8 +2,12 @@ import SwiftUI
 
 struct SendView: View {
     let session: FrameSync
-    @State var plan: SendPlan
-    @State private var delivery = Delivery()
+    let plan: SendPlan
+    private var delivery: Delivery { plan.delivery }
+    @State private var checkedFiles = false
+    @State private var changingFiles = false
+    @State private var confirmingAbandon = false
+    @State private var confirmingRemoval = false
     @State private var editingKey = false
     @Environment(\.dismiss) private var dismiss
 
@@ -11,7 +15,9 @@ struct SendView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: Theme.Space.lg) {
+                    if plan.offersExistingEdits && plan.step == .destination { existingEditsButton }
                     content
+                    if plan.offersExistingEdits && plan.step != .destination { existingEditsButton }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 520)
@@ -22,7 +28,8 @@ struct SendView: View {
             .scrollBounceBehavior(.basedOnSize)
             .defaultScrollAnchor(.center, for: .alignment)
             .background(GalleryBackground())
-            .navigationTitle("傳送 \(delivery.total > 0 ? delivery.total : plan.photos.count) 張相片")
+            .navigationTitle(delivery.pendingRecord != nil || plan.step == .unreadable
+                             ? "附近傳送" : "傳送 \(delivery.total > 0 ? delivery.total : plan.photos.count) 張相片")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if plan.step != .sending {
@@ -33,14 +40,28 @@ struct SendView: View {
                 }
             }
         }
-        .interactiveDismissDisabled(plan.step == .sending || plan.step == .processing)
-        .onChange(of: plan.step) { _, _ in editingKey = false }
+        .disabled(changingFiles)
+        .interactiveDismissDisabled(plan.step == .sending || plan.step == .processing || changingFiles)
+        .onChange(of: plan.step) { _, newStep in
+            editingKey = false
+            if newStep != .destination { checkedFiles = false }
+            if newStep == .review || newStep == .pending { session.sync.stopNearbyBrowsing() }
+        }
         .task(id: plan.step) { [step = plan.step] in
             guard !Task.isCancelled else { return }
             switch step {
             case .checking: await plan.check()
             case .processing: await plan.process()
             case .destination:
+                if delivery.pendingRecord != nil {
+                    await delivery.validatePendingItems(session: session)
+                    guard !Task.isCancelled, plan.step == .destination else { return }
+                    guard delivery.error == nil, !delivery.validRemaining.isEmpty else {
+                        plan.showResult()
+                        return
+                    }
+                    checkedFiles = true
+                }
                 session.sync.startNearbyBrowsing()
                 await session.sync.refreshAvailability()
             case .sending:
@@ -59,6 +80,21 @@ struct SendView: View {
 
     @ViewBuilder private var content: some View {
         switch plan.step {
+        case .pending:
+            if let record = delivery.pendingRecord { pendingCard(record) }
+        case .unreadable:
+            VStack(spacing: Theme.Space.md) {
+                heading("無法續傳", symbol: "exclamationmark.triangle")
+                Text("續傳紀錄已損壞或無法讀取，無法得知對方已收到哪些相片。原相和修圖仍會保留。")
+                if !plan.photos.isEmpty {
+                    Button("重新選擇傳送版本") { plan.restartAfterReadError() }
+                        .buttonStyle(GoldButtonStyle())
+                } else {
+                    Text("請返回編輯器加入相片。")
+                }
+            }
+            .padding(Theme.Space.gutter)
+            .galleryPanel()
         case .checking:
             progress("正在本機檢查相片", done: plan.checked, total: plan.photos.count)
             Text("未有上傳相片。").foregroundStyle(Theme.Text.secondary)
@@ -147,11 +183,142 @@ struct SendView: View {
         case .review:
             ComparisonView(plan: plan)
         case .destination:
-            DestinationView(session: session, plan: plan, delivery: delivery)
+            if delivery.pendingRecord != nil && !checkedFiles {
+                ProgressView("正在核對本機檔案…")
+            } else {
+                DestinationView(session: session, plan: plan, delivery: delivery)
+            }
         case .sending:
             sending
         case .result:
-            result
+            if let record = delivery.pendingRecord {
+                pendingCard(record)
+            } else {
+                result
+            }
+        }
+    }
+
+    private var existingEditsButton: some View {
+        Button {
+            plan.useExistingEdits()
+        } label: {
+            VStack(spacing: Theme.Space.xs) {
+                Label("使用已有修圖（\(plan.existingEdits.count) 張）", systemImage: "photo.on.rectangle")
+                    .font(Theme.Typography.action)
+                Text("這些修圖可能來自早前的設定。你可逐張比較，不會重新修圖。")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Text.secondary)
+            }
+            .padding(Theme.Space.md)
+            .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+            .galleryPanel()
+            .contentShape(Rectangle())
+        }
+    }
+
+    private func pendingCard(_ record: PendingSendRecord) -> some View {
+        let count = record.remainingCount
+        let edited = record.unconfirmedItems.filter { $0.variant == .processed }.count
+        return VStack(spacing: Theme.Space.gutter) {
+            VStack(spacing: Theme.Space.sm) {
+                Label(count == 0 ? "相片已送達" : "未完成的附近傳送",
+                      systemImage: count == 0 ? "checkmark.circle" : "pause.circle")
+                    .font(Theme.Typography.title)
+                    .accessibilityAddTraits(.isHeader)
+                Text("對方已確認 \(record.confirmedCount) 張 · 尚餘 \(count) 張")
+                    .font(Theme.Typography.action.monospacedDigit())
+                if count > 0 {
+                    Text("原相 \(count - edited) 張 · 修圖 \(edited) 張")
+                        .font(Theme.Typography.label.monospacedDigit())
+                        .foregroundStyle(Theme.Text.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            if record.isAllConfirmed {
+                Text("未能清除續傳紀錄。請檢查裝置的可用空間，關閉後再試。毋須重傳相片。")
+            } else if let error = delivery.error, !delivery.invalidReasons.values.contains(error) {
+                Label(error, systemImage: "exclamationmark.triangle").font(.subheadline)
+            }
+            if plan.step == .result && !record.invalidItems.isEmpty {
+                invalidFiles(record)
+            }
+            if count > 0 {
+                let ready = plan.step == .pending ? count : record.validUnconfirmedItems.count
+                if ready > 0 {
+                    Text("請重新選擇附近裝置。對方接受後，才會傳送未確認的相片。")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.Text.secondary)
+                    Button("繼續傳送 \(ready) 張", systemImage: "paperplane") { plan.continueNearby() }
+                        .buttonStyle(GoldButtonStyle())
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("重新核對檔案", systemImage: "arrow.clockwise") { plan.continueNearby() }
+                        .buttonStyle(GoldButtonStyle())
+                }
+                Button(role: .destructive) {
+                    confirmingAbandon = true
+                } label: {
+                    Text("放棄未完成的傳送").frame(minHeight: Theme.Space.tap)
+                }
+                .alert("放棄未完成的傳送？", isPresented: $confirmingAbandon) {
+                    Button("放棄傳送", role: .destructive) {
+                        delivery.abandon(session: session)
+                        if delivery.error == nil { dismiss() }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("只會清除這批相片的續傳紀錄，原相和修圖都會保留。")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(Theme.Space.gutter)
+        .galleryPanel()
+    }
+
+    private func invalidFiles(_ record: PendingSendRecord) -> some View {
+        let invalid = record.invalidItems
+        let editable = invalid.filter { $0.variant == .processed }
+        return VStack(spacing: Theme.Space.sm) {
+            Divider()
+            Label("檔案遺失或已變更", systemImage: "exclamationmark.triangle")
+                .font(Theme.Typography.action)
+            ForEach(Array(record.items.enumerated()), id: \.element.id) { index, item in
+                if !item.confirmed && item.isInvalid {
+                    let reason = item.invalidReason == "找不到檔案" ? "遺失" : "已變更或無法讀取"
+                    Text("第 \(index + 1) 張 · \(item.variant == .processed ? "修圖" : "原相")\(reason)")
+                        .font(Theme.Typography.label)
+                }
+            }
+            if changingFiles {
+                ProgressView("正在核對原相…")
+            } else if !editable.isEmpty {
+                Button {
+                    changingFiles = true
+                    Task {
+                        defer { changingFiles = false }
+                        await delivery.useOriginals(for: editable.map(\.id), session: session)
+                    }
+                } label: {
+                    Text("這 \(editable.count) 張改用原相").frame(minHeight: Theme.Space.tap)
+                }
+            }
+            Button(role: .destructive) {
+                confirmingRemoval = true
+            } label: {
+                Text("從續傳移除（\(invalid.count) 張）").frame(minHeight: Theme.Space.tap)
+            }
+            .alert("從續傳移除這 \(invalid.count) 張？", isPresented: $confirmingRemoval) {
+                Button("從續傳移除", role: .destructive) {
+                    delivery.drop(photoIDs: invalid.map(\.id), session: session)
+                    if delivery.pendingRecord == nil && delivery.error == nil { dismiss() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只會移除上述項目的續傳紀錄，相庫內的原相和修圖都會保留。")
+            }
+            Divider()
         }
     }
 
@@ -272,6 +439,10 @@ struct SendView: View {
             } else {
                 ProgressView()
             }
+            if let record = delivery.pendingRecord {
+                Text("對方已確認 \(record.confirmedCount) 張 · 尚餘 \(record.remainingCount) 張")
+                    .font(Theme.Typography.label.monospacedDigit())
+            }
             Text(delivery.kind == .nearby ? "請在對方裝置接受邀請，並等候逐張確認。" : "正在準備檔案及等候 iCloud 確認上載。")
                 .foregroundStyle(Theme.Text.secondary)
         }
@@ -281,7 +452,9 @@ struct SendView: View {
         Group {
             if let error = delivery.error {
                 heading("尚有 \(delivery.remaining.count) 張未確認", symbol: "exclamationmark.triangle")
-                Text(error)
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .padding(Theme.Space.gutter)
+                    .galleryPanel()
                 if delivery.confirmed > 0 {
                     Text(delivery.kind == .nearby ? "對方已確認 \(delivery.confirmed) 張。" : "已上載 \(delivery.confirmed) 張到 iCloud。")
                 }
@@ -310,7 +483,7 @@ struct SendView: View {
                     heading("尚未確認傳送", symbol: "exclamationmark.triangle")
                 } else if delivery.kind == .nearby {
                     heading("已送達", symbol: "checkmark.circle")
-                    Text("「\(delivery.target)」已確認收到 \(delivery.confirmed) 張相片。")
+                    Text("對方已確認收到 \(delivery.confirmed) 張相片，尚餘 0 張。")
                 } else {
                     heading("已上載到 iCloud", symbol: "checkmark.icloud")
                     Text("共 \(delivery.confirmed) 張相片，iPad 連線後自動更新。")

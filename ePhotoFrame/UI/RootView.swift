@@ -8,9 +8,14 @@ struct RootView: View {
         case photo, room
         var id: String { rawValue }
     }
-    private enum Sheet: String, Identifiable {
-        case settings, send
-        var id: String { rawValue }
+    private enum Sheet: Identifiable {
+        case settings, send(SendPlan)
+        var id: String {
+            switch self {
+            case .settings: "settings"
+            case .send: "send"
+            }
+        }
     }
 
     private struct PreviewRequest: Equatable {
@@ -25,6 +30,7 @@ struct RootView: View {
     @AppStorage("nearbyVisible") private var visible = UIDevice.current.userInterfaceIdiom == .pad
     @State private var session: FrameSync?
     @State private var sheet: Sheet?
+    @State private var resumeTitle: String?
     private let keys = KeychainAPIKeyStore()
     private let routes = KeychainGeminiEndpointStore()
     @Environment(\.horizontalSizeClass) private var widthClass
@@ -70,7 +76,9 @@ struct RootView: View {
                     addPhotos: { showingPicker = true },
                     showPhoto: { presentation = .photo },
                     showRoom: { presentation = .room },
-                    send: { sheet = .send }
+                    send: { openSend(session) },
+                    resumeTitle: resumeTitle,
+                    resume: { openSend(session, resume: true) }
                 )
             } else {
                 FrameView(sync: session.sync, onEdit: { mode = .editor }) { header }
@@ -89,6 +97,7 @@ struct RootView: View {
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
+            if sheet == nil { refreshPending(session) }
             await session.sync.startReceiving(for: .iCloudDrive)
         }
         .onChange(of: visible, initial: true) { _, enabled in session.setVisibility(enabled) }
@@ -96,13 +105,13 @@ struct RootView: View {
             session.sync.attachSlideshowController(mode == .frame ? player : nil)
         }
         .receivePanel(session, enabled: sheet == nil && presentation == nil && !showingPicker)
-        .sheet(item: $sheet) { item in
+        .sheet(item: $sheet, onDismiss: { refreshPending(session) }) { item in
             Group {
                 switch item {
                 case .settings:
                     SettingsView(session: session, keys: keys, routes: routes, visible: $visible)
-                case .send:
-                    SendView(session: session, plan: SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes))
+                case .send(let plan):
+                    SendView(session: session, plan: plan)
                 }
             }
             .receivePanel(session)
@@ -159,6 +168,24 @@ struct RootView: View {
             }
             .receivePanel(session)
         }
+    }
+
+    private func refreshPending(_ session: FrameSync) {
+        // Only opening the sheet should quarantine an unreadable record.
+        if case .unreadable = session.pendingSendStore.inspectCleanupProtection() {
+            resumeTitle = "無法讀取續傳紀錄"
+        } else if case .pending(let record) = SendPlan.loadPending(from: session.pendingSendStore) {
+            resumeTitle = record.isAllConfirmed ? "未能清除續傳紀錄" : "繼續傳送 \(record.remainingCount) 張"
+        } else {
+            resumeTitle = nil
+        }
+    }
+
+    private func openSend(_ session: FrameSync, resume: Bool = false) {
+        sheet = .send(SendPlan(
+            library: library, enhancer: enhancer, keys: keys, routes: routes,
+            pending: SendPlan.loadPending(from: session.pendingSendStore), resumeImmediately: resume
+        ))
     }
 
     private var header: some View {

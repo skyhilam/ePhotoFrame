@@ -118,6 +118,7 @@ public enum SyncTransportSendOutcome: Equatable, Sendable {
 public enum SyncTransportEvent: Equatable, Sendable {
     case availabilityChanged(SyncAvailability)
     case progress(SyncProgress)
+    case photoConfirmed(transferID: UUID, photoID: UUID, sha256: String)
     case iCloudUploadConfirmed(photoCount: Int, uploadedAt: Date)
     case receiveError(String)
     case peersUpdated([SyncPeer])

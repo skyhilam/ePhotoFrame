@@ -29,6 +29,50 @@ final class SendPlanTests: XCTestCase {
         SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes)
     }
 
+    func testReopeningPendingSendSkipsChecksAndKeyEvenWithNewPhotos() async throws {
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
+        let store = PendingSendStore(storage: library.storage)
+        let record = try store.create(items: [
+            PendingSendItem(photoID: photo.id, variant: .original, originalFilename: photo.originalFilename,
+                            originalSHA256: SyncPayload.sha256Hex(for: data), byteCount: data.count)
+        ])
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 48, height: 48)])
+        let detector = StubPersonDetector(containsPerson: false)
+        let noKey = UnexpectedKeyStore()
+        let noRoutes = UnexpectedEndpointStore()
+        let coordinator = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: noKey, routeStore: noRoutes,
+            planner: EnhancementPlanner(personDetector: detector),
+            client: GeminiImageClient(session: MockURLProtocol.makeSession())
+        )
+        let plan = SendPlan(library: library, enhancer: coordinator, keys: noKey, routes: noRoutes)
+        XCTAssertNotEqual(plan.step, .checking)
+        await plan.check()
+        plan.consent()
+        await plan.process()
+        plan.useOriginals()
+        XCTAssertNotEqual(plan.step, .destination)
+        XCTAssertEqual(plan.checked, 0)
+        XCTAssertTrue(plan.uploads.isEmpty)
+        XCTAssertEqual(detector.callCount, 0)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        guard case .pending(let saved) = store.load() else { return XCTFail("Missing batch") }
+        XCTAssertEqual(saved.batchID, record.batchID)
+        XCTAssertEqual(saved.unconfirmedItems.map(\.photoID), [photo.id])
+    }
+
+    func testUnreadablePendingSendNeverStartsNewChecksSilently() async throws {
+        let store = PendingSendStore(storage: library.storage)
+        try Data("damaged".utf8).write(to: store.fileURL)
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.checked, 0)
+        XCTAssertNotEqual(plan.step, .checking)
+        XCTAssertNotEqual(plan.step, .consent)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
     private func mockSuccess() throws {
         let image = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
         let response = try JSONSerialization.data(withJSONObject: [
@@ -574,6 +618,20 @@ final class SendPlanTests: XCTestCase {
         midProcessPlan.useOriginals()
         XCTAssertEqual(midProcessPlan.step, .destination)
     }
+}
+
+private struct UnexpectedKeyStore: APIKeyStore {
+    func loadAPIKey() throws -> String? { XCTFail("Unexpected key lookup"); return nil }
+    func saveAPIKey(_ key: String) throws { XCTFail("Unexpected key write") }
+    func deleteAPIKey() throws { XCTFail("Unexpected key deletion") }
+}
+
+private struct UnexpectedEndpointStore: GeminiEndpointStore {
+    func loadRoute() throws -> GeminiRoute { XCTFail("Unexpected route lookup"); return .direct }
+    func loadSavedCustomBase() throws -> URL? { XCTFail("Unexpected custom base lookup"); return nil }
+    func saveCustom(_ url: URL) throws { XCTFail("Unexpected route write") }
+    func selectDirect() throws { XCTFail("Unexpected route write") }
+    func deleteCustom() throws { XCTFail("Unexpected route deletion") }
 }
 
 private struct EditingClient: ImageEnhancingClient {

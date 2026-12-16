@@ -9,12 +9,22 @@ struct ComparisonView: View {
     var body: some View {
         let photos = plan.reviewPhotos
         let index = plan.reviewIndex
-        let photo = photos[index]
-        let last = index == photos.count - 1
-        VStack(spacing: Theme.Space.gutter) {
-            Text("比較修圖 · \(index + 1) / \(photos.count)")
+        if photos.indices.contains(index) {
+            comparisonPage(photos[index], index: index, total: photos.count)
+        }
+    }
+
+    private func comparisonPage(_ photo: Photo, index: Int, total: Int) -> some View {
+        let last = index == total - 1
+        return VStack(spacing: Theme.Space.gutter) {
+            Text("比較修圖 · \(index + 1) / \(total)")
                 .font(Theme.Typography.title.monospacedDigit())
                 .accessibilityAddTraits(.isHeader)
+            if plan.usingExistingEdits {
+                Text("這些修圖可能來自早前的設定。")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Text.secondary)
+            }
             if let preview, preview.photo.id == photo.id {
                 if let original = preview.original, let processed = preview.processed {
                     comparison(original, processed)
@@ -30,12 +40,16 @@ struct ComparisonView: View {
                         }
                     }
                 } else {
-                    Label("未能顯示比較預覽，這張會用原相。", systemImage: "exclamationmark.triangle")
+                    Label("未能顯示比較預覽。請確認本機檔案，或選擇原相繼續。", systemImage: "exclamationmark.triangle")
                 }
+                let available = preview.original != nil && preview.processed != nil
                 Button {
-                    if last { plan.chooseDestination() } else { plan.reviewIndex += 1 }
+                    guard plan.reviewIndex == index else { return }
+                    if !available { plan.originals.insert(photo.id) }
+                    if last { plan.chooseDestination() } else { plan.reviewIndex = index + 1 }
                 } label: {
-                    Label(last ? "確認並選擇目的地" : "下一張", systemImage: last ? "checkmark" : "arrow.right")
+                    let next = last ? "確認並選擇目的地" : "下一張"
+                    Label(available ? next : "這張改用原相並繼續", systemImage: last ? "checkmark" : "arrow.right")
                 }
                 .buttonStyle(GoldButtonStyle())
                 .keyboardShortcut(.rightArrow, modifiers: .command)
@@ -44,7 +58,7 @@ struct ComparisonView: View {
                     .frame(minHeight: 160)
             }
             if index > 0 {
-                Button("上一張", systemImage: "arrow.left") { plan.reviewIndex -= 1 }
+                Button("上一張", systemImage: "arrow.left") { plan.reviewIndex = index - 1 }
                     .frame(minHeight: Theme.Space.tap)
                     .keyboardShortcut(.leftArrow, modifiers: .command)
             }
@@ -53,7 +67,6 @@ struct ComparisonView: View {
             split = 0.5
             let result = await EditorPreview.load(photo, masterEnabled: false, storage: library.storage)
             guard !Task.isCancelled else { return }
-            if result.original == nil || result.processed == nil { plan.originals.insert(photo.id) }
             preview = result
         }
     }
