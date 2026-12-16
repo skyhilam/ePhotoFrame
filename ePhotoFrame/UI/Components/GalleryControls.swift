@@ -13,9 +13,10 @@ struct GallerySegment: View {
                 if let symbol {
                     Label(title, systemImage: symbol).fixedSize()
                     if let compactTitle {
-                        Label(compactTitle, systemImage: symbol).fixedSize()
+                        Text(compactTitle).multilineTextAlignment(.center)
+                    } else {
+                        Image(systemName: symbol)
                     }
-                    Image(systemName: symbol)
                 } else {
                     Text(title).multilineTextAlignment(.center)
                 }
@@ -23,7 +24,7 @@ struct GallerySegment: View {
             .font(Theme.Typography.label)
             .foregroundStyle(selected ? Theme.Text.primary : Theme.Text.secondary)
             .padding(.horizontal, Theme.Space.xs)
-            .frame(maxWidth: .infinity, minHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: Theme.Space.tap - 2 * Theme.Space.xs)
             .background(
                 selected ? Theme.Surface.selected : .clear,
                 in: RoundedRectangle(cornerRadius: symbol == nil ? 10 : 22)
@@ -38,12 +39,16 @@ struct GallerySegment: View {
 }
 
 struct GallerySegments<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     var rounded = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: rounded ? 26 : Theme.Radius.element)
-        HStack(spacing: 0, content: content)
+        let layout = typeSize.isAccessibilitySize && !rounded
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
+        layout(content)
             .padding(.horizontal, Theme.Space.xs)
             .background(Theme.Surface.inset, in: shape)
             .overlay { shape.strokeBorder(Theme.Surface.border) }

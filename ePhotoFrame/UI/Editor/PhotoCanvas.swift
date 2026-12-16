@@ -29,8 +29,14 @@ struct PhotoCanvas: View {
     private var index: Int { (library.selectedIndex ?? 0) + 1 }
     private var total: Int { library.photos.count }
     private var hasPair: Bool { preview?.original != nil && preview?.processed != nil }
-    private var canEnhance: Bool {
-        library.aiSettings.masterEnabled && library.selectedPhoto?.options.hasAnyEnabled == true
+    private var comparisonHint: String {
+        if let preview, preview.photo.processedFilename != nil {
+            return "無法讀取修圖。\(preview.redo)"
+        }
+        if preview?.canRequestEdit == true {
+            return "在「AI 修圖」按「開始修圖」。完成後即可左右拖動分隔線，比較原相和修圖。"
+        }
+        return "請在「相片」開啟 AI 修圖，選擇效果並按「開始修圖」。完成後即可比較。"
     }
 
     @State private var showingStatus = false
@@ -72,14 +78,10 @@ struct PhotoCanvas: View {
         .onChange(of: hasPair) { _, available in
             if !available { comparing = false }
         }
-        .alert(canEnhance ? "未修圖，傳送時處理" : "將直接傳送原相", isPresented: $showHint) {
+        .alert("暫時無法比較", isPresented: $showHint) {
             Button("知道了", role: .cancel) {}
         } message: {
-            Text(
-                canEnhance
-                    ? "你同意後，才會按設定中選擇的路線傳送相片與 API Key。修圖完成後即可比較。"
-                    : "開啟 AI 自動修圖後，可在傳送時選擇修圖或直接傳原相。"
-            )
+            Text(comparisonHint)
         }
     }
 
@@ -150,6 +152,8 @@ struct PhotoCanvas: View {
         if comparing { lines.append("左邊是原相，右邊是修圖。") }
         if preview.result == .stale {
             lines.append("修圖與目前設定不符。\(preview.redo)")
+        } else if preview.processed == nil {
+            lines.append(comparisonHint)
         }
         return lines.joined(separator: "\n")
     }
@@ -161,7 +165,8 @@ struct PhotoCanvas: View {
                     Button {
                         showingStatus = true
                     } label: {
-                        Label(badge(preview), systemImage: preview.result.symbol)
+                        let version = !holding && preview.matchesSettings ? "修圖" : "原相"
+                        Label(typeSize.isAccessibilitySize ? version : badge(preview), systemImage: preview.result.symbol)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(preview.result.tint)
                             .lineLimit(2)
@@ -171,6 +176,7 @@ struct PhotoCanvas: View {
                             .frame(minHeight: Theme.Space.tap)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(badge(preview))
                     .accessibilityHint("查看修圖詳情")
                     .alert(preview.result.title, isPresented: $showingStatus) {
                         Button("知道了", role: .cancel) {}
@@ -184,6 +190,7 @@ struct PhotoCanvas: View {
                     symbol: fullScreen ? "xmark" : "viewfinder",
                     action: toggleFullScreen
                 )
+                .accessibilityHint(fullScreen ? "返回相片頁" : "放大查看相片及比較修圖")
                 .keyboardShortcut(fullScreen ? .cancelAction : KeyboardShortcut("f", modifiers: [.control, .command]))
             }
             Spacer()
@@ -211,13 +218,14 @@ struct PhotoCanvas: View {
                     }
                     .font(.footnote.weight(.medium))
                     .padding(.horizontal, Theme.Space.md)
-                    .frame(minHeight: wide ? 40 : 34)
+                    .frame(minWidth: Theme.Space.tap, minHeight: wide ? 40 : 34)
                     .photoGlass()
                     .frame(minHeight: Theme.Space.tap)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(comparing ? "結束比較" : "比較原相")
+                .accessibilityHint(comparing ? "返回相片預覽" : hasPair ? "左邊是原相，右邊是修圖" : "查看如何修圖及比較")
                 .disabled(preview?.original == nil)
                 .keyboardShortcut("b", modifiers: .command)
                 Group {

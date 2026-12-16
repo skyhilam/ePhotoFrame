@@ -5,10 +5,14 @@ struct EditorView: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    static let importNote = "相片只會存到本機，不會自動修圖或傳送。"
+
     let preview: EditorPreview?
+    let enhancing: Bool
     let addPhotos: () -> Void
     let showPhoto: () -> Void
     let showRoom: () -> Void
+    let enhance: (EnhanceSession.Scope) -> Void
     let send: () -> Void
     let resumeTitle: String?
     let resume: () -> Void
@@ -17,6 +21,7 @@ struct EditorView: View {
         GeometryReader { geometry in
             let wide = (widthClass == .regular || geometry.size.height < 440)
                 && geometry.size.width >= 720 && !typeSize.isAccessibilitySize
+            let inlineActions = typeSize > .large || geometry.size.height < 440
             let margin = wide ? Theme.Space.xl : Theme.Space.gutter
             let width = max(0, min(Theme.Space.maxWidth, geometry.size.width - 2 * margin))
             if let photo = library.selectedPhoto {
@@ -26,7 +31,7 @@ struct EditorView: View {
                         HStack(alignment: .top, spacing: Theme.Space.xl) {
                             gallery(width: width - sidebar - Theme.Space.xl, wide: true)
                             VStack(spacing: Theme.Space.gutter) {
-                                EnhancementCard(photo: photo, wide: true)
+                                EnhancementCard(photo: photo, wide: true, enhance: enhance)
                                 roomButton(wide: true)
                                 resumeButton
                                 sendButton
@@ -38,10 +43,10 @@ struct EditorView: View {
                     } else {
                         VStack(spacing: Theme.Space.md) {
                             gallery(width: width, wide: false)
-                            EnhancementCard(photo: photo, wide: false)
+                            EnhancementCard(photo: photo, wide: false, enhance: enhance)
                             privacyNote
-                            if typeSize.isAccessibilitySize {
-                                roomButton(wide: false)
+                            if inlineActions {
+                                roomButton(wide: true)
                                 resumeButton
                                 sendButton
                             }
@@ -54,11 +59,12 @@ struct EditorView: View {
                 .frame(maxWidth: width + 2 * margin)
                 .frame(maxWidth: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !wide && !typeSize.isAccessibilitySize {
+                    if !wide && !inlineActions {
                         VStack(spacing: Theme.Space.sm) {
                             resumeButton
                             HStack(spacing: Theme.Space.md) {
                                 roomButton(wide: false)
+                                    .frame(width: width < 340 ? 100 : 148)
                                 sendButton
                             }
                         }
@@ -87,8 +93,9 @@ struct EditorView: View {
                     RoomPreview(image: nil, empty: true)
                         .aspectRatio(2.0, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-                    Text("為相框加入相片").font(.title2.bold())
-                    Text("可一次選取多張相片，隨時調整修圖設定。")
+                    Text("加入相片").font(.title2.bold())
+                    Text(Self.importNote)
+                        .padding(.horizontal, Theme.Space.gutter)
                         .font(.subheadline)
                         .foregroundStyle(Theme.Text.secondary)
                     Label("選擇相片", systemImage: "plus")
@@ -105,7 +112,7 @@ struct EditorView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("選擇相片")
-            .accessibilityHint("可一次加入多張相片")
+            .accessibilityHint("可一次選取多張相片。\(Self.importNote)")
             privacyNote
         }
     }
@@ -116,25 +123,30 @@ struct EditorView: View {
                 .id(library.selectedPhotoID)
                 .aspectRatio(4 / 3, contentMode: .fit)
                 .shadow(color: Theme.Elevation.shadow, radius: Theme.Elevation.radius, y: 5)
-            ThumbnailStrip(width: width, wide: wide, addPhotos: addPhotos)
+            ThumbnailStrip(width: width, wide: wide, addPhotos: addPhotos, enhancing: enhancing)
+            Text(Self.importNote)
+                .font(Theme.Typography.detail)
+                .foregroundStyle(Theme.Text.secondary)
+                .multilineTextAlignment(.center)
         }
         .frame(width: width)
     }
 
     private var privacyNote: some View {
-        Label(
-            "原相保留於裝置。你同意後，才會按設定中選擇的路線傳送相片與 API Key。",
-            systemImage: "checkmark.shield"
-        )
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Label("AI 修圖：按「開始修圖」並確認後，相片才會上傳至 Gemini 或你確認的代理。", systemImage: "checkmark.shield")
+            Label("傳送：只把相片送到相框。", systemImage: "paperplane")
+        }
         .font(Theme.Typography.detail)
         .foregroundStyle(Theme.Text.secondary)
-        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder private var resumeButton: some View {
         if let resumeTitle {
             Button(resumeTitle, systemImage: "arrow.clockwise.circle", action: resume)
                 .buttonStyle(GoldButtonStyle())
+                .accessibilityHint("查看上次的傳送進度")
                 .keyboardShortcut(.return, modifiers: .command)
         }
     }
@@ -145,6 +157,7 @@ struct EditorView: View {
                 .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
                 .contentShape(Rectangle())
         }
+        .accessibilityHint("選擇要送到相框的相片版本和目的地")
         if resumeTitle == nil {
             button.buttonStyle(GoldButtonStyle())
                 .keyboardShortcut(.return, modifiers: .command)
@@ -162,27 +175,36 @@ struct EditorView: View {
             }
             .font(Theme.Typography.detail)
             .foregroundStyle(Theme.Text.secondary)
-            let room = RoomPreview(image: preview?.display)
+            let room = RoomPreview(image: preview?.display, empty: preview != nil && preview?.display == nil)
                 .aspectRatio(2.21, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: wide ? Theme.Radius.button : 10))
             Group {
                 if wide {
                     VStack(spacing: Theme.Space.md) {
-                        HStack {
+                        let layout = typeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(spacing: Theme.Space.xs))
+                            : AnyLayout(HStackLayout())
+                        layout {
                             title
-                            Spacer()
+                            if !typeSize.isAccessibilitySize { Spacer() }
                             detail
                         }
                         room
                     }
                 } else {
-                    HStack(spacing: Theme.Space.sm) {
-                        room.frame(maxWidth: 80)
-                        VStack(alignment: .leading, spacing: 2) {
-                            title
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: Theme.Space.sm) {
+                            room.frame(width: 60)
+                            VStack(alignment: .leading, spacing: 2) {
+                                title
+                                detail
+                            }
+                            .fixedSize()
+                        }
+                        VStack(spacing: Theme.Space.xs) {
+                            room.frame(width: 80)
                             detail
                         }
-                        .layoutPriority(1)
                     }
                 }
             }
@@ -191,6 +213,7 @@ struct EditorView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("客廳的 iPad，實景預覽")
+        .accessibilityHint("全螢幕預覽這張相片在相框中的效果")
         .disabled(preview?.display == nil)
     }
 }
@@ -201,6 +224,12 @@ private struct ThumbnailStrip: View {
     let width: CGFloat
     let wide: Bool
     let addPhotos: () -> Void
+    let enhancing: Bool
+
+    private var source: EditorThumbnail.Source {
+        if enhancing { return .suspended }
+        return library.aiSettings.masterEnabled ? .currentEdit : .original
+    }
 
     var body: some View {
         let gap: CGFloat = wide ? Theme.Space.gutter : 10
@@ -215,7 +244,7 @@ private struct ThumbnailStrip: View {
                         Button {
                             library.select(id: photo.id)
                         } label: {
-                            EditorThumbnail(photo: photo)
+                            EditorThumbnail(photo: photo, source: source)
                                 .frame(width: itemWidth, height: height)
                                 .clipShape(shape)
                                 .opacity(selected ? 1 : 0.78)
@@ -228,6 +257,7 @@ private struct ThumbnailStrip: View {
                         .buttonStyle(.plain)
                         .id(photo.id)
                         .accessibilityLabel("第 \(index + 1) 張相片")
+                        .accessibilityHint("在畫布查看這張相片")
                         .accessibilityValue(photo.isCustomized ? "已個別設定" : "")
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
@@ -244,6 +274,7 @@ private struct ThumbnailStrip: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("加入相片")
+                    .accessibilityHint(EditorView.importNote)
                 }
                 .padding(.vertical, Theme.Space.xs)
             }
