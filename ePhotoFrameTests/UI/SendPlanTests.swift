@@ -197,29 +197,30 @@ final class SendPlanTests: XCTestCase {
         XCTAssertFalse(locationPlan.issueRecommendsRetry)
         XCTAssertTrue((locationPlan.issueSuggestion ?? "").contains("支援地區"))
 
-        // 3. 代理 403：需更換或白名單化 Key；儲存新 Key 後清除舊類別並允許主按鈕重試
+        // 3. iOS 限制下更換 Key 後，須由使用者主動重試。
         MockURLProtocol.setHandler { request, _ in
             let url = try XCTUnwrap(request.url)
             let response = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)
-            return (try XCTUnwrap(response), Data(#"{"error":"Forbidden"}"#.utf8))
+            return (try XCTUnwrap(response), Data(#"{"error":{"details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#.utf8))
         }
-        let proxyPlan = makePlan()
-        await proxyPlan.check()
-        proxyPlan.consent()
-        await proxyPlan.process()
-        XCTAssertEqual(proxyPlan.step, .issue)
-        XCTAssertEqual(proxyPlan.issueCategory, .proxyForbidden)
-        XCTAssertTrue(proxyPlan.needsKey)
-        XCTAssertTrue((proxyPlan.issueSuggestion ?? "").contains(GeminiImageClient.proxyHost))
-        XCTAssertFalse(proxyPlan.issueRecommendsRetry)
+        let restrictedPlan = makePlan()
+        await restrictedPlan.check()
+        restrictedPlan.consent()
+        await restrictedPlan.process()
+        XCTAssertEqual(restrictedPlan.step, .issue)
+        XCTAssertEqual(restrictedPlan.issueCategory, .iosAppRestricted)
+        XCTAssertTrue(restrictedPlan.needsKey)
+        XCTAssertTrue((restrictedPlan.issueSuggestion ?? "").contains("Bundle ID"))
+        XCTAssertFalse(restrictedPlan.issueRecommendsRetry)
 
-        try keys.saveAPIKey("AIza-NEW-WHITELISTED")
-        proxyPlan.keySaved()
-        XCTAssertFalse(proxyPlan.needsKey)
-        XCTAssertNil(proxyPlan.issueCategory)
-        XCTAssertNil(proxyPlan.issueSuggestion)
-        XCTAssertTrue(proxyPlan.issueAllowsRetry)
-        XCTAssertTrue(proxyPlan.issueRecommendsRetry)
+        try keys.saveAPIKey("mock-replacement-key")
+        restrictedPlan.keySaved()
+        XCTAssertFalse(restrictedPlan.needsKey)
+        XCTAssertNil(restrictedPlan.issueCategory)
+        XCTAssertNil(restrictedPlan.issueSuggestion)
+        XCTAssertTrue(restrictedPlan.issueAllowsRetry)
+        XCTAssertTrue(restrictedPlan.issueRecommendsRetry)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
 
         // 4. 413 檔案過大與圖片格式錯誤：不建議重試，保留安全建議
         for (status, body, expectedCategory) in [
@@ -261,7 +262,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertFalse((serverPlan.issueSuggestion ?? "").contains("backend-secret"))
     }
 
-    func testHTTP400AndProxyIssuesOfferSpecificReasonsWithoutAutomaticRetry() async throws {
+    func testGoogleRejectionsOfferSpecificReasonsWithoutAutomaticRetry() async throws {
         struct ErrorCase {
             let status: Int
             let body: String
@@ -291,9 +292,9 @@ final class SendPlanTests: XCTestCase {
             ErrorCase(
                 status: 403,
                 body: #"{"error":"Forbidden"}"#,
-                expectedNeedsKey: true,
-                expectedCode: "GEM-PROXY-FORBIDDEN",
-                expectedSubstring: "白名單",
+                expectedNeedsKey: false,
+                expectedCode: "GEM-PERMISSION",
+                expectedSubstring: "拒絕存取",
                 forbidRetryText: true
             ),
             ErrorCase(

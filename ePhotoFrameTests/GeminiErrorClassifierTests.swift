@@ -42,6 +42,11 @@ final class GeminiErrorClassifierTests: XCTestCase {
         XCTAssertTrue(category.needsKeyChange)
     }
 
+    func testBareNumericCodeAndMessageAreRecognized() {
+        let body = #"{"code":400,"message":"User location is not supported for the API use."}"#
+        XCTAssertEqual(GeminiErrorClassifier.classify(statusCode: 400, data: Data(body.utf8)), .locationUnsupported)
+    }
+
     func testInteractionsStringCodes() {
         let cases: [(String, GeminiErrorCategory, String)] = [
             ("invalid_request", .invalidRequest, "GEM-REQUEST"),
@@ -99,13 +104,11 @@ final class GeminiErrorClassifierTests: XCTestCase {
         XCTAssertTrue(category.needsKeyChange)
     }
 
-    func testGooglePermissionDeniedAndProxyForbiddenAreDistinct() {
-        let proxyJSON = #"{"error":"Forbidden"}"#
-        let proxyCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(proxyJSON.utf8))
-        XCTAssertEqual(proxyCategory, .proxyForbidden)
-        XCTAssertEqual(proxyCategory.code, "GEM-PROXY-FORBIDDEN")
-        XCTAssertTrue(proxyCategory.needsKeyChange)
-        XCTAssertTrue(proxyCategory.localizedReason.contains("白名單"))
+    func testForbiddenWithoutDetailsDoesNotAssumeAKeyProblem() {
+        let forbidden = #"{"error":"Forbidden"}"#
+        let category = GeminiErrorClassifier.classify(statusCode: 403, data: Data(forbidden.utf8))
+        XCTAssertEqual(category, .permissionDenied)
+        XCTAssertFalse(category.needsKeyChange)
 
         let googleJSON = #"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#
         let googleCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(googleJSON.utf8))
@@ -159,6 +162,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
         let inputs: [Data] = [
             Data(),
             Data("<html>502 Bad Gateway</html>".utf8),
+            Data(#"{"error":{"code":400,"message":"private prompt and image data"}}"#.utf8),
             Data(#"{"error":{"code":400,"message":"Completely unexpected failure"}}"#.utf8)
         ]
 
@@ -197,10 +201,10 @@ final class GeminiErrorClassifierTests: XCTestCase {
         )
         XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: embeddedError), .invalidKey)
 
-        let proxyForbidden = try JSONSerialization.jsonObject(
+        let unstructuredError = try JSONSerialization.jsonObject(
             with: Data(#"{"error":"Forbidden"}"#.utf8)
         )
-        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden), .proxyForbidden)
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: unstructuredError), .unknown)
 
         let nullErrorModel = try JSONSerialization.jsonObject(
             with: Data(#"{"name":"models/gemini-nano-banana-3","error":null}"#.utf8)
