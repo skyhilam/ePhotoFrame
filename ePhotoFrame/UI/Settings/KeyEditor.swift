@@ -3,17 +3,18 @@ import SwiftUI
 struct KeyEditor: View {
     let store: any APIKeyStore
     let onSave: (() -> Void)?
-    @State private var check: KeyConnectionCheck?
+    let connection: RouteSettings?
+    private var check: KeyConnectionCheck? { connection?.check }
     @State private var draft = ""
     @State private var suffix: String?
     @State private var issue: String?
     @State private var confirmDelete = false
     @State private var deleted = false
 
-    init(store: any APIKeyStore, checker: (any GeminiModelChecking)? = nil, onSave: (() -> Void)? = nil) {
+    init(store: any APIKeyStore, connection: RouteSettings? = nil, onSave: (() -> Void)? = nil) {
         self.store = store
         self.onSave = onSave
-        _check = State(initialValue: checker.map { KeyConnectionCheck(store: store, checker: $0) })
+        self.connection = connection
     }
 
     var body: some View {
@@ -47,22 +48,16 @@ struct KeyEditor: View {
                 .buttonStyle(GoldButtonStyle())
                 .disabled(empty)
                 .opacity(empty ? 0.5 : 1)
-            if let check {
+            if let connection, suffix != nil {
                 Divider()
-                VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    Label("第三方代理", systemImage: "network")
-                        .font(Theme.Typography.label)
-                    Text(verbatim: GeminiImageClient.proxyHost)
-                        .font(Theme.Typography.label)
-                        .textSelection(.enabled)
-                    Text("Key 須列入代理白名單。每次同意修圖後，代理會將你的 Key 和相片轉交 Google。")
+                if let route = connection.checkRoute {
+                    connectionSection(connection, route: route)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if connection.route != nil {
+                    Text("請先確認上方的連線設定，再檢查連線。")
                         .font(.subheadline)
                         .foregroundStyle(Theme.Text.secondary)
-                    if suffix != nil {
-                        connectionSection(check)
-                    }
                 }
-                .fixedSize(horizontal: false, vertical: true)
             }
             Link(destination: URL(string: "https://aistudio.google.com/apikey")!) {
                 Label("前往 Google AI Studio 取得 Key", systemImage: "arrow.up.right.square")
@@ -87,15 +82,20 @@ struct KeyEditor: View {
         }
     }
 
-    private func connectionSection(_ check: KeyConnectionCheck) -> some View {
+    private func connectionSection(_ connection: RouteSettings, route: GeminiRoute) -> some View {
+        let copy = RouteCopy(route: route)
+        let check = connection.check
         let state = check.state
         let checking = state == .checking
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("檢查連線只會經代理將已儲存的 Key 轉交 Google 查詢模型資料，不傳送相片或提示詞，也不會生成圖片。")
+            Label(copy.destination, systemImage: "network")
+                .font(Theme.Typography.label)
+                .privacySensitive()
+            Text(copy.check)
                 .font(.subheadline)
                 .foregroundStyle(Theme.Text.secondary)
             Button {
-                Task { await check.run() }
+                Task { await connection.checkConnection(to: route) }
             } label: {
                 HStack(spacing: Theme.Space.sm) {
                     if checking {
@@ -111,7 +111,7 @@ struct KeyEditor: View {
             .buttonStyle(.bordered)
             .tint(Theme.Accent.gold)
             .disabled(checking)
-            .accessibilityHint("經第三方代理 \(GeminiImageClient.proxyHost) 將已儲存的 Key 轉交 Google，只查詢模型資料，不傳送相片。")
+            .accessibilityHint("\(copy.destination)。\(copy.check)")
             if state != .idle && !checking {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Label(state.title, systemImage: state == .success ? "checkmark.circle" : "exclamationmark.circle")

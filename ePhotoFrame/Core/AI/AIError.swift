@@ -3,6 +3,7 @@ import Foundation
 /// AI 修圖流程錯誤類型，提供香港繁體中文說明，且所有錯誤均可退回使用原相。
 public enum AIError: LocalizedError, Equatable, Sendable {
     case missingKey
+    case routeUnavailable
     case consentRequired
     case offline
     case unauthorized
@@ -22,8 +23,10 @@ public enum AIError: LocalizedError, Equatable, Sendable {
         switch self {
         case .missingKey:
             return "未設定 Gemini API Key，請先喺設定輸入，或者改為直接傳送原相。"
+        case .routeUnavailable:
+            return "無法讀取本機連線路線設定，請到設定重新選擇連線路線，或改為直接傳送原相。"
         case .consentRequired:
-            return "需要你明確同意經第三方代理（\(GeminiImageClient.proxyHost)）將相片與 API Key 轉交 Google Gemini，先至可以自動修圖。"
+            return "需你同意後才會將相片與 API Key 傳送至所選路線。"
         case .offline:
             return "目前離線或網絡連接中斷，未能執行 AI 修圖，你可以改為直接傳送原相。"
         case .unauthorized:
@@ -47,6 +50,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
         switch self {
         case .missingKey, .unauthorized:
             return "請到設定頁面輸入有效的 Gemini API Key，或選擇「直接用原相」。"
+        case .routeUnavailable:
+            return "請到設定重新選擇「直連 Google」或「自訂代理」，或選擇「直接用原相」。"
         case .consentRequired:
             return "請閱讀上傳私隱說明並點選同意，或關閉 AI 直接使用原相。"
         case .rejected(_, let category):

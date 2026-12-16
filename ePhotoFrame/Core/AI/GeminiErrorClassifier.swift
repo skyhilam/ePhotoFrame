@@ -1,6 +1,6 @@
 import Foundation
 
-/// Gemini 與代理回應的安全錯誤分類，僅輸出可信白名單說明與固定代號。
+/// Gemini 與自訂代理回應的安全錯誤分類，僅輸出受控預設說明與固定代號。
 public enum GeminiErrorCategory: Equatable, Sendable {
     public static let availableRegionsURL = URL(string: "https://ai.google.dev/gemini-api/docs/available-regions")!
 
@@ -86,7 +86,7 @@ public enum GeminiErrorCategory: Equatable, Sendable {
         case .iosAppRestricted:
             return "此 Gemini API Key 受 iOS 應用程式限制，目前的 Bundle ID 未獲授權，請檢查金鑰設定或更換 API Key。"
         case .proxyForbidden:
-            return "代理伺服器拒絕存取（API Key 未列入白名單），請檢查代理白名單設定或更換已授權的 API Key。"
+            return "自訂代理拒絕存取，請向代理管理者確認此 Key，或改回直連 Google。"
         case .permissionDenied:
             return "Google 拒絕存取此請求，請檢查 API Key 權限或專案服務是否已啟用，亦可改用原相。"
         case .billingOrPrecondition:
@@ -96,7 +96,7 @@ public enum GeminiErrorCategory: Equatable, Sendable {
         case .imageRejected:
             return "Gemini 無法處理這張相片的格式或內容，請更換其他相片或直接改用原相。"
         case .payloadTooLarge:
-            return "相片或請求檔案過大，超出代理伺服器傳輸上限，請改用較小的相片或直接傳送原相。"
+            return "相片或請求檔案過大，超出伺服器傳輸上限，請改用較小的相片或直接傳送原相。"
         case .invalidRequest:
             return "送往 Gemini 的請求參數不被接受，請檢查設定或 App 版本，亦可直接改用原相。"
         case .unknown:
@@ -113,7 +113,7 @@ public enum GeminiErrorCategory: Equatable, Sendable {
         case .iosAppRestricted:
             return "請到 Google Cloud 主控台確認 iOS Bundle ID 限制，或更換未受限的 API Key，亦可直接用原相。"
         case .proxyForbidden:
-            return "請確認你的 API Key 已加入代理伺服器（\(GeminiImageClient.proxyHost)）白名單，或更換另一組已授權的 Key，亦可直接用原相。"
+            return "請向自訂代理管理者確認此 Key，或在設定改回「直連 Google」，亦可直接用原相。"
         case .permissionDenied:
             return "請檢查 Google Cloud 專案的 API 權限與服務啟用狀態，或直接保留並傳送原相。"
         case .billingOrPrecondition:
@@ -136,7 +136,7 @@ public enum GeminiErrorCategory: Equatable, Sendable {
 ///
 /// 絕不依裝置時區、Locale 或語言封鎖請求，亦不把伺服器原文回傳給 UI。
 public enum GeminiErrorClassifier {
-    public static func classify(statusCode: Int, data: Data) -> GeminiErrorCategory {
+    public static func classify(statusCode: Int, data: Data, route: GeminiRoute) -> GeminiErrorCategory {
         if statusCode == 413 {
             return .payloadTooLarge
         }
@@ -144,7 +144,7 @@ public enum GeminiErrorClassifier {
         let jsonObject: Any? = data.isEmpty ? nil : (try? JSONSerialization.jsonObject(with: data, options: []))
 
         if statusCode == 403, isProxyForbidden(jsonObject: jsonObject) {
-            return .proxyForbidden
+            return route.isCustom ? .proxyForbidden : .permissionDenied
         }
 
         if let errorDict = extractErrorDictionary(from: jsonObject),
@@ -156,9 +156,9 @@ public enum GeminiErrorClassifier {
     }
 
     /// 僅在 JSON 明確帶有 `error` 結構時分類錯誤（用於 2xx 回應防衛，不誤判模型 metadata 欄位）。
-    static func classifyExplicitErrorPayload(jsonObject: Any) -> GeminiErrorCategory? {
+    static func classifyExplicitErrorPayload(jsonObject: Any, route: GeminiRoute) -> GeminiErrorCategory? {
         if isProxyForbidden(jsonObject: jsonObject) {
-            return .proxyForbidden
+            return route.isCustom ? .proxyForbidden : .permissionDenied
         }
 
         if let errorDict = extractExplicitErrorDictionary(from: jsonObject) {

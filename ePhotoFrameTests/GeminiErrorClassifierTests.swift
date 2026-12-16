@@ -20,7 +20,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
           }
         ]
         """
-        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: .direct)
         XCTAssertEqual(category, .invalidKey)
         XCTAssertEqual(category.code, "GEM-KEY-INVALID")
         XCTAssertTrue(category.needsKeyChange)
@@ -36,7 +36,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
           }
         }
         """
-        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: .direct)
         XCTAssertEqual(category, .invalidKey)
         XCTAssertEqual(category.code, "GEM-KEY-INVALID")
         XCTAssertTrue(category.needsKeyChange)
@@ -44,7 +44,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
 
     func testBareNumericCodeAndMessageAreRecognized() {
         let body = #"{"code":400,"message":"User location is not supported for the API use."}"#
-        XCTAssertEqual(GeminiErrorClassifier.classify(statusCode: 400, data: Data(body.utf8)), .locationUnsupported)
+        XCTAssertEqual(GeminiErrorClassifier.classify(statusCode: 400, data: Data(body.utf8), route: .direct), .locationUnsupported)
     }
 
     func testInteractionsStringCodes() {
@@ -58,7 +58,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
 
         for (stringCode, expectedCategory, expectedCode) in cases {
             let json = #"{"error":{"code":"\#(stringCode)","message":"Opaque error detail"}}"#
-            let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+            let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: .direct)
             XCTAssertEqual(category, expectedCategory, "Failed for string code \(stringCode)")
             XCTAssertEqual(category.code, expectedCode)
             XCTAssertFalse(category.needsKeyChange)
@@ -75,7 +75,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
           }
         }
         """
-        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: .direct)
         XCTAssertEqual(category, .locationUnsupported)
         XCTAssertEqual(category.code, "GEM-LOCATION")
         XCTAssertFalse(category.needsKeyChange)
@@ -98,53 +98,69 @@ final class GeminiErrorClassifierTests: XCTestCase {
           }
         }
         """
-        let category = GeminiErrorClassifier.classify(statusCode: 403, data: Data(json.utf8))
+        let category = GeminiErrorClassifier.classify(statusCode: 403, data: Data(json.utf8), route: .direct)
         XCTAssertEqual(category, .iosAppRestricted)
         XCTAssertEqual(category.code, "GEM-KEY-IOS")
         XCTAssertTrue(category.needsKeyChange)
     }
 
-    func testGooglePermissionDeniedAndProxyForbiddenAreDistinct() {
+    func testGooglePermissionDeniedAndProxyForbiddenAreDistinctByRoute() throws {
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+
         let proxyJSON = #"{"error":"Forbidden"}"#
-        let proxyCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(proxyJSON.utf8))
+        let proxyCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(proxyJSON.utf8), route: customRoute)
         XCTAssertEqual(proxyCategory, .proxyForbidden)
         XCTAssertEqual(proxyCategory.code, "GEM-PROXY-FORBIDDEN")
         XCTAssertTrue(proxyCategory.needsKeyChange)
-        XCTAssertTrue(proxyCategory.localizedReason.contains("白名單"))
+        XCTAssertTrue(proxyCategory.localizedReason.contains("自訂代理拒絕存取，請向代理管理者確認此 Key，或改回直連 Google"))
+        XCTAssertFalse(proxyCategory.localizedReason.contains("白名單"))
+        XCTAssertFalse(proxyCategory.recoverySuggestion.contains("白名單"))
+
+        // 直連時 403 {"error":"Forbidden"} 必須歸為 permissionDenied，且不可出現代理或白名單字眼
+        let directForbidden = GeminiErrorClassifier.classify(statusCode: 403, data: Data(proxyJSON.utf8), route: .direct)
+        XCTAssertEqual(directForbidden, .permissionDenied)
+        XCTAssertEqual(directForbidden.code, "GEM-PERMISSION")
+        XCTAssertFalse(directForbidden.needsKeyChange)
+        XCTAssertFalse(directForbidden.localizedReason.contains("代理"))
+        XCTAssertFalse(directForbidden.localizedReason.contains("白名單"))
+        XCTAssertFalse(directForbidden.recoverySuggestion.contains("代理"))
+        XCTAssertFalse(directForbidden.recoverySuggestion.contains("白名單"))
 
         let googleJSON = #"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#
-        let googleCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(googleJSON.utf8))
+        let googleCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(googleJSON.utf8), route: .direct)
         XCTAssertEqual(googleCategory, .permissionDenied)
         XCTAssertEqual(googleCategory.code, "GEM-PERMISSION")
         XCTAssertFalse(googleCategory.needsKeyChange)
 
         let serviceBlockedJSON = #"{"error":{"code":403,"message":"Blocked","status":"PERMISSION_DENIED","details":[{"reason":"API_KEY_SERVICE_BLOCKED"}]}}"#
         XCTAssertEqual(
-            GeminiErrorClassifier.classify(statusCode: 403, data: Data(serviceBlockedJSON.utf8)),
+            GeminiErrorClassifier.classify(statusCode: 403, data: Data(serviceBlockedJSON.utf8), route: .direct),
             .permissionDenied
         )
 
-        let empty403Category = GeminiErrorClassifier.classify(statusCode: 403, data: Data())
+        let empty403Category = GeminiErrorClassifier.classify(statusCode: 403, data: Data(), route: .direct)
         XCTAssertEqual(empty403Category, .permissionDenied)
     }
 
     func testBillingDisabledAndModelAndPayloadTooLargeAndImageMessages() {
         let billingJSON = #"{"error":{"code":400,"message":"Billing must be enabled","status":"FAILED_PRECONDITION","details":[{"reason":"BILLING_DISABLED"}]}}"#
-        let billingCategory = GeminiErrorClassifier.classify(statusCode: 400, data: Data(billingJSON.utf8))
+        let billingCategory = GeminiErrorClassifier.classify(statusCode: 400, data: Data(billingJSON.utf8), route: .direct)
         XCTAssertEqual(billingCategory, .billingOrPrecondition)
         XCTAssertEqual(billingCategory.code, "GEM-PRECONDITION")
         XCTAssertFalse(billingCategory.needsKeyChange)
 
-        let notFound404 = GeminiErrorClassifier.classify(statusCode: 404, data: Data())
+        let notFound404 = GeminiErrorClassifier.classify(statusCode: 404, data: Data(), route: .direct)
         XCTAssertEqual(notFound404, .modelUnavailable)
         XCTAssertEqual(notFound404.code, "GEM-MODEL")
         XCTAssertFalse(notFound404.needsKeyChange)
 
-        let payload413 = GeminiErrorClassifier.classify(statusCode: 413, data: Data("Payload Too Large".utf8))
+        let payload413 = GeminiErrorClassifier.classify(statusCode: 413, data: Data("Payload Too Large".utf8), route: .direct)
         XCTAssertEqual(payload413, .payloadTooLarge)
         XCTAssertEqual(payload413.code, "GEM-PAYLOAD-TOO-LARGE")
         XCTAssertFalse(payload413.needsKeyChange)
-        XCTAssertTrue(payload413.localizedReason.contains("過大"))
+        XCTAssertTrue(payload413.localizedReason.contains("超出伺服器傳輸上限"))
+        XCTAssertFalse(payload413.localizedReason.contains("代理"))
 
         let imageMessages = [
             "Unable to process input image.",
@@ -153,7 +169,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
         ]
         for msg in imageMessages {
             let json = #"{"error":{"code":400,"message":"\#(msg)","status":"INVALID_ARGUMENT"}}"#
-            let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+            let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: .direct)
             XCTAssertEqual(category, .imageRejected, "Failed for image message: \(msg)")
             XCTAssertEqual(category.code, "GEM-IMAGE")
             XCTAssertFalse(category.needsKeyChange)
@@ -169,7 +185,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
         ]
 
         for payload in inputs {
-            let category = GeminiErrorClassifier.classify(statusCode: 400, data: payload)
+            let category = GeminiErrorClassifier.classify(statusCode: 400, data: payload, route: .direct)
             XCTAssertEqual(category, .unknown)
             XCTAssertEqual(category.code, "GEM-UNKNOWN")
             XCTAssertFalse(category.needsKeyChange)
@@ -193,35 +209,94 @@ final class GeminiErrorClassifierTests: XCTestCase {
     }
 
     func testExplicitErrorPayloadIgnoresValidModelMetadataWithStatusField() throws {
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+
         let validModel = try JSONSerialization.jsonObject(
             with: Data(#"{"name":"models/gemini-nano-banana-3","status":"ACTIVE"}"#.utf8)
         )
-        XCTAssertNil(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: validModel))
+        XCTAssertNil(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: validModel, route: .direct))
 
         let embeddedError = try JSONSerialization.jsonObject(
             with: Data(#"{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#.utf8)
         )
-        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: embeddedError), .invalidKey)
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: embeddedError, route: .direct), .invalidKey)
 
         let proxyForbidden = try JSONSerialization.jsonObject(
             with: Data(#"{"error":"Forbidden"}"#.utf8)
         )
-        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden), .proxyForbidden)
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden, route: customRoute), .proxyForbidden)
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden, route: .direct), .permissionDenied)
 
         let nullErrorModel = try JSONSerialization.jsonObject(
             with: Data(#"{"name":"models/gemini-nano-banana-3","error":null}"#.utf8)
         )
-        XCTAssertNil(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: nullErrorModel))
+        XCTAssertNil(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: nullErrorModel, route: .direct))
     }
 
     func testUnknownParameterWithImageFieldTokenClassifiesAsInvalidRequest() {
         let json = #"{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"aspect_ratio\" at 'response_format': Cannot find field.","status":"INVALID_ARGUMENT"}}"#
-        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: .direct)
         XCTAssertEqual(category, .invalidRequest)
         XCTAssertEqual(category.code, "GEM-REQUEST")
         XCTAssertEqual(
             GeminiErrorCategory.availableRegionsURL.absoluteString,
             "https://ai.google.dev/gemini-api/docs/available-regions"
         )
+    }
+
+    func testAllErrorCopyNeverContainsURLHostOrWhitelistAssumptions() {
+        let categories: [GeminiErrorCategory] = [
+            .locationUnsupported, .invalidKey, .iosAppRestricted, .proxyForbidden,
+            .permissionDenied, .billingOrPrecondition, .modelUnavailable,
+            .imageRejected, .payloadTooLarge, .invalidRequest, .unknown
+        ]
+        let aiErrors: [AIError] = [
+            .missingKey, .routeUnavailable, .consentRequired, .offline,
+            .unauthorized, .rateLimited,
+            .server(status: 500, message: "https://proxy.example.invalid/raw"),
+            .invalidResponse, .noImage, .cancelled
+        ] + categories.map { .rejected(status: 400, category: $0) }
+
+        let forbiddenTokens = [
+            "http://", "https://", "://",
+            "generativelanguage.googleapis.com",
+            "proxy.example.invalid",
+            "白名單"
+        ]
+
+        let assertNoHostOrURL: (String, String) -> Void = { label, copy in
+            XCTAssertFalse(copy.isEmpty, "Empty copy for \(label)")
+            for token in forbiddenTokens {
+                XCTAssertFalse(copy.contains(token), "\(label) leaked \(token): \(copy)")
+            }
+            XCTAssertNil(
+                copy.range(of: #"[A-Za-z0-9-]+\.[A-Za-z]{2,}"#, options: .regularExpression),
+                "\(label) contained domain-like text: \(copy)"
+            )
+        }
+
+        for category in categories {
+            assertNoHostOrURL("category.localizedReason(\(category))", category.localizedReason)
+            assertNoHostOrURL("category.recoverySuggestion(\(category))", category.recoverySuggestion)
+        }
+
+        for error in aiErrors {
+            XCTAssertTrue(error.allowsOriginalFallback)
+            assertNoHostOrURL("error.description(\(error))", error.errorDescription ?? "")
+            assertNoHostOrURL("error.suggestion(\(error))", error.recoverySuggestion ?? "")
+        }
+
+        let checkFailures: [KeyConnectionCheck.Failure] = [
+            .missingKey, .keychain, .route, .offline, .invalidResponse,
+            .server(status: 429), .server(status: 500)
+        ] + categories.map { .rejected($0, status: 400) }
+        for failure in checkFailures {
+            assertNoHostOrURL("checkFailure.reason(\(failure))", failure.reason)
+            assertNoHostOrURL("checkFailure.detail(\(failure))", failure.detail)
+        }
+
+        XCTAssertTrue(AIError.consentRequired.localizedDescription.contains("需你同意後才會將相片與 API Key 傳送至所選路線"))
+        XCTAssertFalse(AIError.consentRequired.localizedDescription.contains("代理"))
     }
 }

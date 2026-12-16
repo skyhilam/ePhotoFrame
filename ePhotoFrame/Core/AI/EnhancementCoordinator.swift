@@ -18,7 +18,7 @@ public final class EnhancementCoordinator {
         let options: EnhancementOptions
         let originalFilename: String
         let masterEnabled: Bool
-        let consentGranted: Bool
+        let approvedRoute: GeminiRoute?
     }
 
     private struct InFlightEntry {
@@ -30,6 +30,7 @@ public final class EnhancementCoordinator {
 
     private let libraryStore: LibraryStore
     private let apiKeyStore: any APIKeyStore
+    private let routeStore: any GeminiEndpointStore
     private let planner: EnhancementPlanner
     private let client: any ImageEnhancingClient
     private let modelName: String
@@ -40,6 +41,7 @@ public final class EnhancementCoordinator {
     public init(
         libraryStore: LibraryStore,
         apiKeyStore: any APIKeyStore,
+        routeStore: any GeminiEndpointStore,
         planner: EnhancementPlanner = EnhancementPlanner(),
         client: any ImageEnhancingClient = GeminiImageClient(),
         modelName: String = GeminiImageClient.modelName,
@@ -47,6 +49,7 @@ public final class EnhancementCoordinator {
     ) {
         self.libraryStore = libraryStore
         self.apiKeyStore = apiKeyStore
+        self.routeStore = routeStore
         self.planner = planner
         self.client = client
         self.modelName = modelName
@@ -85,10 +88,11 @@ public final class EnhancementCoordinator {
     }
 
     /// 執行單張相片修圖；若已存在相同指紋的處理檔則直接重用，避免重複扣費。
+    /// - Parameter approvedRoute: 使用者明確確認的連線路線；傳入 `nil` 時只作本機檢查而不發送網絡請求。
     @discardableResult
     public func enhance(
         photoID: UUID,
-        consentGranted: Bool
+        approvedRoute: GeminiRoute?
     ) async throws -> EnhancementOutcome {
         guard let photo = libraryStore.photos.first(where: { $0.id == photoID }) else {
             throw LibraryStoreError.photoNotFound(photoID)
@@ -99,7 +103,7 @@ public final class EnhancementCoordinator {
             options: photo.options,
             originalFilename: photo.originalFilename,
             masterEnabled: masterEnabled,
-            consentGranted: consentGranted
+            approvedRoute: approvedRoute
         )
 
         if var existing = inFlightEntries[photoID] {
@@ -114,6 +118,7 @@ public final class EnhancementCoordinator {
         let originalData = try libraryStore.storage.loadOriginalData(filename: photo.originalFilename)
         let planner = self.planner
         let apiKeyStore = self.apiKeyStore
+        let routeStore = self.routeStore
         let client = self.client
         let storage = libraryStore.storage
         let modelName = self.modelName
@@ -151,7 +156,18 @@ public final class EnhancementCoordinator {
                 return .reusedCached(processedFilename: existingFilename, fingerprint: fingerprint)
             }
 
-            guard consentGranted else {
+            guard let approvedRoute else {
+                throw AIError.consentRequired
+            }
+
+            let currentRoute: GeminiRoute
+            do {
+                currentRoute = try routeStore.loadRoute()
+            } catch {
+                throw AIError.routeUnavailable
+            }
+
+            guard currentRoute == approvedRoute else {
                 throw AIError.consentRequired
             }
 
@@ -175,7 +191,8 @@ public final class EnhancementCoordinator {
                 mimeType: plan.mimeType,
                 prompt: prompt,
                 expandToFourByThree: plan.effectiveOptions.expand,
-                apiKey: validKey
+                apiKey: validKey,
+                route: currentRoute
             )
 
             try Task.checkCancellation()

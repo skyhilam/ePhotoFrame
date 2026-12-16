@@ -6,11 +6,21 @@ struct SettingsView: View {
     @Binding var visible: Bool
     @Environment(\.dismiss) private var dismiss
 
+    @State private var connection: RouteSettings
+
+    init(session: FrameSync, keys: any APIKeyStore, routes: any GeminiEndpointStore, visible: Binding<Bool>) {
+        self.session = session
+        self.keys = keys
+        _visible = visible
+        _connection = State(initialValue: RouteSettings(keys: keys, routes: routes, checker: GeminiImageClient()))
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                    KeyEditor(store: keys, checker: GeminiImageClient())
+                    RouteEditor(settings: connection)
+                    KeyEditor(store: keys, connection: connection)
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Label("iCloud Drive", systemImage: "icloud")
                             .font(Theme.Typography.action)

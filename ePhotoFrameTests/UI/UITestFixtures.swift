@@ -14,12 +14,13 @@ extension TestFixtures {
     @MainActor
     static func localPlan(for library: LibraryStore) -> SendPlan {
         let keys = InMemoryAPIKeyStore()
+        let routes = InMemoryGeminiEndpointStore()
         let enhancer = EnhancementCoordinator(
-            libraryStore: library, apiKeyStore: keys,
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
             client: GeminiImageClient(session: MockURLProtocol.makeSession())
         )
-        return SendPlan(library: library, enhancer: enhancer, keys: keys)
+        return SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes)
     }
 
     static func receivedPhoto(source: SyncTransportKind = .nearby) -> SyncReceivedPhoto {
