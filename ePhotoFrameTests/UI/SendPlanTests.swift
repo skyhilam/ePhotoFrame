@@ -776,6 +776,150 @@ final class SendPlanTests: XCTestCase {
         plan.startSending()
         XCTAssertEqual(plan.step, .sending)
     }
+
+    func testAllConfirmedPendingSendClearsOnLoadAndBlocksResumeWhenInjected() throws {
+        let record = try createPendingBatch()
+        let item = try XCTUnwrap(record.items.first)
+        let store = PendingSendStore(storage: library.storage)
+        let confirmedRecord = try store.markConfirmed(photoID: item.photoID, sha256: item.originalSHA256)
+        XCTAssertTrue(confirmedRecord.isAllConfirmed)
+
+        XCTAssertEqual(SendPlan.loadPending(from: store), .none)
+        XCTAssertEqual(store.load(), .none)
+
+        let plan = SendPlan(
+            library: library,
+            enhancer: enhancer,
+            keys: keys,
+            routes: routes,
+            pending: .pending(confirmedRecord),
+            resumeImmediately: true
+        )
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertEqual(plan.delivery.activeBatchID, confirmedRecord.batchID)
+        XCTAssertEqual(plan.delivery.total, 1)
+        XCTAssertEqual(plan.delivery.confirmed, 1)
+        XCTAssertFalse(plan.offersExistingEdits)
+
+        plan.continueNearby()
+        XCTAssertEqual(plan.step, .pending)
+        plan.useOriginals()
+        XCTAssertEqual(plan.step, .pending)
+        plan.chooseDestination()
+        XCTAssertEqual(plan.step, .pending)
+        plan.review()
+        XCTAssertEqual(plan.step, .pending)
+        plan.startSending()
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertNil(plan.delivery.destination)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testExistingEditsInUnreadableAndDestinationStatesAndDeletedFileGuard() throws {
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        let editedData = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
+        let procName = try library.storage.saveProcessed(
+            data: editedData, photoID: photo.id, fingerprint: "earlier", fileExtension: "jpg"
+        )
+        library.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: "earlier")
+
+        let store = PendingSendStore(storage: library.storage)
+        try Data("damaged".utf8).write(to: store.fileURL)
+
+        let stalePlan = makePlan()
+        XCTAssertEqual(stalePlan.step, .unreadable)
+        XCTAssertEqual(Set(stalePlan.existingEdits.keys), [photo.id])
+        XCTAssertTrue(stalePlan.offersExistingEdits)
+        XCTAssertFalse(stalePlan.usingExistingEdits)
+
+        try FileManager.default.removeItem(at: library.storage.processedURL(for: procName))
+        stalePlan.useExistingEdits()
+        XCTAssertEqual(stalePlan.step, .unreadable)
+        XCTAssertTrue(stalePlan.existingEdits.isEmpty)
+        XCTAssertFalse(stalePlan.offersExistingEdits)
+        XCTAssertFalse(stalePlan.usingExistingEdits)
+
+        let restoredName = try library.storage.saveProcessed(
+            data: editedData, photoID: photo.id, fingerprint: "earlier", fileExtension: "jpg"
+        )
+        library.attachProcessedResult(photoID: photo.id, processedFilename: restoredName, fingerprint: "earlier")
+        try Data("damaged".utf8).write(to: store.fileURL)
+
+        let recoverablePlan = makePlan()
+        XCTAssertEqual(recoverablePlan.step, .unreadable)
+        XCTAssertTrue(recoverablePlan.offersExistingEdits)
+        recoverablePlan.useExistingEdits()
+        XCTAssertEqual(recoverablePlan.step, .review)
+        XCTAssertTrue(recoverablePlan.usingExistingEdits)
+        XCTAssertFalse(recoverablePlan.offersExistingEdits)
+        XCTAssertEqual(recoverablePlan.reviewPhotos.map(\.id), [photo.id])
+        XCTAssertTrue(recoverablePlan.originals.isEmpty)
+        XCTAssertEqual(recoverablePlan.reviewIndex, 0)
+
+        recoverablePlan.chooseDestination()
+        XCTAssertEqual(recoverablePlan.step, .destination)
+        recoverablePlan.review()
+        XCTAssertEqual(recoverablePlan.step, .review)
+
+        try store.clear()
+        library.setMaster(false)
+        let destPlan = makePlan()
+        XCTAssertEqual(destPlan.step, .destination)
+        XCTAssertTrue(destPlan.edits.isEmpty)
+        XCTAssertTrue(destPlan.offersExistingEdits)
+        destPlan.delivery.select(.iCloudDrive, photos: destPlan.photos)
+        XCTAssertFalse(destPlan.offersExistingEdits)
+        destPlan.useExistingEdits()
+        XCTAssertEqual(destPlan.step, .destination)
+        XCTAssertFalse(destPlan.usingExistingEdits)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testResultStepResumeAndRetryGuards() throws {
+        let record = try createPendingBatch()
+        let pendingPlan = makePlan()
+        pendingPlan.continueNearby()
+        XCTAssertEqual(pendingPlan.step, .destination)
+        pendingPlan.delivery.selectDestination(.nearbyPeer(SyncPeer(id: "p1", displayName: "iPad")))
+        XCTAssertNotNil(pendingPlan.delivery.destination)
+        pendingPlan.startSending()
+        XCTAssertEqual(pendingPlan.step, .sending)
+        pendingPlan.showResult()
+        XCTAssertEqual(pendingPlan.step, .result)
+
+        pendingPlan.review()
+        XCTAssertEqual(pendingPlan.step, .result)
+        pendingPlan.useOriginals()
+        XCTAssertEqual(pendingPlan.step, .result)
+        XCTAssertTrue(pendingPlan.originals.isEmpty)
+
+        pendingPlan.continueNearby()
+        XCTAssertEqual(pendingPlan.step, .destination)
+        XCTAssertNil(pendingPlan.delivery.destination)
+        XCTAssertEqual(pendingPlan.delivery.activeBatchID, record.batchID)
+
+        let store = PendingSendStore(storage: library.storage)
+        try store.clear()
+        library.setMaster(false)
+        let cloudPlan = makePlan()
+        XCTAssertEqual(cloudPlan.step, .destination)
+        cloudPlan.delivery.select(.iCloudDrive, photos: cloudPlan.photos)
+        cloudPlan.startSending()
+        XCTAssertEqual(cloudPlan.step, .sending)
+        cloudPlan.showResult()
+        XCTAssertEqual(cloudPlan.step, .result)
+
+        cloudPlan.continueNearby()
+        XCTAssertEqual(cloudPlan.step, .result)
+        cloudPlan.chooseDestination()
+        XCTAssertEqual(cloudPlan.step, .destination)
+        cloudPlan.startSending()
+        cloudPlan.showResult()
+        XCTAssertEqual(cloudPlan.step, .result)
+        cloudPlan.startSending()
+        XCTAssertEqual(cloudPlan.step, .sending)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
 }
 
 private struct UnexpectedKeyStore: APIKeyStore {
