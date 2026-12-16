@@ -234,7 +234,7 @@ struct RootView: View {
                 GallerySegment(title: "相片", symbol: "photo.on.rectangle", compactTitle: "相片", selected: mode == .editor) {
                     mode = .editor
                 }
-                .accessibilityHint("加入相片、修圖或傳送到相框")
+                .accessibilityHint("加入相片、傳送到相框或選擇自然修姿")
                 .keyboardShortcut("1", modifiers: .command)
                 GallerySegment(title: "相框", symbol: "ipad", compactTitle: "相框", selected: mode == .frame) {
                     mode = .frame
@@ -300,9 +300,11 @@ struct RootView: View {
                 notice = """
                 左右掃切換相片，長按查看原相。移除後可按「復原」取回。
 
-                在「AI 修圖」選擇範圍及效果，按「開始修圖」。完成後按「比較原相」，左右拖動分隔線查看分別。
+                按「傳送」把相片送到相框。同步、傳送及輪播都毋須開啟 AI 或設定 Key。
 
-                要送到相框，請另按「傳送」。
+                如需修姿，請選擇範圍，開啟「自然修姿」，再按「開始修姿」。只調整肩膊以下，頭面沿用原相。確認後每張最多一次請求，可能收費。
+
+                完成後按「比較原相」，左右拖動分隔線查看分別。
                 """
             }
         } label: {

@@ -31,28 +31,34 @@ final class EnhanceSession {
     struct Issue {
         let photo: Photo
         let photoPosition: String
-        let failure: EnhancementStepFailure?
         let error: AIError?
         let duringCheck: Bool
 
-        private var step: String? {
-            failure.map { "第 \($0.stepIndex)／\($0.totalSteps) 步 · \($0.step.title)" }
-        }
-
         var position: String {
-            [photoPosition, step].compactMap { $0 }.joined(separator: " · ")
+            duringCheck ? photoPosition : "\(photoPosition) · 自然修姿"
         }
 
-        var summary: String {
-            [step, reason].compactMap { $0 }.joined(separator: " · ")
-        }
+        var summary: String { duringCheck ? reason : "自然修姿 · \(reason)" }
 
         var reason: String {
-            error?.localizedDescription ?? "未能讀取或儲存相片。"
+            switch error {
+            case .unsafeResult(let detail):
+                "修姿結果未通過保護檢查（\(detail)）。未有儲存，原相及已有版本不變，此請求可能已收費。"
+            case .settingsChanged:
+                "相片或修姿設定已更改，已停止處理。"
+            case .offline:
+                "目前離線或網絡連接中斷，未能修姿。"
+            default:
+                error?.localizedDescription ?? "未能讀取或儲存相片。"
+            }
         }
 
         var suggestion: String {
-            error?.recoverySuggestion ?? "請檢查裝置的可用空間，或返回相片頁重新加入原相。"
+            switch error {
+            case .unsafeResult: "可略過這張，或手動重試。"
+            case .settingsChanged: "請返回相片頁核對相片及修姿選項。"
+            default: error?.recoverySuggestion ?? "請檢查裝置的可用空間，或返回相片頁重新加入原相。"
+            }
         }
 
         var needsKey: Bool {
@@ -65,7 +71,7 @@ final class EnhanceSession {
 
         var allowsRetry: Bool {
             switch error {
-            case .settingsChanged, .missingKey, .unauthorized: false
+            case .settingsChanged, .missingKey, .unauthorized, .cancelled, .consentRequired: false
             case .rejected(_, let category): category.allowsRetry
             default: true
             }
@@ -88,7 +94,6 @@ final class EnhanceSession {
     private(set) var notice: String?
     private(set) var stopped = false
     private var approvedRoute: GeminiRoute?
-    private var retryLimit: Int?
     private var running = false
     private var waiter: Task<EnhancementOutcome, Error>?
 
@@ -127,12 +132,14 @@ final class EnhanceSession {
         }
     }
 
-    private func validate(_ photo: Photo) throws {
+    @discardableResult
+    private func validate(_ photo: Photo) throws -> Photo {
         guard masterEnabled == library.aiSettings.masterEnabled,
               let live = library.photos.first(where: { $0.id == photo.id }),
               live.originalFilename == photo.originalFilename, live.options == photo.options else {
             throw AIError.settingsChanged
         }
+        return live
     }
 
     private func check() async {
@@ -150,7 +157,7 @@ final class EnhanceSession {
                 try validate(photo)
                 switch plan {
                 case .cached(let filename, let fingerprint):
-                    results[photo.id] = .cached(edit(photo, filename, fingerprint))
+                    results[photo.id] = .cached(try edit(photo, filename, fingerprint))
                 case .skipped(let reasons):
                     results[photo.id] = .skipped(reasons)
                 case .needsRequests:
@@ -194,19 +201,6 @@ final class EnhanceSession {
             let photo = upload.photo
             do {
                 try validate(photo)
-                // A checkpoint depends on the route and can disappear in
-                // another window. Never silently expand a reduced estimate.
-                let limit = retryLimit ?? upload.plan.requestCount
-                retryLimit = nil
-                if upload.plan.isResumingFromCheckpoint || limit < upload.plan.requestCount {
-                    let latest = try await enhancer.preflight(photoID: photo.id)
-                    guard phase == .processing, !Task.isCancelled else { return }
-                    try validate(photo)
-                    if latest.requestCount > limit {
-                        recheck("修圖進度或連線路線已更改，請重新確認請求次數。")
-                        return
-                    }
-                }
                 // Cancel just this waiter. Other windows can share Core's request.
                 let task = Task { [enhancer] in
                     try Task.checkCancellation()
@@ -226,9 +220,9 @@ final class EnhanceSession {
                     let reasons: [EnhancementSkipReason]
                     if case .needsRequests(_, _, let skipped) = upload.plan { reasons = skipped }
                     else { reasons = [] }
-                    results[photo.id] = .enhanced(edit(photo, filename, fingerprint), reasons)
+                    results[photo.id] = .enhanced(try edit(photo, filename, fingerprint), reasons)
                 case .reusedCached(let filename, let fingerprint):
-                    results[photo.id] = .cached(edit(photo, filename, fingerprint))
+                    results[photo.id] = .cached(try edit(photo, filename, fingerprint))
                 case .usedOriginal(let reasons):
                     results[photo.id] = .skipped(reasons)
                 }
@@ -237,7 +231,7 @@ final class EnhanceSession {
                 guard phase == .processing, !Task.isCancelled else { return }
                 switch error {
                 case AIError.consentRequired:
-                    recheck("連線路線已更改，請重新確認。轉用新路線會由原相開始。")
+                    recheck("連線路線已更改，請重新確認上傳原相。")
                 case AIError.cancelled, is CancellationError:
                     stop()
                 default:
@@ -249,23 +243,23 @@ final class EnhanceSession {
         phase = .completed
     }
 
-    private func edit(_ photo: Photo, _ filename: String, _ fingerprint: String) -> Photo {
-        var copy = photo
-        copy.processedFilename = filename
-        copy.processedFingerprint = fingerprint
-        return copy
+    // ComparisonView.Local compares the full saved Photo, including processedOrigin.
+    private func edit(_ photo: Photo, _ filename: String, _ fingerprint: String) throws -> Photo {
+        let saved = try validate(photo)
+        guard saved.processedFilename == filename, saved.processedFingerprint == fingerprint else {
+            throw AIError.settingsChanged
+        }
+        return saved
     }
 
     private func fail(_ photo: Photo, error: AIError?, checking: Bool) {
         let index = checking ? photos.firstIndex(where: { $0.id == photo.id }) ?? 0 : processed
         let position = "第 \(index + 1)／\(checking ? photos.count : uploads.count) 張"
-        let failure = checking ? nil : enhancer.lastFailure(for: photo.id)
         if error == .routeUnavailable {
             route = nil
             approvedRoute = nil
         }
-        issue = Issue(photo: photo, photoPosition: position, failure: failure?.error == error ? failure : nil,
-                      error: error, duringCheck: checking)
+        issue = Issue(photo: photo, photoPosition: position, error: error, duringCheck: checking)
         phase = .issue
     }
 
@@ -291,11 +285,7 @@ final class EnhanceSession {
         if issue.duringCheck || approvedRoute == nil {
             recheck()
         } else {
-            if skipping {
-                processed += 1
-            } else if let failure = issue.failure {
-                retryLimit = failure.totalSteps - failure.stepIndex + 1
-            }
+            if skipping { processed += 1 }
             phase = .processing
         }
     }

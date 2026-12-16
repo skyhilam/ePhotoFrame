@@ -14,11 +14,10 @@ struct EditorPreview {
 
     static let unchanged = "AI 回圖與原相相同，沒有可見變化"
     var redo: String {
-        if !masterEnabled { return "請在「相片」開啟 AI 修圖，再按「開始修圖」重修。" }
         if !canRequestEdit {
-            return "請在「相片」選擇適用的效果，再按「開始修圖」重修。"
+            return "請在「相片」為這張相片開啟「自然修姿」，再按「開始修姿」。"
         }
-        return "要用目前設定重修，請在「相片」按「開始修圖」。"
+        return "要用目前設定重修，請在「相片」按「開始修姿」。"
     }
     var changeNotice: String? { identical ? Self.unchanged : nil }
 
@@ -35,7 +34,8 @@ struct EditorPreview {
     static func load(_ photo: Photo, masterEnabled: Bool, storage: any PhotoStoring) async -> EditorPreview {
         let original = storage.thumbnail(for: photo.originalFilename, isProcessed: false, maxPixelSize: 2048)
         let processed = photo.processedFilename.flatMap { name -> CGImage? in
-            guard storage.processedFileExists(filename: name) else { return nil }
+            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  storage.processedFileExists(filename: name) else { return nil }
             return storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 2048)
         }
         var matches = false
@@ -78,6 +78,7 @@ struct EditorPreview {
     // preview, hashing the original image, or running Vision for every thumbnail.
     static func thumbnail(_ photo: Photo, showCurrentEdit: Bool, storage: any PhotoStoring) async -> CGImage? {
         if let name = photo.defaultProcessedFilename(masterEnabled: showCurrentEdit),
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            storage.processedFileExists(filename: name),
            let edit = storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 320) {
             return edit

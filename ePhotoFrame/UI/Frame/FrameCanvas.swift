@@ -34,7 +34,7 @@ struct FrameCanvas: View {
         let image: CGImage?
     }
 
-    private struct Request: Hashable {
+    struct Request: Hashable {
         let original: String
         let processed: String?
         let pixels: Int
@@ -50,13 +50,29 @@ struct FrameCanvas: View {
         }
     }
 
+    nonisolated static func processedFilename(for photo: Photo, masterEnabled: Bool) -> String? {
+        photo.defaultProcessedFilename(masterEnabled: masterEnabled)
+    }
+
+    nonisolated static func makeRequest(
+        for photo: Photo,
+        masterEnabled: Bool,
+        pixels: Int = 2048
+    ) -> Request {
+        Request(
+            original: photo.originalFilename,
+            processed: processedFilename(for: photo, masterEnabled: masterEnabled),
+            pixels: pixels
+        )
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
             let request = photo.map {
-                Request(
-                    original: $0.originalFilename,
-                    processed: masterEnabled && $0.options.hasAnyEnabled ? $0.processedFilename : nil,
+                Self.makeRequest(
+                    for: $0,
+                    masterEnabled: masterEnabled,
                     pixels: max(size.width, size.height) * scale > 2048 ? 3072 : 2048
                 )
             }

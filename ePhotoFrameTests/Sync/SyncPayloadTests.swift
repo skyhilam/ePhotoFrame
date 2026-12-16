@@ -356,4 +356,103 @@ final class SyncPayloadTests: XCTestCase {
         XCTAssertEqual(fakeNearby.sentBatches.count, 2)
         XCTAssertEqual(fakeNearby.sentBatches[1].payload.items.map(\.photoID), [added[1].id])
     }
+
+    func testPayloadBuilderDefaultSelectionRespectsProcessedOriginAndPreservesOverrides() async throws {
+        let origData = TestFixtures.makeImageData(width: 200, height: 150, color: .systemBlue, format: .png)
+        let procData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemYellow, format: .png)
+        let added = try libraryStore.add(imageDataList: Array(repeating: origData, count: 6))
+
+        let fpPosture = EnhancementCoordinator.makeFingerprint(
+            originalData: origData,
+            steps: [.pose([.posture])]
+        )
+        let sigPosture = ProtectedPoseSignature.make(styles: [.posture])
+        let sigSlim = ProtectedPoseSignature.make(styles: [.slim])
+
+        // p0: .protectedPose 簽名相符
+        let proc0 = try storage.saveProcessed(data: procData, photoID: added[0].id, fingerprint: fpPosture, fileExtension: "png")
+        libraryStore.attachProtectedPoseResult(
+            photoID: added[0].id, processedFilename: proc0, fingerprint: fpPosture, signature: sigPosture
+        )
+
+        // p1: .protectedPose 簽名不符（舊樣式 slim vs 目前 posture）
+        let proc1 = try storage.saveProcessed(data: procData, photoID: added[1].id, fingerprint: "fp-slim", fileExtension: "png")
+        libraryStore.attachProtectedPoseResult(
+            photoID: added[1].id, processedFilename: proc1, fingerprint: "fp-slim", signature: sigSlim
+        )
+
+        // p2: .received（即使本機 pose 關閉仍預設採用）
+        let proc2 = try storage.saveProcessed(data: procData, photoID: added[2].id, fingerprint: "sync-sha", fileExtension: "png")
+        libraryStore.attachProcessedResult(photoID: added[2].id, processedFilename: proc2, fingerprint: "sync-sha")
+        libraryStore.setOption(photo: added[2].id, option: .pose, value: false)
+
+        // p5: .protectedPose 簽名相符但磁碟缺檔 -> 預設安全回落原相
+        let proc5 = try storage.saveProcessed(data: procData, photoID: added[5].id, fingerprint: fpPosture, fileExtension: "png")
+        libraryStore.attachProtectedPoseResult(
+            photoID: added[5].id, processedFilename: proc5, fingerprint: fpPosture, signature: sigPosture
+        )
+        try FileManager.default.removeItem(at: storage.processedURL(for: proc5))
+
+        // p3 (.legacyLocal) 與 p4 (nil) 須於 attachProtectedPoseResult 之後再寫入檔案並保存到 manifest，避免被清理孤立檔移除
+        let proc3 = try storage.saveProcessed(data: procData, photoID: added[3].id, fingerprint: fpPosture, fileExtension: "png")
+        let proc4 = try storage.saveProcessed(data: procData, photoID: added[4].id, fingerprint: fpPosture, fileExtension: "png")
+
+        var manifestPhotos = libraryStore.photos
+        manifestPhotos[3].processedFilename = proc3
+        manifestPhotos[3].processedFingerprint = fpPosture
+        manifestPhotos[3].processedOrigin = .legacyLocal
+        manifestPhotos[4].processedFilename = proc4
+        manifestPhotos[4].processedFingerprint = fpPosture
+        manifestPhotos[4].processedOrigin = nil
+        try storage.save(LibraryManifest(
+            selectedPhotoID: libraryStore.selectedPhotoID,
+            aiSettings: libraryStore.aiSettings,
+            photos: manifestPhotos
+        ))
+        let reloaded = LibraryStore(storage: storage)
+        XCTAssertNil(reloaded.photos[4].processedOrigin)
+
+        // 1. masterEnabled == true，無 variantOverride：只有 p0 與 p2 送 .processed
+        let syncBatch = try SyncPayloadBuilder.prepareBatch(from: reloaded, senderDeviceName: "iPhone")
+        XCTAssertEqual(
+            syncBatch.payload.items.map(\.variant),
+            [.processed, .original, .processed, .original, .original, .original]
+        )
+        await reloaded.waitForLegacyClassification()
+        let asyncBatch = try await SyncPayloadBuilder.prepareBatchAsync(from: reloaded, senderDeviceName: "iPhone")
+        XCTAssertEqual(asyncBatch.payload.items.map(\.variant), syncBatch.payload.items.map(\.variant))
+
+        // 2. masterEnabled == false，無 variantOverride：全部送 .original
+        reloaded.setMaster(false)
+        let masterOffBatch = try SyncPayloadBuilder.prepareBatch(from: reloaded, senderDeviceName: "iPhone")
+        XCTAssertEqual(masterOffBatch.payload.items.map(\.variant), Array(repeating: .original, count: 6))
+
+        // 3. 明確 override 行為不變：.original 強制送原相；.processed 即使 masterOff 且屬 .legacyLocal 仍送修圖；缺檔拋 missingLocalFile
+        reloaded.setMaster(true)
+        let forcedOriginal = try SyncPayloadBuilder.prepareBatch(
+            from: reloaded,
+            photoIDs: [added[0].id, added[2].id],
+            variantOverride: .original
+        )
+        XCTAssertEqual(forcedOriginal.payload.items.map(\.variant), [.original, .original])
+
+        reloaded.setMaster(false)
+        let forcedProcessedLegacy = try SyncPayloadBuilder.prepareBatch(
+            from: reloaded,
+            photoIDs: [added[3].id],
+            variantOverride: .processed
+        )
+        XCTAssertEqual(forcedProcessedLegacy.payload.items.map(\.variant), [.processed])
+        XCTAssertEqual(forcedProcessedLegacy.payload.items.first?.sha256, SyncPayload.sha256Hex(for: procData))
+
+        XCTAssertThrowsError(
+            try SyncPayloadBuilder.prepareBatch(
+                from: reloaded,
+                photoIDs: [added[5].id],
+                variantOverride: .processed
+            )
+        ) { error in
+            XCTAssertEqual(error as? SyncError, .missingLocalFile(proc5))
+        }
+    }
 }

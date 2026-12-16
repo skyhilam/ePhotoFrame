@@ -24,18 +24,22 @@ final class RouteCopyTests: XCTestCase {
         }
     }
 
-    func testSettingsSeparateStepUploadsFromFrameTransfer() throws {
+    func testSettingsSeparateSinglePoseRequestFromFrameTransfer() throws {
         let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
         for route in [GeminiRoute.direct, .custom(base)] {
             let copy = RouteCopy(route: route)
             for message in [RouteCopy.keyGuidance(for: route), copy.confirmation] {
-                XCTAssertTrue(message.contains("按「開始修圖」並確認後"))
-                XCTAssertTrue(message.contains("每步上傳一次"))
-                XCTAssertTrue(message.contains("第一步上傳原相"))
-                XCTAssertTrue(message.contains("上傳上一步的修圖"))
-                XCTAssertEqual(message.contains("代理可讀取 Key、原相和各步修圖"), route.isCustom)
-                XCTAssertTrue(message.contains("傳送到相框（iCloud／附近）不會使用 Gemini API Key 或修圖路線"))
+                XCTAssertTrue(message.contains("按「開始修姿」並確認後"))
+                XCTAssertTrue(message.contains("每張最多一次修姿請求，可能收費，失敗不會自動重試"))
+                XCTAssertTrue(message.contains("API Key 和原相"))
+                XCTAssertEqual(message.contains("代理可讀取 Key 及原相"), route.isCustom)
+                XCTAssertTrue(message.contains("同步、傳送到相框及輪播毋須開啟 AI 或設定 Key"))
+                XCTAssertFalse(message.contains("每步"))
+                XCTAssertFalse(message.contains("上一步"))
             }
+            XCTAssertTrue(copy.retry.contains("按「重試」會再發出一次可能收費的修姿請求"))
+            XCTAssertTrue(copy.retry.contains(copy.uploadDetails))
+            XCTAssertEqual(copy.retry.contains("代理可讀取 Key 及原相"), route.isCustom)
             XCTAssertTrue(copy.check.contains("只查詢模型資料，不傳送相片或提示詞"))
             XCTAssertEqual(copy.check.contains("代理可讀取 Key"), route.isCustom)
             XCTAssertEqual(copy.checkHint, "\(copy.modeName)。\(copy.check)")
@@ -160,7 +164,8 @@ final class EnhancementRouteTests: XCTestCase {
             await session.run()
             XCTAssertEqual(session.phase, .issue)
             let issue = try XCTUnwrap(session.issue)
-            XCTAssertEqual(issue.reason, expected.localizedDescription)
+            let reason = expected == .offline ? "目前離線或網絡連接中斷，未能修姿。" : expected.localizedDescription
+            XCTAssertEqual(issue.reason, reason)
             XCTAssertEqual(issue.needsKey, needsKey)
             XCTAssertEqual(issue.allowsRetry, retry)
             XCTAssertEqual(session.route?.isCustom, proxy)

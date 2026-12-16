@@ -96,11 +96,11 @@ final class EditorEditsTests: XCTestCase {
         func selection(all: Bool) -> EditorEnhancementSelection {
             EditorEnhancementSelection(library: library, allPhotos: all)
         }
-        XCTAssertEqual(selection(all: true).title, "開始修圖 · 全部 2 張")
+        XCTAssertEqual(selection(all: true).title, "開始修姿 · 全部 2 張")
         edits.changePhoto(library.photos[0], option: nil, enabled: false, in: library)
         XCTAssertNil(selection(all: false).scope)
         XCTAssertNotNil(selection(all: false).disabledReason)
-        XCTAssertEqual(selection(all: true).title, "開始修圖 · 其中 1 張")
+        XCTAssertEqual(selection(all: true).title, "開始修姿 · 其中 1 張")
         guard case .all = selection(all: true).scope else { return XCTFail("應保留批次範圍") }
 
         edits.changeBatch(option: nil, enabled: false, override: true, in: library)
@@ -111,7 +111,7 @@ final class EditorEditsTests: XCTestCase {
         edits.changePhotoPose(library.photos[0], styles: [.slim], in: library)
         edits.changeBatch(option: nil, enabled: false, override: false, in: library)
         XCTAssertFalse(library.aiSettings.batchOptions.hasAnyEnabled)
-        XCTAssertEqual(selection(all: true).title, "開始修圖 · 其中 1 張")
+        XCTAssertEqual(selection(all: true).title, "開始修姿 · 其中 1 張")
         XCTAssertNotNil(selection(all: true).scope)
         library.setMaster(false)
         XCTAssertNil(selection(all: false).scope)
@@ -329,7 +329,7 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertEqual(stale.result.title, "舊修圖，未套用")
         XCTAssertTrue(try XCTUnwrap(stale.display) === stale.original)
         XCTAssertNotNil(stale.processed)
-        XCTAssertTrue(stale.redo.contains("開始修圖"))
+        XCTAssertEqual(stale.redo, "請在「相片」為這張相片開啟「自然修姿」，再按「開始修姿」。")
         XCTAssertFalse(stale.redo.contains("傳送"))
         let thumbnail = await EditorPreview.thumbnail(library.photos[0], showCurrentEdit: true, storage: storage)
         XCTAssertEqual(thumbnail?.width, 64)
@@ -528,7 +528,7 @@ final class EditorEditsTests: XCTestCase {
             XCTAssertEqual(preview.result, .stale)
             XCTAssertTrue(try XCTUnwrap(preview.display) === preview.original)
             XCTAssertNotNil(preview.processed)
-            XCTAssertEqual(preview.redo, "要用目前設定重修，請在「相片」按「開始修圖」。")
+            XCTAssertEqual(preview.redo, "要用目前設定重修，請在「相片」按「開始修姿」。")
             let thumb = await EditorPreview.thumbnail(stalePhoto, showCurrentEdit: true, storage: storage)
             XCTAssertEqual(thumb?.width, 64)
         }

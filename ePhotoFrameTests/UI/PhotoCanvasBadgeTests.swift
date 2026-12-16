@@ -6,7 +6,7 @@ final class PhotoCanvasBadgeTests: XCTestCase {
         let text = PhotoCanvas.badgeText(
             result: .usedOriginal([]), matchesSettings: false, changeNotice: nil, holding: false
         )
-        XCTAssertEqual(text, "原相 · 未修圖")
+        XCTAssertEqual(text, "原相 · 未修姿")
         XCTAssertFalse(text.contains("用原相"))
     }
 
@@ -16,6 +16,24 @@ final class PhotoCanvasBadgeTests: XCTestCase {
             result: result, matchesSettings: false, changeNotice: nil, holding: false
         )
         XCTAssertEqual(text, "用原相 · \(result.title)")
+    }
+
+    func testPoseSkipBadgesIdentifyOriginalAndGiveSpecificReason() {
+        let reasons: [(EnhancementSkipReason, String)] = [
+            (.masterDisabled, "自然修姿已關閉"),
+            (.allOptionsDisabled, "這張相片未開啟修姿"),
+            (.noPersonDetected, "未偵測到人物"),
+            (.multiplePeople, "偵測到多人"),
+            (.faceUnclear, "無法確認頭面位置"),
+            (.noEditableBody, "肩膊以下可調整的範圍不足"),
+            (.detectionUnavailable, "本機無法辨識")
+        ]
+        for (reason, message) in reasons {
+            let text = PhotoCanvas.badgeText(
+                result: .usedOriginal([reason]), matchesSettings: false, changeNotice: nil, holding: false
+            )
+            XCTAssertTrue(text.hasPrefix("用原相 · \(message)"))
+        }
     }
 
     func testFailedEditKeepsOriginalAndFailureTitle() {

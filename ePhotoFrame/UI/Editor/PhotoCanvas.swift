@@ -34,9 +34,9 @@ struct PhotoCanvas: View {
             return "無法讀取修圖。\(preview.redo)"
         }
         if preview?.canRequestEdit == true {
-            return "在「AI 修圖」按「開始修圖」。完成後即可左右拖動分隔線，比較原相和修圖。"
+            return "按「開始修姿」並確認。完成後即可拖動分隔線，比較原相和修姿結果。"
         }
-        return "請在「相片」開啟 AI 修圖，選擇效果並按「開始修圖」。完成後即可比較。"
+        return "請在「相片」開啟「自然修姿」，按「開始修姿」並確認。完成後即可比較。"
     }
 
     @State private var showingStatus = false
@@ -52,7 +52,7 @@ struct PhotoCanvas: View {
         result: PhotoResult, matchesSettings: Bool, changeNotice: String?, holding: Bool
     ) -> String {
         if holding { return "正查看原相" }
-        if case .usedOriginal(let reasons) = result, reasons.isEmpty { return "原相 · 未修圖" }
+        if case .usedOriginal(let reasons) = result, reasons.isEmpty { return "原相 · 未修姿" }
         let version = matchesSettings ? "用修圖" : "用原相"
         let status = result == .stale ? result.title : changeNotice ?? result.title
         return "\(version) · \(status)"
@@ -236,7 +236,7 @@ struct PhotoCanvas: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(comparing ? "結束比較" : "比較原相")
-                .accessibilityHint(comparing ? "返回相片預覽" : hasPair ? "左邊是原相，右邊是修圖" : "查看如何修圖及比較")
+                .accessibilityHint(comparing ? "返回相片預覽" : hasPair ? "左邊是原相，右邊是修圖" : "查看如何修姿及比較")
                 .disabled(preview?.original == nil)
                 .keyboardShortcut("b", modifiers: .command)
                 Group {
