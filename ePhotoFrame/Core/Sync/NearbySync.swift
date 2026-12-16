@@ -84,6 +84,7 @@ public final class MultipeerNearbyLinkAdapter: NearbyLinkAdapting {
     public let mcSession: MCSession
     private let localPeerID: MCPeerID
     private let delegateProxy: MultipeerDelegateProxy
+    private let activeSendRegistry = ActiveSendBoxRegistry()
     private var advertiser: MCNearbyServiceAdvertiser?
     private var browser: MCNearbyServiceBrowser?
 
@@ -111,6 +112,7 @@ public final class MultipeerNearbyLinkAdapter: NearbyLinkAdapting {
     }
 
     deinit {
+        activeSendRegistry.cancelAll(error: SyncError.disconnected(succeededCount: 0, failedCount: 0))
         delegateProxy.finish()
     }
 
@@ -172,37 +174,97 @@ public final class MultipeerNearbyLinkAdapter: NearbyLinkAdapting {
         guard let peer = delegateProxy.connectedPeer(forID: peerID, in: mcSession) else {
             throw SyncError.disconnected(succeededCount: 0, failedCount: 0)
         }
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let box = SendResourceStateBox(continuation: continuation)
-            let progress = mcSession.sendResource(
+        let session = mcSession
+        try await performSendResource(onProgress: onProgress) { completionHandler in
+            session.sendResource(
                 at: fileURL,
                 withName: resourceName,
-                toPeer: peer
-            ) { error in
-                box.invalidateObservation()
-                if let error {
-                    box.resume(throwing: error)
-                } else {
-                    box.resume(returning: ())
+                toPeer: peer,
+                withCompletionHandler: completionHandler
+            )
+        }
+    }
+
+    func performSendResource(
+        onProgress: @escaping @MainActor (Double) -> Void,
+        startTransfer: (@escaping @Sendable (Error?) -> Void) -> Progress?
+    ) async throws {
+        let box = SendResourceStateBox()
+        let sendID = activeSendRegistry.register(box)
+        defer {
+            activeSendRegistry.unregister(sendID)
+        }
+
+        let progressRelay = SendResourceProgressRelay(onProgress)
+        let completionHandler = Self.makeSendResourceCompletionHandler(box: box)
+        let progressHandler = Self.makeSendResourceProgressHandler(
+            box: box,
+            onProgress: progressRelay.makeHandler()
+        )
+        let cancellationHandler = Self.makeSendResourceCancellationHandler(box: box)
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                box.setContinuation(continuation)
+                guard !box.finished else { return }
+
+                let progress = startTransfer(completionHandler)
+                guard let progress else {
+                    box.finish(error: SyncError.unavailable("無法啟動附近裝置資源傳送。"))
+                    return
+                }
+
+                if box.beginTracking(progress: progress) {
+                    let observation = Self.observeFractionCompleted(of: progress, handler: progressHandler)
+                    box.attach(observation: observation)
                 }
             }
+        } onCancel: {
+            cancellationHandler()
+        }
+    }
 
-            if let progress {
-                let observation = progress.observe(\.fractionCompleted, options: [.new]) { prog, _ in
-                    let fraction = prog.fractionCompleted
-                    Task { @MainActor in
-                        onProgress(fraction)
-                    }
-                }
-                box.setObservation(observation)
+    nonisolated static func makeSendResourceCompletionHandler(
+        box: SendResourceStateBox
+    ) -> @Sendable (Error?) -> Void {
+        { error in
+            box.finish(error: error)
+        }
+    }
+
+    nonisolated static func makeSendResourceProgressHandler(
+        box: SendResourceStateBox,
+        onProgress: @escaping @MainActor @Sendable (Double) -> Void
+    ) -> @Sendable (Progress, NSKeyValueObservedChange<Double>) -> Void {
+        { progress, _ in
+            guard !box.finished else { return }
+            let fraction = progress.fractionCompleted
+            Task { @MainActor in
+                guard !box.finished else { return }
+                onProgress(fraction)
             }
         }
+    }
+
+    nonisolated static func makeSendResourceCancellationHandler(
+        box: SendResourceStateBox
+    ) -> @Sendable () -> Void {
+        {
+            box.cancel(error: CancellationError())
+        }
+    }
+
+    nonisolated static func observeFractionCompleted(
+        of progress: Progress,
+        handler: @escaping @Sendable (Progress, NSKeyValueObservedChange<Double>) -> Void
+    ) -> NSKeyValueObservation {
+        progress.observe(\.fractionCompleted, options: [.new], changeHandler: handler)
     }
 
     public func disconnect() {
         stopAdvertising()
         stopBrowsing()
+        activeSendRegistry.cancelAll(error: SyncError.disconnected(succeededCount: 0, failedCount: 0))
         mcSession.disconnect()
         delegateProxy.clearAllPeers()
     }
@@ -223,50 +285,160 @@ public final class MultipeerNearbyLinkAdapter: NearbyLinkAdapting {
     }
 }
 
-private final class SendResourceStateBox: @unchecked Sendable {
+final class SendResourceStateBox: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Error>?
     private var observation: NSKeyValueObservation?
+    private var progress: Progress?
+    private var isFinished = false
+    private var wasCancelled = false
+    private var pendingResult: Result<Void, Error>?
 
-    init(continuation: CheckedContinuation<Void, Error>) {
+    init(continuation: CheckedContinuation<Void, Error>? = nil) {
         self.continuation = continuation
     }
 
-    func setObservation(_ obs: NSKeyValueObservation) {
-        lock.withLock {
-            if continuation != nil {
-                observation = obs
-            } else {
-                obs.invalidate()
+    var finished: Bool {
+        lock.withLock { isFinished }
+    }
+
+    func setContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+        let earlyResult: Result<Void, Error>? = lock.withLock {
+            if let pendingResult {
+                self.pendingResult = nil
+                return pendingResult
             }
+            if isFinished {
+                return .failure(CancellationError())
+            }
+            self.continuation = continuation
+            return nil
+        }
+        if let earlyResult {
+            continuation.resume(with: earlyResult)
         }
     }
 
-    func invalidateObservation() {
-        let obs = lock.withLock { () -> NSKeyValueObservation? in
-            let current = observation
+    func beginTracking(progress: Progress) -> Bool {
+        enum Decision {
+            case track
+            case alreadyFinished
+            case cancelledBeforeTracking
+        }
+        let decision = lock.withLock { () -> Decision in
+            if isFinished {
+                return wasCancelled ? .cancelledBeforeTracking : .alreadyFinished
+            }
+            self.progress = progress
+            return .track
+        }
+        switch decision {
+        case .track:
+            return true
+        case .alreadyFinished:
+            return false
+        case .cancelledBeforeTracking:
+            progress.cancel()
+            return false
+        }
+    }
+
+    func attach(observation: NSKeyValueObservation) {
+        let shouldInvalidate = lock.withLock { () -> Bool in
+            if isFinished {
+                return true
+            }
+            self.observation = observation
+            return false
+        }
+        if shouldInvalidate {
+            observation.invalidate()
+        }
+    }
+
+    func finish(error: Error?) {
+        let result: Result<Void, Error> = error.map { .failure($0) } ?? .success(())
+        let cleanup = lock.withLock { () -> (CheckedContinuation<Void, Error>?, NSKeyValueObservation?) in
+            guard !isFinished else { return (nil, nil) }
+            isFinished = true
+            let cont = continuation
+            continuation = nil
+            if cont == nil {
+                pendingResult = result
+            }
+            let obs = observation
             observation = nil
-            return current
+            progress = nil
+            return (cont, obs)
         }
-        obs?.invalidate()
+        cleanup.1?.invalidate()
+        cleanup.0?.resume(with: result)
     }
 
-    func resume(returning value: Void) {
-        let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
-            let c = continuation
+    func cancel(error: Error = CancellationError()) {
+        let cleanup = lock.withLock { () -> (CheckedContinuation<Void, Error>?, NSKeyValueObservation?, Progress?) in
+            guard !isFinished else { return (nil, nil, nil) }
+            isFinished = true
+            wasCancelled = true
+            let cont = continuation
             continuation = nil
-            return c
+            if cont == nil {
+                pendingResult = .failure(error)
+            }
+            let obs = observation
+            observation = nil
+            let prog = progress
+            progress = nil
+            return (cont, obs, prog)
         }
-        cont?.resume(returning: value)
+        cleanup.1?.invalidate()
+        cleanup.2?.cancel()
+        cleanup.0?.resume(throwing: error)
+    }
+}
+
+private final class SendResourceProgressRelay: @unchecked Sendable {
+    private let onProgress: @MainActor (Double) -> Void
+
+    @MainActor
+    init(_ onProgress: @escaping @MainActor (Double) -> Void) {
+        self.onProgress = onProgress
     }
 
-    func resume(throwing error: Error) {
-        let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
-            let c = continuation
-            continuation = nil
-            return c
+    nonisolated func makeHandler() -> @MainActor @Sendable (Double) -> Void {
+        { @MainActor @Sendable fraction in
+            self.onProgress(fraction)
         }
-        cont?.resume(throwing: error)
+    }
+}
+
+private final class ActiveSendBoxRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var boxes: [UUID: SendResourceStateBox] = [:]
+
+    func register(_ box: SendResourceStateBox) -> UUID {
+        let id = UUID()
+        lock.withLock {
+            boxes[id] = box
+        }
+        return id
+    }
+
+    func unregister(_ id: UUID) {
+        lock.withLock {
+            _ = boxes.removeValue(forKey: id)
+        }
+    }
+
+    func cancelAll(error: Error) {
+        let pending = lock.withLock { () -> [SendResourceStateBox] in
+            let values = Array(boxes.values)
+            boxes.removeAll()
+            return values
+        }
+        for box in pending {
+            box.cancel(error: error)
+        }
     }
 }
 
@@ -534,6 +706,11 @@ public final class NearbySync: PhotoSyncTransport {
         let photoID: UUID
     }
 
+    private struct EarlyAck {
+        let fromPeerID: String
+        let ack: NearbyPhotoAck
+    }
+
     private struct BufferedResource {
         let fromPeerID: String
         let name: String
@@ -553,7 +730,7 @@ public final class NearbySync: PhotoSyncTransport {
     private var ackTimeouts: [AckKey: Task<Void, Never>] = [:]
     private var ackPeerBindings: [AckKey: String] = [:]
     private var expectedAckKeys: Set<AckKey> = []
-    private var earlyAcks: [AckKey: NearbyPhotoAck] = [:]
+    private var earlyAcks: [AckKey: EarlyAck] = [:]
     private var receivedManifests: [UUID: SyncPayload] = [:]
     private var bufferedResources: [UUID: [BufferedResource]] = [:]
 
@@ -921,21 +1098,30 @@ public final class NearbySync: PhotoSyncTransport {
             )
         }
 
-        guard ack.sha256.lowercased() == staged.item.sha256.lowercased() else {
+        let expectedSHA = staged.item.sha256.lowercased()
+        guard ack.sha256.lowercased() == expectedSHA else {
             return .failed(
                 reason: "對方回傳的 ACK SHA-256 與原傳送檔不一致。",
                 connectionLost: false
             )
         }
 
+        onEvent?(.photoConfirmed(
+            transferID: ackKey.transferID,
+            photoID: ackKey.photoID,
+            sha256: expectedSHA
+        ))
         return .confirmed
     }
 
     private func awaitAck(for key: AckKey, peerID: String) async -> NearbyPhotoAck? {
-        if let earlyAck = earlyAcks.removeValue(forKey: key) {
+        if let early = earlyAcks.removeValue(forKey: key) {
             expectedAckKeys.remove(key)
             ackPeerBindings.removeValue(forKey: key)
-            return earlyAck
+            guard early.fromPeerID == peerID else {
+                return nil
+            }
+            return early.ack
         }
 
         guard connectedPeerIDs.contains(peerID) else {
@@ -944,22 +1130,34 @@ public final class NearbySync: PhotoSyncTransport {
             return nil
         }
 
-        return await withCheckedContinuation { continuation in
-            if let existing = ackWaiters.removeValue(forKey: key) {
-                existing.resume(returning: nil)
-            }
-            expectedAckKeys.insert(key)
-            ackWaiters[key] = continuation
-            ackPeerBindings[key] = peerID
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if let existing = ackWaiters.removeValue(forKey: key) {
+                    existing.resume(returning: nil)
+                }
+                if Task.isCancelled {
+                    expectedAckKeys.remove(key)
+                    ackPeerBindings.removeValue(forKey: key)
+                    continuation.resume(returning: nil)
+                    return
+                }
+                expectedAckKeys.insert(key)
+                ackWaiters[key] = continuation
+                ackPeerBindings[key] = peerID
 
-            let timeoutTask = Task { @MainActor [weak self] in
-                let timeoutSeconds = self?.ackTimeout ?? NearbySync.defaultAckTimeout
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                guard !Task.isCancelled, let self else { return }
-                self.resolveAckWaiter(for: key, ack: nil)
+                let timeoutTask = Task { @MainActor [weak self] in
+                    let timeoutSeconds = self?.ackTimeout ?? NearbySync.defaultAckTimeout
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    self.resolveAckWaiter(for: key, ack: nil)
+                }
+                ackTimeouts[key]?.cancel()
+                ackTimeouts[key] = timeoutTask
             }
-            ackTimeouts[key]?.cancel()
-            ackTimeouts[key] = timeoutTask
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelAckWaiter(for: key)
+            }
         }
     }
 
@@ -1132,10 +1330,13 @@ public final class NearbySync: PhotoSyncTransport {
 
         case .ack(let ack):
             let key = AckKey(transferID: ack.transferID, photoID: ack.photoID)
+            guard let expectedPeerID = ackPeerBindings[key], expectedPeerID == fromPeerID else {
+                return
+            }
             if ackWaiters[key] != nil {
                 resolveAckWaiter(for: key, ack: ack)
             } else if expectedAckKeys.contains(key) {
-                earlyAcks[key] = ack
+                earlyAcks[key] = EarlyAck(fromPeerID: fromPeerID, ack: ack)
             }
         }
     }

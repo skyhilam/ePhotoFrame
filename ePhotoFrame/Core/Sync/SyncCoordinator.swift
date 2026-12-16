@@ -22,6 +22,7 @@ public final class SyncCoordinator {
     public weak var slideshowController: SlideshowController?
     public let iCloudTransport: (any PhotoSyncTransport)?
     public let nearbyTransport: (any PhotoSyncTransport)?
+    public var onPhotoConfirmed: (@MainActor (SyncTransportKind, UUID, UUID, String) -> Void)?
 
     private struct RetryContext {
         let retryablePhotoIDs: [UUID]
@@ -471,6 +472,9 @@ public final class SyncCoordinator {
 
         case .progress(let progress):
             setChannelState(.transferring(progress), for: kind)
+
+        case .photoConfirmed(let transferID, let photoID, let sha256):
+            onPhotoConfirmed?(kind, transferID, photoID, sha256)
 
         case .iCloudUploadConfirmed(let photoCount, let uploadedAt):
             if kind == .iCloudDrive {
