@@ -618,6 +618,164 @@ final class SendPlanTests: XCTestCase {
         midProcessPlan.useOriginals()
         XCTAssertEqual(midProcessPlan.step, .destination)
     }
+
+    private func createPendingBatch() throws -> PendingSendRecord {
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
+        let store = PendingSendStore(storage: library.storage)
+        return try store.create(items: [
+            PendingSendItem(
+                photoID: photo.id,
+                variant: .original,
+                originalFilename: photo.originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: data),
+                byteCount: data.count
+            )
+        ])
+    }
+
+    func testPendingSendStepGuardsAndDestinationResumeTransitions() throws {
+        let record = try createPendingBatch()
+        let plan = makePlan()
+
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertEqual(plan.delivery.activeBatchID, record.batchID)
+
+        plan.chooseDestination()
+        XCTAssertEqual(plan.step, .pending)
+        plan.review()
+        XCTAssertEqual(plan.step, .pending)
+        plan.startSending()
+        XCTAssertEqual(plan.step, .pending)
+        plan.useOriginals()
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertTrue(plan.originals.isEmpty)
+        plan.consent()
+        XCTAssertEqual(plan.step, .pending)
+        plan.restartAfterReadError()
+        XCTAssertEqual(plan.step, .pending)
+
+        plan.continueNearby()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertNil(plan.delivery.destination)
+
+        XCTAssertGreaterThan(plan.delivery.total, 0)
+        XCTAssertNotNil(plan.delivery.pendingRecord)
+        plan.review()
+        XCTAssertEqual(plan.step, .destination)
+        plan.useOriginals()
+        XCTAssertTrue(plan.originals.isEmpty)
+        XCTAssertEqual(plan.step, .destination)
+        plan.returnToPending()
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testInitWithInjectedPendingRecordAndResumeImmediatelyStartsAtDestination() throws {
+        let diskRecord = try createPendingBatch()
+        let plan = SendPlan(
+            library: library,
+            enhancer: enhancer,
+            keys: keys,
+            routes: routes,
+            pending: .pending(diskRecord),
+            resumeImmediately: true
+        )
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertEqual(plan.delivery.activeBatchID, diskRecord.batchID)
+        XCTAssertNil(plan.delivery.destination)
+        XCTAssertGreaterThan(plan.delivery.total, 0)
+
+        let injectedRecord = PendingSendRecord(batchID: UUID(), items: diskRecord.items)
+        let injectedPlan = SendPlan(
+            library: library,
+            enhancer: enhancer,
+            keys: keys,
+            routes: routes,
+            pending: .pending(injectedRecord),
+            resumeImmediately: true
+        )
+        XCTAssertEqual(injectedPlan.step, .destination)
+        XCTAssertEqual(injectedPlan.delivery.activeBatchID, injectedRecord.batchID)
+        XCTAssertNil(injectedPlan.delivery.destination)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testUnreadablePendingSendGuardsAndRestartAfterReadError() throws {
+        let store = PendingSendStore(storage: library.storage)
+        try Data("damaged".utf8).write(to: store.fileURL)
+
+        let plan = makePlan()
+        XCTAssertEqual(plan.step, .unreadable)
+
+        plan.chooseDestination()
+        XCTAssertEqual(plan.step, .unreadable)
+        plan.review()
+        XCTAssertEqual(plan.step, .unreadable)
+        plan.startSending()
+        XCTAssertEqual(plan.step, .unreadable)
+        plan.useOriginals()
+        XCTAssertEqual(plan.step, .unreadable)
+        XCTAssertTrue(plan.originals.isEmpty)
+        plan.consent()
+        XCTAssertEqual(plan.step, .unreadable)
+        plan.continueNearby()
+        XCTAssertEqual(plan.step, .unreadable)
+        plan.returnToPending()
+        XCTAssertEqual(plan.step, .unreadable)
+
+        plan.restartAfterReadError()
+        XCTAssertEqual(plan.step, .checking)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+
+        library.setMaster(false)
+        try Data("damaged".utf8).write(to: store.fileURL)
+        let masterOffPlan = makePlan()
+        XCTAssertEqual(masterOffPlan.step, .unreadable)
+        masterOffPlan.restartAfterReadError()
+        XCTAssertEqual(masterOffPlan.step, .destination)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testReviewAndDestinationGuardsWithExistingEditsAndActiveDelivery() async throws {
+        try mockSuccess()
+        let plan = makePlan()
+        XCTAssertEqual(plan.step, .checking)
+        plan.chooseDestination()
+        plan.startSending()
+        plan.returnToPending()
+        XCTAssertEqual(plan.step, .checking)
+
+        await plan.check()
+        XCTAssertEqual(plan.step, .consent)
+        plan.chooseDestination()
+        plan.startSending()
+        XCTAssertEqual(plan.step, .consent)
+
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertFalse(plan.edits.isEmpty)
+
+        plan.chooseDestination()
+        XCTAssertEqual(plan.step, .destination)
+        plan.returnToPending()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertEqual(plan.delivery.total, 0)
+
+        plan.review()
+        XCTAssertEqual(plan.step, .review)
+
+        plan.chooseDestination()
+        XCTAssertEqual(plan.step, .destination)
+        plan.delivery.select(.iCloudDrive, photos: plan.photos)
+        XCTAssertGreaterThan(plan.delivery.total, 0)
+        plan.review()
+        XCTAssertEqual(plan.step, .destination)
+
+        plan.startSending()
+        XCTAssertEqual(plan.step, .sending)
+    }
 }
 
 private struct UnexpectedKeyStore: APIKeyStore {
