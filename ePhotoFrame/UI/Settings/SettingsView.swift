@@ -10,7 +10,7 @@ struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                    KeyEditor(store: keys)
+                    KeyEditor(store: keys, checker: GeminiImageClient())
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Label("iCloud Drive", systemImage: "icloud")
                             .font(Theme.Typography.action)

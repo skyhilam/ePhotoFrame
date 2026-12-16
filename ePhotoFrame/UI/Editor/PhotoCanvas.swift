@@ -59,7 +59,11 @@ struct PhotoCanvas: View {
         .alert(canEnhance ? "未修圖，傳送時處理" : "將直接傳送原相", isPresented: $showHint) {
             Button("知道了", role: .cancel) {}
         } message: {
-            Text(canEnhance ? "你同意上傳至 Google 後才會修圖，完成後即可比較。" : "開啟 AI 自動修圖後，可在傳送時修圖。")
+            Text(
+                canEnhance
+                    ? "你同意經第三方代理（\(GeminiImageClient.proxyHost)）將相片與 API Key 轉交 Google 後才會修圖，完成後即可比較。"
+                    : "開啟 AI 自動修圖後，可在傳送時選擇修圖或直接傳原相。"
+            )
         }
     }
 

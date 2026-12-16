@@ -137,6 +137,224 @@ final class SendPlanTests: XCTestCase {
         }
     }
 
+    func testHTTP400InvalidKeyOffersKeyChangeWithoutGenericMessage() async throws {
+        let payload = #"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(payload.utf8))
+        }
+
+        let plan = makePlan()
+        await plan.check()
+        plan.consent()
+        await plan.process()
+
+        XCTAssertEqual(plan.step, .issue)
+        XCTAssertTrue(plan.needsKey)
+        XCTAssertFalse(plan.issue.contains("Google 未能完成修圖"))
+        XCTAssertFalse(plan.issue.contains("請稍後再試"))
+        XCTAssertTrue(plan.issue.contains("GEM-KEY-INVALID"))
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        plan.useOriginals()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertTrue(plan.selectedEdits.isEmpty)
+    }
+
+    func testIssueMetadataSuppressesRetryForUnknownAndLocationAndResetsAfterKeySaved() async throws {
+        // 1. 未知 400：不允許/不建議重試，提供安全建議
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"code":400,"message":"opaque-server-detail"}}"#.utf8))
+        }
+        let unknownPlan = makePlan()
+        await unknownPlan.check()
+        unknownPlan.consent()
+        await unknownPlan.process()
+        XCTAssertEqual(unknownPlan.step, .issue)
+        XCTAssertEqual(unknownPlan.issueCategory, .unknown)
+        XCTAssertFalse(unknownPlan.issueAllowsRetry)
+        XCTAssertFalse(unknownPlan.issueRecommendsRetry)
+        XCTAssertFalse((unknownPlan.issueSuggestion ?? "").contains("重試"))
+        XCTAssertFalse((unknownPlan.issueSuggestion ?? "").contains("稍後再試"))
+        XCTAssertFalse((unknownPlan.issueSuggestion ?? "").contains("opaque-server-detail"))
+
+        // 2. 地區不支援：公開 locationUnsupported 類別以顯示官方支援地區連結，且不建議重試
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#.utf8))
+        }
+        let locationPlan = makePlan()
+        await locationPlan.check()
+        locationPlan.consent()
+        await locationPlan.process()
+        XCTAssertEqual(locationPlan.step, .issue)
+        XCTAssertEqual(locationPlan.issueCategory, .locationUnsupported)
+        XCTAssertFalse(locationPlan.issueAllowsRetry)
+        XCTAssertFalse(locationPlan.issueRecommendsRetry)
+        XCTAssertTrue((locationPlan.issueSuggestion ?? "").contains("支援地區"))
+
+        // 3. 代理 403：需更換或白名單化 Key；儲存新 Key 後清除舊類別並允許主按鈕重試
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":"Forbidden"}"#.utf8))
+        }
+        let proxyPlan = makePlan()
+        await proxyPlan.check()
+        proxyPlan.consent()
+        await proxyPlan.process()
+        XCTAssertEqual(proxyPlan.step, .issue)
+        XCTAssertEqual(proxyPlan.issueCategory, .proxyForbidden)
+        XCTAssertTrue(proxyPlan.needsKey)
+        XCTAssertTrue((proxyPlan.issueSuggestion ?? "").contains(GeminiImageClient.proxyHost))
+        XCTAssertFalse(proxyPlan.issueRecommendsRetry)
+
+        try keys.saveAPIKey("AIza-NEW-WHITELISTED")
+        proxyPlan.keySaved()
+        XCTAssertFalse(proxyPlan.needsKey)
+        XCTAssertNil(proxyPlan.issueCategory)
+        XCTAssertNil(proxyPlan.issueSuggestion)
+        XCTAssertTrue(proxyPlan.issueAllowsRetry)
+        XCTAssertTrue(proxyPlan.issueRecommendsRetry)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        // 4. 413 檔案過大與圖片格式錯誤：不建議重試，保留安全建議
+        for (status, body, expectedCategory) in [
+            (413, #"{"error":"Payload too large"}"#, GeminiErrorCategory.payloadTooLarge),
+            (400, #"{"error":{"code":400,"message":"Unsupported MIME type: image/heic"}}"#, GeminiErrorCategory.imageRejected),
+            (400, #"{"error":{"code":"parameter_unknown","message":"Unknown field"}}"#, GeminiErrorCategory.invalidRequest)
+        ] {
+            MockURLProtocol.setHandler { request, _ in
+                let url = try XCTUnwrap(request.url)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+                return (try XCTUnwrap(response), Data(body.utf8))
+            }
+            let rejectedPlan = makePlan()
+            await rejectedPlan.check()
+            rejectedPlan.consent()
+            await rejectedPlan.process()
+            XCTAssertEqual(rejectedPlan.step, .issue)
+            XCTAssertEqual(rejectedPlan.issueCategory, expectedCategory)
+            XCTAssertFalse(rejectedPlan.issueAllowsRetry)
+            XCTAssertFalse(rejectedPlan.issueRecommendsRetry)
+            XCTAssertNotNil(rejectedPlan.issueSuggestion)
+        }
+
+        // 5. 503 伺服器暫時失敗：允許並推薦重試
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"message":"backend-secret"}}"#.utf8))
+        }
+        let serverPlan = makePlan()
+        await serverPlan.check()
+        serverPlan.consent()
+        await serverPlan.process()
+        XCTAssertEqual(serverPlan.step, .issue)
+        XCTAssertNil(serverPlan.issueCategory)
+        XCTAssertFalse(serverPlan.needsKey)
+        XCTAssertTrue(serverPlan.issueAllowsRetry)
+        XCTAssertTrue(serverPlan.issueRecommendsRetry)
+        XCTAssertFalse((serverPlan.issueSuggestion ?? "").contains("backend-secret"))
+    }
+
+    func testHTTP400AndProxyIssuesOfferSpecificReasonsWithoutAutomaticRetry() async throws {
+        struct ErrorCase {
+            let status: Int
+            let body: String
+            let expectedNeedsKey: Bool
+            let expectedCode: String
+            let expectedSubstring: String
+            let forbidRetryText: Bool
+        }
+
+        let cases: [ErrorCase] = [
+            ErrorCase(
+                status: 400,
+                body: #"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#,
+                expectedNeedsKey: false,
+                expectedCode: "GEM-LOCATION",
+                expectedSubstring: "不支援此所在地",
+                forbidRetryText: true
+            ),
+            ErrorCase(
+                status: 400,
+                body: #"{"error":{"code":403,"message":"Requests from this iOS client application are blocked.","details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#,
+                expectedNeedsKey: true,
+                expectedCode: "GEM-KEY-IOS",
+                expectedSubstring: "iOS 應用程式限制",
+                forbidRetryText: true
+            ),
+            ErrorCase(
+                status: 403,
+                body: #"{"error":"Forbidden"}"#,
+                expectedNeedsKey: true,
+                expectedCode: "GEM-PROXY-FORBIDDEN",
+                expectedSubstring: "白名單",
+                forbidRetryText: true
+            ),
+            ErrorCase(
+                status: 403,
+                body: #"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#,
+                expectedNeedsKey: false,
+                expectedCode: "GEM-PERMISSION",
+                expectedSubstring: "拒絕存取",
+                forbidRetryText: true
+            ),
+            ErrorCase(
+                status: 413,
+                body: #"{"error":"Request entity too large"}"#,
+                expectedNeedsKey: false,
+                expectedCode: "GEM-PAYLOAD-TOO-LARGE",
+                expectedSubstring: "過大",
+                forbidRetryText: true
+            ),
+            ErrorCase(
+                status: 400,
+                body: #"{"error":{"code":400,"message":"private-detail-secret-string prompt and image data"}}"#,
+                expectedNeedsKey: false,
+                expectedCode: "GEM-UNKNOWN",
+                expectedSubstring: "無法安全判斷",
+                forbidRetryText: true
+            )
+        ]
+
+        for testCase in cases {
+            MockURLProtocol.setHandler { request, _ in
+                let url = try XCTUnwrap(request.url)
+                let response = HTTPURLResponse(url: url, statusCode: testCase.status, httpVersion: nil, headerFields: nil)
+                return (try XCTUnwrap(response), Data(testCase.body.utf8))
+            }
+
+            let plan = makePlan()
+            await plan.check()
+            plan.consent()
+            await plan.process()
+
+            XCTAssertEqual(plan.step, .issue)
+            XCTAssertEqual(plan.needsKey, testCase.expectedNeedsKey)
+            XCTAssertTrue(plan.issue.contains(testCase.expectedCode))
+            XCTAssertTrue(plan.issue.contains(testCase.expectedSubstring))
+            XCTAssertFalse(plan.issue.contains("private-detail-secret-string"))
+            XCTAssertFalse(plan.issue.contains("Google 未能完成修圖"))
+            if testCase.forbidRetryText {
+                XCTAssertFalse(plan.issue.contains("請稍後再試"))
+                XCTAssertFalse(plan.issue.contains("重試"))
+            }
+            XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+            plan.useOriginals()
+            await plan.process()
+            XCTAssertEqual(plan.step, .destination)
+            XCTAssertTrue(plan.selectedEdits.isEmpty)
+            XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        }
+    }
+
     func testChangedOptionsOrMasterAfterConsentRejectUpload() async throws {
         let photo = try XCTUnwrap(library.selectedPhoto)
         for changeMaster in [false, true] {
