@@ -10,9 +10,16 @@ struct EditorPreview {
     let matchesSettings: Bool
     let identical: Bool
     let skippedReasons: [EnhancementSkipReason]
+    let canRequestEdit: Bool
 
     static let unchanged = "AI 回圖與原相相同，沒有可見變化"
-    static let redo = "要按目前設定重修，請返回後重新傳送並同意修圖。"
+    var redo: String {
+        if !masterEnabled { return "要重修，請返回開啟 AI 修圖，再傳送並同意修圖。" }
+        if !skippedReasons.isEmpty && !canRequestEdit {
+            return "要重修，請返回選擇適用的修圖項目，再傳送並同意修圖。"
+        }
+        return "要按目前設定重修，請返回後重新傳送並同意修圖。"
+    }
     var changeNotice: String? { identical ? Self.unchanged : nil }
 
     var result: PhotoResult {
@@ -31,6 +38,7 @@ struct EditorPreview {
             storage.thumbnail(for: $0, isProcessed: true, maxPixelSize: 2048)
         }
         var matches = false
+        var canRequestEdit = masterEnabled && photo.options.hasAnyEnabled
         var identical = false
         var reasons: [EnhancementSkipReason] = []
         if !masterEnabled {
@@ -45,6 +53,7 @@ struct EditorPreview {
                     for: photo.options, masterEnabled: masterEnabled, imageData: data, filename: photo.originalFilename
                 )
                 reasons = plan.skippedReasons
+                canRequestEdit = plan.shouldCallAPI
                 if plan.shouldCallAPI && !Task.isCancelled {
                     let fingerprint = await EnhancementCoordinator.makeFingerprint(
                         originalData: data, effectiveOptions: plan.effectiveOptions
@@ -57,7 +66,8 @@ struct EditorPreview {
             }
         }
         return EditorPreview(photo: photo, original: original, processed: processed, masterEnabled: masterEnabled,
-                             matchesSettings: matches, identical: identical, skippedReasons: reasons)
+                             matchesSettings: matches, identical: identical, skippedReasons: reasons,
+                             canRequestEdit: canRequestEdit)
     }
 
     // Compare oriented pixels at full resolution. Two identical thumbnails

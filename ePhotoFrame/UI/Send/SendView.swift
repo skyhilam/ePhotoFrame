@@ -9,6 +9,8 @@ struct SendView: View {
     @State private var confirmingAbandon = false
     @State private var confirmingRemoval = false
     @State private var editingKey = false
+    @State private var showingHost = false
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -43,9 +45,14 @@ struct SendView: View {
         .disabled(changingFiles)
         .interactiveDismissDisabled(plan.step == .sending || plan.step == .processing || changingFiles)
         .onChange(of: plan.step) { _, newStep in
+            showingHost = false
             editingKey = false
             if newStep != .destination { checkedFiles = false }
             if newStep == .review || newStep == .pending { session.sync.stopNearbyBrowsing() }
+        }
+        .onChange(of: plan.route) { _, _ in showingHost = false }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { showingHost = false }
         }
         .task(id: plan.step) { [step = plan.step] in
             guard !Task.isCancelled else { return }
@@ -70,7 +77,10 @@ struct SendView: View {
             default: break
             }
         }
-        .onDisappear { session.sync.stopNearbyBrowsing() }
+        .onDisappear {
+            showingHost = false
+            session.sync.stopNearbyBrowsing()
+        }
     }
 
     private func close() {
@@ -123,9 +133,11 @@ struct SendView: View {
             }
         case .processing:
             currentThumbnail
-            progress("Google Gemini 正在修圖", done: plan.processed, total: plan.uploads.count)
+            progress("正在修圖", done: plan.processed, total: plan.uploads.count)
             if let route = plan.route {
-                Text(RouteCopy(route: route).processing)
+                let copy = RouteCopy(route: route)
+                Label(copy.modeName, systemImage: "network").font(Theme.Typography.action)
+                Text(copy.processing)
                     .foregroundStyle(Theme.Text.secondary)
                     .privacySensitive()
             }
@@ -162,6 +174,7 @@ struct SendView: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.Text.secondary)
                     .privacySensitive()
+                destinationCheck(route)
             }
             if plan.issueAllowsRetry {
                 if plan.issueRecommendsRetry && !plan.needsKey {
@@ -185,7 +198,13 @@ struct SendView: View {
         case .destination:
             if delivery.pendingRecord != nil && !checkedFiles {
                 ProgressView("正在核對本機檔案…")
+            } else if plan.outdatedReviewIndex != nil {
+                Label("相片或設定已更改，請重新確認傳送版本。", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Theme.Status.warning)
+                Button("返回比較預覽") { plan.review() }
+                    .buttonStyle(GoldButtonStyle())
             } else {
+                if delivery.total == 0 { resultSummary }
                 DestinationView(session: session, plan: plan, delivery: delivery)
             }
         case .sending:
@@ -199,6 +218,40 @@ struct SendView: View {
         }
     }
 
+    private var resultSummary: some View {
+        let groups = Dictionary(grouping: plan.photos) { photo in
+            let version = plan.usesEdit(photo.id) ? "用修圖" : "用原相"
+            return "\(version) · \(plan.resultTitle(for: photo.id))"
+        }
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            ForEach(groups.keys.sorted(), id: \.self) { title in
+                if let photos = groups[title], let first = photos.first, let result = plan.results[first.id] {
+                    Label("\(photos.count) 張\(title)", systemImage: result.symbol)
+                        .foregroundStyle(result.tint)
+                        .font(Theme.Typography.label)
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Theme.Space.gutter)
+        .galleryPanel()
+    }
+
+    @ViewBuilder
+    private func destinationCheck(_ route: GeminiRoute) -> some View {
+        Button { showingHost.toggle() } label: {
+            Label(showingHost ? "收起目的地" : "核對目的地", systemImage: showingHost ? "eye.slash" : "eye")
+                .font(Theme.Typography.label)
+                .frame(minHeight: Theme.Space.tap)
+        }
+        if showingHost {
+            Text(route.displayHost)
+                .font(Theme.Typography.body)
+                .privacySensitive()
+        }
+    }
+
     private var existingEditsButton: some View {
         Button {
             plan.useExistingEdits()
@@ -206,7 +259,7 @@ struct SendView: View {
             VStack(spacing: Theme.Space.xs) {
                 Label("使用已有修圖（\(plan.existingEdits.count) 張）", systemImage: "photo.on.rectangle")
                     .font(Theme.Typography.action)
-                Text("這些修圖可能來自早前的設定。你可逐張比較，不會重新修圖。")
+                Text("不用 Key，不會重修。舊修圖預設不套用，可逐張選用。")
                     .font(.subheadline)
                     .foregroundStyle(Theme.Text.secondary)
             }
@@ -398,13 +451,16 @@ struct SendView: View {
                 Label("可能會使用你的 API 額度或產生費用。", systemImage: "creditcard")
                     .font(Theme.Typography.action)
                 Divider()
-                Label(copy.consent(count: remaining.count), systemImage: "network")
+                Label(copy.modeName, systemImage: "network")
+                    .font(Theme.Typography.action)
+                Text(copy.consent(count: remaining.count))
                     .privacySensitive()
+                destinationCheck(route)
                 if !plan.edits.isEmpty {
                     Label("另有 \(plan.edits.count) 張會沿用本機版本，無需再次上傳或收費。", systemImage: "arrow.triangle.2.circlepath")
                 }
                 Label("修圖失敗時不會自動重送。", systemImage: "arrow.clockwise")
-                Label("請求設為 store: false，要求 Google 不儲存這次互動。原相會保留在裝置。", systemImage: "lock.shield")
+                Label("會要求 Google 不儲存這次互動。原相會保留在裝置。", systemImage: "lock.shield")
             }
             .font(.subheadline)
             .multilineTextAlignment(.leading)

@@ -39,15 +39,28 @@ struct ComparisonView: View {
                 let selected = plan.usesEdit(id)
                 let result = plan.results[id] ?? preview.result
                 VStack(spacing: Theme.Space.xs) {
+                    if let failure = plan.priorFailures[id] {
+                        Label("本次修圖失敗 · \(failure)", systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.Typography.label)
+                            .foregroundStyle(Theme.Status.danger)
+                    }
                     Label(plan.resultTitle(for: id), systemImage: result.symbol)
                         .font(Theme.Typography.action)
                         .foregroundStyle(result.tint)
                     Text(selected ? "目前用修圖" : "目前用原相")
                         .font(Theme.Typography.label)
+                    if result == .stale, !preview.skippedReasons.isEmpty {
+                        Text(preview.skippedReasons.map(\.explanation).joined(separator: "、"))
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Text.secondary)
+                    }
                     if let notice = preview.changeNotice {
                         Text(notice).font(Theme.Typography.body)
                     }
                 }
+                .padding(Theme.Space.md)
+                .frame(maxWidth: .infinity)
+                .galleryPanel()
                 .accessibilityElement(children: .combine)
                 if let original = preview.original, let processed = preview.processed {
                     PhotoSplit(original: original, processed: processed, split: $split)
@@ -64,7 +77,7 @@ struct ComparisonView: View {
                         .font(Theme.Typography.body)
                         .foregroundStyle(Theme.Text.secondary)
                     if result == .stale {
-                        Text("修圖與目前設定不符。\(EditorPreview.redo)")
+                        Text("修圖與目前設定不符。\(preview.redo)")
                             .font(Theme.Typography.body)
                             .foregroundStyle(Theme.Text.secondary)
                     }
@@ -78,8 +91,10 @@ struct ComparisonView: View {
                             }
                         }
                     }
+                } else if preview.original == nil {
+                    Text("無法讀取原相，請返回並重新加入相片。")
                 } else {
-                    Text("請檢查本機檔案，或改用原相繼續。")
+                    Text("無法讀取修圖，可改用原相繼續。")
                 }
                 Button {
                     guard plan.reviewIndex == index else { return }
@@ -90,6 +105,7 @@ struct ComparisonView: View {
                     Label(available ? next : "這張改用原相並繼續", systemImage: last ? "checkmark" : "arrow.right")
                 }
                 .buttonStyle(GoldButtonStyle())
+                .disabled(preview.original == nil)
                 .keyboardShortcut(.rightArrow, modifiers: .command)
             } else {
                 ProgressView("正在核對修圖設定…")

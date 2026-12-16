@@ -57,7 +57,9 @@ final class SendPlan {
     private(set) var uploads: [Photo] = []
     private(set) var edits: [UUID: Photo] = [:]
     private(set) var results: [UUID: PhotoResult] = [:]
+    private(set) var priorFailures: [UUID: String] = [:]
     private var selectedOldEdits: Set<UUID> = []
+    private var reviewedMaster: [UUID: Bool] = [:]
     private(set) var checked = 0
     private(set) var processed = 0
     private(set) var issue = ""
@@ -141,8 +143,9 @@ final class SendPlan {
 
     private func findExistingEdits() {
         existingEdits = [:]
+        let current = Dictionary(library.photos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for photo in photos {
-            guard let candidate = library.photos.first(where: { $0.id == photo.id }),
+            guard let candidate = current[photo.id],
                   candidate.originalFilename == photo.originalFilename else { continue }
             if let name = candidate.processedFilename, !name.isEmpty,
                library.storage.processedFileExists(filename: name) {
@@ -155,7 +158,7 @@ final class SendPlan {
         guard !usingExistingEdits, delivery.total == 0, !existingEdits.isEmpty else { return false }
         switch step {
         case .checking, .missingKey, .consent, .issue, .unreadable: return true
-        case .destination: return existingEdits.count > edits.count
+        case .destination: return existingEdits.count > edits.count || results.values.contains(.stale)
         default: return false
         }
     }
@@ -173,6 +176,7 @@ final class SendPlan {
         for photo in photos {
             let id = photo.id
             if let candidate = existingEdits[id] {
+                if case .failed(let detail) = results[id] { priorFailures[id] = detail }
                 if candidate != edits[id], results[id]?.canUseEdit == true { results[id] = nil }
             } else if results[id] == nil || results[id]?.canUseEdit == true {
                 results[id] = .usedOriginal([])
@@ -187,10 +191,26 @@ final class SendPlan {
     var reviewPhotos: [Photo] { photos.compactMap { edits[$0.id] } }
     var selectedEdits: [UUID: Photo] { edits.filter { usesEdit($0.key) } }
 
+    // Another window can change a previously reviewed photo while a later
+    // page is visible. Require a new local comparison before choosing a target.
+    var outdatedReviewIndex: Int? {
+        guard delivery.total == 0, !reviewedMaster.isEmpty else { return nil }
+        let current = Set(library.photos)
+        return reviewPhotos.firstIndex { photo in
+            guard let enabled = reviewedMaster[photo.id] else { return false }
+            return enabled != library.aiSettings.masterEnabled || !current.contains(photo)
+        }
+    }
+
     func usesEdit(_ id: UUID) -> Bool {
         guard edits[id] != nil, !originals.contains(id) else { return false }
-        return results[id]?.canUseEdit == true ||
-            (usingExistingEdits && results[id] == .stale && selectedOldEdits.contains(id))
+        // Delivery allows the existing-edits path even with AI off. Only
+        // an explicit choice on a stale preview may bypass the master switch.
+        if usingExistingEdits {
+            if results[id] == .stale { return selectedOldEdits.contains(id) }
+            guard library.aiSettings.masterEnabled else { return false }
+        }
+        return results[id]?.canUseEdit == true
     }
 
     func selectEdit(_ selected: Bool, for id: UUID) {
@@ -210,6 +230,7 @@ final class SendPlan {
 
     func resultTitle(for id: UUID) -> String {
         if results[id] == .stale && usesEdit(id) { return "已選舊修圖" }
+        if results[id] == .reusedCached && !usesEdit(id) { return "已有符合設定的修圖" }
         return results[id]?.title ?? "本次未修圖"
     }
 
@@ -219,6 +240,7 @@ final class SendPlan {
         guard step == .review, let previous = edits[id],
               library.photos.contains(photo), library.aiSettings.masterEnabled == preview.masterEnabled else { return }
         if previous != photo || preview.matchesSettings { selectedOldEdits.remove(id) }
+        reviewedMaster[id] = preview.masterEnabled
         edits[id] = photo
         if preview.original == nil || preview.processed == nil {
             selectedOldEdits.remove(id)
@@ -344,6 +366,10 @@ final class SendPlan {
             issueAllowsRetry = true
             issueRecommendsRetry = true
             guard validateSettings(for: photo) else { return }
+            guard let approvedRoute else {
+                handleConsentRequiredInProcess()
+                return
+            }
             do {
                 let outcome = try await enhancer.enhance(photoID: photo.id, approvedRoute: approvedRoute)
                 guard step == .processing, !stopped, !Task.isCancelled, validateSettings(for: photo) else { return }
@@ -351,46 +377,34 @@ final class SendPlan {
                 processed += 1
             } catch {
                 guard !stopped, !Task.isCancelled else { return }
-                switch error {
-                case AIError.consentRequired:
+                guard let failure = error as? AIError else {
+                    results[photo.id] = .failed("無法讀取或儲存相片")
+                    issue = "未能讀取或儲存相片，請檢查裝置的可用空間。"
+                    step = .issue
+                    return
+                }
+                switch failure {
+                case .consentRequired:
                     handleConsentRequiredInProcess()
                     return
-                case AIError.routeUnavailable:
+                case .routeUnavailable:
                     setRouteUnavailableIssue()
                     return
-                case let AIError.rejected(_, category):
+                case .rejected(_, let category):
                     needsKey = category.needsKeyChange
                     issueCategory = category
-                    issue = error.localizedDescription
-                    issueSuggestion = category.recoverySuggestion
                     issueAllowsRetry = category.allowsRetry
                     issueRecommendsRetry = false
-                case AIError.server(let status, _) where status >= 500:
-                    issue = "Gemini 伺服器暫時未能完成修圖（HTTP \(status)），請稍後再試或改用原相。"
-                    issueSuggestion = AIError.server(status: status, message: "").recoverySuggestion
-                    issueAllowsRetry = true
-                    issueRecommendsRetry = true
-                case let error as AIError:
-                    needsKey = error == .unauthorized || error == .missingKey
-                    issue = error.localizedDescription
-                    issueSuggestion = error.recoverySuggestion
+                default:
+                    needsKey = failure == .unauthorized || failure == .missingKey
                     issueAllowsRetry = !needsKey
                     issueRecommendsRetry = !needsKey
-                default:
-                    issue = "未能讀取或儲存相片，請檢查裝置的可用空間。"
-                    issueAllowsRetry = true
-                    issueRecommendsRetry = true
                 }
-                if let failure = error as? AIError, let approvedRoute {
-                    let mode = RouteCopy(route: approvedRoute).modeName
-                    let detail = failure.httpStatus.map { "\(mode) · HTTP \($0)" } ?? mode
-                    results[photo.id] = .failed(detail)
-                    if failure != .missingKey {
-                        issue = "\(detail)\n" + failure.sendReason
-                    }
-                } else {
-                    results[photo.id] = .failed("無法讀取或儲存相片")
-                }
+                issueSuggestion = failure.recoverySuggestion
+                let mode = RouteCopy(route: approvedRoute).modeName
+                let detail = failure.httpStatus.map { "\(mode) · HTTP \($0)" } ?? mode
+                results[photo.id] = .failed(detail)
+                issue = failure == .missingKey ? failure.sendReason : "\(detail)\n" + failure.sendReason
                 step = .issue
                 return
             }
@@ -477,6 +491,7 @@ final class SendPlan {
 
     func review() {
         guard step == .destination, delivery.total == 0, !edits.isEmpty else { return }
+        if let index = outdatedReviewIndex { reviewIndex = index }
         step = .review
     }
 

@@ -38,7 +38,7 @@ struct PhotoCanvas: View {
     private func badge(_ preview: EditorPreview) -> String {
         if holding { return "正查看原相" }
         let version = preview.matchesSettings ? "用修圖" : "用原相"
-        let status = preview.changeNotice ?? preview.result.title
+        let status = preview.result == .stale ? preview.result.title : preview.changeNotice ?? preview.result.title
         return "\(version) · \(status)"
     }
 
@@ -56,7 +56,7 @@ struct PhotoCanvas: View {
                     .onKeyPress(.rightArrow) { adjust(forward: true); return .handled }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("第 \(index) 張相片，共 \(total) 張")
-                    .accessibilityHint(comparing ? "向上或向下掃以移動分隔線" : "向上或向下掃以切換相片")
+                    .accessibilityHint(comparing ? "左邊原相，右邊修圖。向上或向下掃以移動分隔線" : "向上或向下掃以切換相片")
                     .accessibilityValue(comparing ? "分隔線位置 \(Int(split * 100))%" : "")
                     .accessibilityAdjustableAction { direction in
                         adjust(forward: direction == .increment)
@@ -149,7 +149,7 @@ struct PhotoCanvas: View {
         if let notice = preview.changeNotice { lines.append(notice) }
         if comparing { lines.append("左邊是原相，右邊是修圖。") }
         if preview.result == .stale {
-            lines.append("修圖與目前設定不符。請按「傳送」並同意按目前設定重修。")
+            lines.append("修圖與目前設定不符。\(preview.redo)")
         }
         return lines.joined(separator: "\n")
     }
@@ -188,7 +188,7 @@ struct PhotoCanvas: View {
             }
             Spacer()
             HStack(spacing: 0) {
-                Text(String(format: "%02d / %02d", index, total))
+                Text(comparing ? "左原相 · 右修圖" : String(format: "%02d / %02d", index, total))
                     .font(Theme.Typography.label.monospacedDigit())
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
@@ -268,22 +268,28 @@ struct PhotoSplit: View {
             let size = proxy.size
             let rect = Self.bounds(original: CGSize(width: original.width, height: original.height),
                                    processed: CGSize(width: processed.width, height: processed.height), in: size)
-            let x = rect.minX + rect.width * split
+            let offset = rect.width * split
+            let maskWidth = split <= 0 ? 0 : split >= 1 ? size.width : rect.minX + offset
             let handle = min(36, rect.width, rect.height)
             ZStack {
                 layer(processed, size: size)
                 layer(original, size: size)
-                    .mask(alignment: .leading) { Rectangle().frame(width: x) }
-                Rectangle()
-                    .fill(.white)
-                    .frame(width: 2, height: rect.height)
-                    .shadow(color: .black, radius: 2)
-                    .position(x: x, y: rect.midY)
-                Image(systemName: "arrow.left.and.right")
-                    .font(.callout.bold())
-                    .frame(width: handle, height: handle)
-                    .photoGlass()
-                    .position(x: min(rect.maxX - handle / 2, max(rect.minX + handle / 2, x)), y: rect.midY)
+                    .mask(alignment: .leading) { Rectangle().frame(width: maskWidth) }
+                ZStack {
+                    Rectangle()
+                        .fill(.white)
+                        .frame(width: 2, height: rect.height)
+                        .shadow(color: .black, radius: 2)
+                        .position(x: offset, y: rect.height / 2)
+                    Image(systemName: "arrow.left.and.right")
+                        .font(.callout.bold())
+                        .frame(width: handle, height: handle)
+                        .photoGlass()
+                        .position(x: min(rect.width - handle / 2, max(handle / 2, offset)), y: rect.height / 2)
+                }
+                .frame(width: rect.width, height: rect.height)
+                .clipped()
+                .position(x: rect.midX, y: rect.midY)
             }
             .contentShape(Rectangle())
             .simultaneousGesture(DragGesture(minimumDistance: 5).onChanged { value in
