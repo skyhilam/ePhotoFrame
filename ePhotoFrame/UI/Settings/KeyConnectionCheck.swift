@@ -70,10 +70,9 @@ final class KeyConnectionCheck {
     private(set) var state = State.idle
     private(set) var route: GeminiRoute?
 
-    // 暫時為 routes 設預設值，待下一步 KeyEditor 更新注入後再行移除。
     init(
         store: any APIKeyStore,
-        routes: any GeminiEndpointStore = KeychainGeminiEndpointStore(),
+        routes: any GeminiEndpointStore,
         checker: any GeminiModelChecking
     ) {
         self.store = store
