@@ -11,10 +11,13 @@ final class SendPlan {
 
     let photos: [Photo]
     let keys: any APIKeyStore
+    let routes: any GeminiEndpointStore
     private let library: LibraryStore
     private let enhancer: EnhancementCoordinator
     private var stopped = false
     private(set) var step: Step
+    private(set) var route: GeminiRoute?
+    private var approvedRoute: GeminiRoute?
     private(set) var uploads: [Photo] = []
     private(set) var edits: [UUID: Photo] = [:]
     private(set) var checked = 0
@@ -28,10 +31,17 @@ final class SendPlan {
     var originals: Set<UUID> = []
     var reviewIndex = 0
 
-    init(library: LibraryStore, enhancer: EnhancementCoordinator, keys: any APIKeyStore) {
+    // 暫時為 routes 設預設值，待下一步 RootView 更新注入後再行移除。
+    init(
+        library: LibraryStore,
+        enhancer: EnhancementCoordinator,
+        keys: any APIKeyStore,
+        routes: any GeminiEndpointStore = KeychainGeminiEndpointStore()
+    ) {
         self.library = library
         self.enhancer = enhancer
         self.keys = keys
+        self.routes = routes
         photos = library.photos
         step = library.aiSettings.masterEnabled && photos.contains(where: { $0.options.hasAnyEnabled })
             ? .checking : .destination
@@ -48,7 +58,7 @@ final class SendPlan {
                 // Core checks effective options and the cached fingerprint
                 // before requiring consent. This pass cannot make API calls.
                 do {
-                    let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: false)
+                    let outcome = try await enhancer.enhance(photoID: photo.id, approvedRoute: nil)
                     guard step == .checking, !stopped, !Task.isCancelled, validateSettings(for: photo) else { return }
                     record(outcome, for: photo)
                 } catch AIError.consentRequired {
@@ -91,6 +101,13 @@ final class SendPlan {
 
     func checkKey() {
         do {
+            route = try routes.loadRoute()
+        } catch {
+            setRouteUnavailableIssue()
+            return
+        }
+
+        do {
             let hasKey = try keys.loadAPIKey() != nil
             issue = hasKey ? "" : "尚未設定 Gemini API Key。你也可以跳過修圖，直接傳原相。"
             step = hasKey ? .consent : .missingKey
@@ -109,6 +126,12 @@ final class SendPlan {
 
     func consent() {
         guard step == .consent else { return }
+        guard let route else {
+            setRouteUnavailableIssue()
+            return
+        }
+        approvedRoute = route
+        issue = ""
         step = .processing
     }
 
@@ -139,13 +162,19 @@ final class SendPlan {
             issueRecommendsRetry = true
             guard validateSettings(for: photo) else { return }
             do {
-                let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: true)
+                let outcome = try await enhancer.enhance(photoID: photo.id, approvedRoute: approvedRoute)
                 guard step == .processing, !stopped, !Task.isCancelled, validateSettings(for: photo) else { return }
                 record(outcome, for: photo)
                 processed += 1
             } catch {
                 guard !stopped, !Task.isCancelled else { return }
                 switch error {
+                case AIError.consentRequired:
+                    handleConsentRequiredInProcess()
+                    return
+                case AIError.routeUnavailable:
+                    setRouteUnavailableIssue()
+                    return
                 case let AIError.rejected(_, category):
                     needsKey = category.needsKeyChange
                     issueCategory = category
@@ -154,7 +183,7 @@ final class SendPlan {
                     issueAllowsRetry = category.allowsRetry
                     issueRecommendsRetry = false
                 case AIError.server(let status, _) where status >= 500:
-                    issue = "Google 伺服器暫時未能完成修圖（HTTP \(status)），請稍後再試或改用原相。"
+                    issue = "Gemini 伺服器暫時未能完成修圖（HTTP \(status)），請稍後再試或改用原相。"
                     issueSuggestion = AIError.server(status: status, message: "").recoverySuggestion
                     issueAllowsRetry = true
                     issueRecommendsRetry = true
@@ -174,6 +203,34 @@ final class SendPlan {
             }
         }
         if !stopped && !Task.isCancelled { finishEditing() }
+    }
+
+    private func handleConsentRequiredInProcess() {
+        approvedRoute = nil
+        do {
+            route = try routes.loadRoute()
+            needsKey = false
+            issueCategory = nil
+            issueSuggestion = nil
+            issueAllowsRetry = true
+            issueRecommendsRetry = true
+            issue = "連線路線已更改，請重新確認"
+            step = .consent
+        } catch {
+            setRouteUnavailableIssue()
+        }
+    }
+
+    private func setRouteUnavailableIssue() {
+        route = nil
+        approvedRoute = nil
+        needsKey = false
+        issueCategory = nil
+        issue = AIError.routeUnavailable.localizedDescription
+        issueSuggestion = AIError.routeUnavailable.recoverySuggestion
+        issueAllowsRetry = false
+        issueRecommendsRetry = false
+        step = .issue
     }
 
     private func record(_ outcome: EnhancementOutcome, for photo: Photo) {

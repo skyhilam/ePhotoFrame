@@ -1,6 +1,6 @@
 # ePhotoFrame
 
-原生 SwiftUI Universal iOS / iPadOS 相框應用程式（介面語言：香港繁體中文）。採用 Local-first 架構保留原相，支援可選 AI 自動修圖（經指定 Cloud Run 代理轉交 Google Gemini）、iCloud 私有文件同步與附近裝置加密傳送（詳見 [同步機制與真機設定指南](docs/SYNC.md)；完整介面將於後續 PR 接入）。
+原生 SwiftUI Universal iOS / iPadOS 相框應用程式（介面語言：香港繁體中文）。採用 Local-first 架構保留原相，支援可選 AI 自動修圖（預設直連官方 Google Gemini，亦可於設定頁自訂 Gemini 相容 HTTPS 代理）、iCloud 私有文件同步與附近裝置加密傳送（詳見 [同步機制與真機設定指南](docs/SYNC.md)；完整介面將於後續 PR 接入）。
 
 ---
 
@@ -55,26 +55,32 @@ xcodebuild test \
 
 ---
 
-## Gemini API Key 設定與代理私隱說明
+## Gemini API Key 設定、連線路線與私隱說明
 
-### 如何設定與代理架構
-- App 不會預先內置任何 API Key，亦不建立新後端。
-- 使用者須自行於 App 的設定畫面輸入個人 Google Gemini API Key，且該 Key 須已列入既有的 Cloud Run Gemini 代理白名單。
-- App 預設將所有 AI 請求經固定 HTTPS 代理基址 `https://proxy.example.invalid/v1beta` 原樣轉發至 Google（不重複 `/v1beta`、不自動切換直連、並阻止跨站 HTTP 重新導向以防洩漏相片與金鑰）：
-  - 相片修圖：`POST /v1beta/interactions`（附 `x-goog-api-key`、`Api-Revision: 2026-05-20`、`X-Ios-Bundle-Identifier`）。
-  - 手動檢查連線：`GET /v1beta/models/gemini-nano-banana-3`（附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`）。App 會驗證回應中的模型名稱，拒絕網頁、錯誤訊息或其他模型的資料。
-- 不使用 AI 修圖時，可直接傳送原相，無須 API Key。
+### 預設直連、自訂代理與端點組裝
+- App 不會預先內置任何 API Key 或私人代理端點，亦不建立新後端；新安裝及由舊版升級皆預設為**直連 Google**。
+- 使用者可於設定頁自行輸入個人 Google Gemini API Key，並在「Gemini 連線」切換 **「直連 Google（預設）／自訂代理」**：
+  - **直連 Google（預設）**：直接連線至官方基址 `https://generativelanguage.googleapis.com/v1beta`，使用模型 `gemini-nano-banana-3`。
+  - **自訂代理**：不預填任何網址（僅顯示佔位範例 `https://proxy.example.com`），只在切換至此模式時顯示輸入欄；僅接受你信任的 Gemini 相容 HTTPS 基址（例如 `https://proxy.example.com` 或 `https://proxy.example.invalid/v1beta`），須經確認儲存後才生效，並可隨時切換回直連或刪除已儲存的代理設定（刪除代理設定時會保留 API Key）。
+- **基址正規化與拒絕規則**（`GeminiEndpoint`）：
+  - 合法的標準域名基址可選擇性附帶連接埠（`1–65535`，不可有前導零）、安全路徑前綴、結尾斜線及結尾 `/v1beta`；系統會自動正規化為單一 `/v1beta` 結尾，不會重複疊加 `/v1beta`。
+  - 一律拒絕以下輸入：留空、非 `https://` 協定（如 `http://`）、缺少主機名稱、帳號或密碼（`@`）、查詢參數（`?`）、片段識別符（`#`）、反斜線（`\`）、空白或控制字元、百分號編碼（`%`）、非 ASCII 字元或國際化域名（IDN／`xn--`）、IP 位址或數字／十六進位混淆寫法、單段或不合規域名（含開首點、結尾點或連續點）、無效連接埠、不安全路徑（如 `//`、`.`、`..`），以及重複或置於路徑中段的 `/v1beta`。
+- 每次發出請求前都會即時讀取已確認的連線路線，並相對於該正規化基址組裝端點，絕不自動 fallback 至另一主機，亦阻止跨站 HTTP 重新導向（`3xx`，回傳 `GEM-REDIRECT-BLOCKED`）以防洩漏相片與金鑰：
+  - 相片修圖：相對路徑 `POST interactions`（接續於已確認的 `/v1beta` 基址之後；附 `x-goog-api-key`、`Api-Revision: 2026-05-20`、`X-Ios-Bundle-Identifier`）。
+  - 手動檢查連線：相對路徑 `GET models/gemini-nano-banana-3`（接續於已確認的 `/v1beta` 基址之後；附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`）。App 會驗證回應中的模型名稱，拒絕網頁、錯誤訊息或其他模型的資料。
+- 不使用 AI 修圖時，可直接傳送原相，無須設定 API Key 或代理。
 
 ### 檢查已儲存的 Key
-1. 在「設定」的「Gemini API Key」一欄儲存 Key。開啟設定或儲存 Key 都不會自動發出請求。
-2. 確認第三方代理主機名後，按「檢查連線」。代理會將已儲存的 Key 轉交 Google，只查詢一次模型資料，不附相片或提示詞，也不生成圖片。「可讀取模型資料」並不保證可以生成或修圖。
-3. 如出現 `GEM-PROXY-FORBIDDEN`，請確認 Key 已列入代理白名單。如出現 `GEM-LOCATION`，可查看 [Google 支援地區](https://ai.google.dev/gemini-api/docs/available-regions)。更換或刪除 Key 會清除結果，舊請求即使稍後才完成也不會覆蓋新結果。
+1. 在「設定」的「Gemini API Key」一欄儲存 Key。開啟設定、儲存 Key 或輸入代理草稿都不會自動發出請求；若自訂代理設定尚未確認，亦不會沿用舊路線發送檢查請求。
+2. 畫面會先顯示實際檢查目的地（「直連 Google · generativelanguage.googleapis.com」或「自訂代理 · <主機名稱>」），按「檢查連線」後只會查詢一次模型資料，不附相片或提示詞，也不生成圖片。「可讀取模型資料」並不保證可以生成或修圖。
+3. 切換路線（或進入／編輯未確認的自訂代理設定）、更換或刪除 Key 均會立即清除舊檢查結果；舊的非同步請求即使稍後才完成亦會被丟棄，不會覆蓋目前狀態。
+4. 如出現 `GEM-PROXY-FORBIDDEN`（僅適用於自訂代理回傳 `403 {"error":"Forbidden"}`），請向代理管理者確認此 Key 或改回直連 Google；直連模式的 `403` 則歸類為 `GEM-PERMISSION`。如本機連線設定無法讀取或格式損壞，會顯示 `GEM-ROUTE` 並暫停 AI 請求，不會暗中轉連其他主機，可在設定頁重新讀取或重設為直連 Google。如出現 `GEM-LOCATION`，可查看 [Google 支援地區](https://ai.google.dev/gemini-api/docs/available-regions)。
 
 ### 私隱與安全原則
-- **只存本機 Keychain 與停用 HTTP 快取**：API Key 僅寫入裝置本機 Keychain（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`、`kSecAttrSynchronizable = false`），**永遠不會**寫入 repo、程式碼日誌、錯誤訊息、`UserDefaults`、iCloud、附近裝置同步資料或 CI 環境變數，亦不會放入 URL 查詢參數；所有 `GET`／`POST` 預設使用無 `URLCache` 的 ephemeral session 並忽略及禁止寫入 `URLCache`，避免敏感資料落盤或換 Key 後沿用舊快取。
+- **只存本機 Keychain 與停用 HTTP 快取**：API Key 與連線路線（自訂 URL 及所選模式）均僅寫入裝置本機 Keychain（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`、`kSecAttrSynchronizable = false`，屬 `ThisDeviceOnly`、不同步且不隨裝置備份或遷移匯出），**永遠不會**寫入 repo、程式碼日誌、錯誤訊息、`UserDefaults`、iCloud、附近裝置傳送資料、系統分享或 CI 環境變數，亦不會放入 URL 查詢參數；所有 `GET`／`POST` 預設使用無 `URLCache` 的 ephemeral session 並忽略及禁止寫入 `URLCache`，避免敏感資料落盤或換 Key 後沿用舊快取。
 - **原相保留與獨立處理版**：匯入的相片以原始位元組（bytes）原子寫入 `Application Support/ePhotoFrame/originals/`，AI 修圖結果另存於 `processed/`，絕不覆寫原相。
-- **明確同意先上傳（明示第三方代理）**：啟用 AI 修圖時，設定、檢查與傳送前同意畫面會清楚說明 API Key 與修圖相片會經第三方代理（`proxy.example.invalid`）轉交 Google Gemini（`store: false`），每次修圖須由使用者明確同意才會發出請求；任何網路錯誤、缺少 Key 或取消操作均可直接改用原相，不自動重新提交。
-- **安全錯誤分類與防洩漏**：`GeminiErrorClassifier` 與 `AIError` 會區分代理白名單拒絕（`403 {"error":"Forbidden"}`）、檔案過大（`413`）、無效 Key／iOS 應用程式限制、所在地不支援、權限或前置條件等類別，僅顯示白名單香港繁中說明與固定 `GEM-*` 代號；未知 400 不猜測原因亦不鼓勵盲目重試，且絕不把伺服器原文、金鑰、相片或 prompt 寫入 UI 或日誌。
+- **明確同意先上傳（按路線顯示目的地）**：啟用 AI 修圖時，檢查與傳送前同意畫面會按目前確認的路線顯示實際目的地（「直連 Google」為 `generativelanguage.googleapis.com`；「自訂代理」則顯示該自訂主機名稱，並說明 API Key 與原相會先經該主機再轉交 Google Gemini；請求設為 `store: false`）。每次修圖須由使用者明確同意並鎖定該路線後才會發出請求；若送出前或批次中途路線有變，系統會要求對新目的地重新同意，絕不會把舊同意用於新目的地，亦不會自動 fallback 至另一主機。任何路線讀取失敗、缺少 Key、網路錯誤或取消操作均可直接改用原相，不自動重新提交。
+- **安全錯誤分類與防洩漏**：`GeminiErrorClassifier` 與 `AIError` 會區分自訂代理拒絕存取（`GEM-PROXY-FORBIDDEN`，僅限自訂代理的 `403 {"error":"Forbidden"}`）、本機路線設定不可用（`GEM-ROUTE`）、檔案過大（`413`）、無效 Key／iOS 應用程式限制、所在地不支援、權限（`GEM-PERMISSION`）或前置條件等類別，僅顯示受控預設香港繁體中文說明與固定 `GEM-*` 代號；未知 400 不猜測原因亦不鼓勵盲目重試，且絕不把伺服器原文、金鑰、自訂代理路徑、相片或 prompt 寫入 UI 或日誌。
 - **自然修姿**：在修圖卡選「這張相片」或「全部」，再開啟「修姿選項」自由多選。預設只選「矯正體姿」，不會自動瘦身。清除後套用會關閉修姿，重開時沿用上次組合。每張相片仍只需一次修圖請求。
   - 「自然顯瘦」與「明顯修身」同選時，以「明顯修身」的強度修飾腰腹、手臂及腿部，強度不疊加。「矯正體姿」只在沒有配搭修身時保留原有身形。「優化擺姿」可獨立使用或配搭其他效果。
 - **指紋去重避免重複扣費**：指紋按原相 SHA-256、有效修圖項目、模型名稱及 API 版本計算。修姿生效時亦計入所選組合及提示詞版本，勾選次序不影響結果。關閉修姿或未偵測到人物時沿用原有非修姿指紋。已有相同指紋的處理版本會直接重用，無須再呼叫 API。

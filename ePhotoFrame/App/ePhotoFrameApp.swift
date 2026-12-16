@@ -8,21 +8,25 @@ struct ePhotoFrameApp: App {
     @State private var enhancementCoordinator: EnhancementCoordinator
 
     private let apiKeyStore: any APIKeyStore
+    private let endpointStore: any GeminiEndpointStore
 
     init() {
         let storageDirectory = Self.resolveStorageDirectory(arguments: ProcessInfo.processInfo.arguments)
         let storage = PhotoStorage(baseDirectory: storageDirectory)
         let library = LibraryStore(storage: storage)
         let keyStore = KeychainAPIKeyStore()
+        let endpointStore = KeychainGeminiEndpointStore()
         let coordinator = EnhancementCoordinator(
             libraryStore: library,
-            apiKeyStore: keyStore
+            apiKeyStore: keyStore,
+            routeStore: endpointStore
         )
 
         _libraryStore = State(initialValue: library)
         _slideshowController = State(initialValue: SlideshowController())
         _enhancementCoordinator = State(initialValue: coordinator)
         self.apiKeyStore = keyStore
+        self.endpointStore = endpointStore
     }
 
     var body: some Scene {

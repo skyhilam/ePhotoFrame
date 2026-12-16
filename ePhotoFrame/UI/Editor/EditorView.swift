@@ -115,7 +115,7 @@ struct EditorView: View {
 
     private var privacyNote: some View {
         Label(
-            "原相保留於裝置 · AI 修圖需同意並經第三方代理（\(GeminiImageClient.proxyHost)）將相片與 Key 轉交 Google",
+            "原相保留於裝置。你同意後，才會按設定中選擇的路線傳送相片與 API Key。",
             systemImage: "checkmark.shield"
         )
         .font(Theme.Typography.detail)
