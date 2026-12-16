@@ -1,37 +1,40 @@
 import SwiftUI
 
-/// Local UI copy uses the destination only, never the base path or a stored Key.
+/// Shared by settings and sending. Host disclosure is a separate, explicit action.
 struct RouteCopy {
     let route: GeminiRoute
 
-    var destination: String {
-        "\(route.isCustom ? "自訂代理" : "直連 Google") · \(route.displayHost)"
+    static let proxyGuidance = "只使用你信任的 HTTPS 代理。設定只存於此裝置。"
+    static let proxyConfirmation = "檢查時只傳送 API Key，同意修圖後也會傳送原相。自訂代理可讀取這些資料，再轉交 Google。"
+
+    var modeName: String { route.isCustom ? "自訂代理" : "直連 Google" }
+    var destination: String { modeName }
+
+    private var delivery: String {
+        route.isCustom ? "經你設定的自訂代理轉交 Google" : "直接傳送至 Google"
+    }
+
+    private var risk: String {
+        route.isCustom ? "代理可讀取 Key 和原相。" : ""
     }
 
     var check: String {
-        let action = route.isCustom
-            ? "檢查時，已儲存的 API Key 會經此自訂代理轉交 Google。"
-            : "檢查時，已儲存的 API Key 會直接傳送至 Google。"
-        return action + "只查詢模型資料，不傳送相片或提示詞，也不會生成圖片。"
+        "檢查時，已儲存的 API Key 會\(delivery)。只查詢模型資料，不傳送相片或提示詞。"
+            + (route.isCustom ? "代理可讀取 Key。" : "")
     }
 
+    var checkHint: String { "\(modeName)。\(check)" }
+
     var confirmation: String {
-        "檢查連線時，API Key 會經 \(route.displayHost) 轉交 Google。你同意修圖後，API Key 和原相也會經此主機轉交 Google。"
+        route.isCustom ? Self.proxyConfirmation : "檢查時只傳送 API Key，同意修圖後也會傳送原相。資料會直接傳送至 Google。"
     }
 
     func consent(count: Int) -> String {
-        if route.isCustom {
-            return "同意後，API Key 和這 \(count) 張原相會先傳送至你設定的自訂代理（\(route.displayHost)），再轉交 Google。請只使用你信任的服務。"
-        }
-        return "同意後，App 會直接將 API Key 和這 \(count) 張原相傳送至 Google Gemini（\(route.displayHost)）。"
-    }
-
-    private var delivery: String {
-        route.isCustom ? "經自訂代理（\(route.displayHost)）轉交 Google" : "直接傳送至 Google Gemini（\(route.displayHost)）"
+        "同意後，API Key 和這 \(count) 張原相會\(delivery)。\(risk)"
     }
 
     var missingKey: String {
-        "API Key 只存於本機 Keychain。你同意修圖後，Key 和相片才會\(delivery)。"
+        "API Key 只存於本機 Keychain。同意修圖後，Key 和原相會\(delivery)。\(risk)"
     }
 
     var processing: String {
@@ -45,41 +48,46 @@ struct RouteCopy {
 
 @MainActor @Observable
 final class RouteSettings {
+    enum Pending: Equatable {
+        case activate(URL), direct, delete, unsaved, discard
+    }
+
     private let routes: any GeminiEndpointStore
     let check: KeyConnectionCheck
     private(set) var route: GeminiRoute?
     private(set) var savedBase: URL?
-    private(set) var editingCustom = false
-    private(set) var issue: String?
-    var draft = "" {
-        didSet {
-            if oldValue.isEmpty && !draft.isEmpty { check.configurationChanged() }
-            validation = nil
-        }
-    }
+    private(set) var pending: Pending?
+    private(set) var isWriting = false
+    private(set) var addingProxy = false
+    private(set) var draft = ""
     private(set) var validation: String?
+    private(set) var issue: String?
 
     init(keys: any APIKeyStore, routes: any GeminiEndpointStore, checker: any GeminiModelChecking) {
         self.routes = routes
         check = KeyConnectionCheck(store: keys, routes: routes, checker: checker)
     }
 
-    // An unfinished selection must never send the Key via the previous route.
+    var hasChanges: Bool { addingProxy || !draft.isEmpty }
+    var busy: Bool { pending != nil || isWriting }
+    var canDelete: Bool { !hasChanges && (savedBase != nil || route == nil && issue != nil) }
     var checkRoute: GeminiRoute? {
-        guard let route, route.isCustom == editingCustom, draft.isEmpty, validation == nil, issue == nil else {
-            return nil
-        }
+        guard !busy, !hasChanges, issue == nil else { return nil }
         return route
     }
 
     func load() {
+        guard !busy else { return }
+        refresh()
+    }
+
+    private func refresh() {
         check.configurationChanged()
-        draft = ""
-        issue = nil
         do {
-            route = try routes.loadRoute()
-            savedBase = try routes.loadSavedCustomBase()
-            editingCustom = route?.isCustom == true
+            let active = try routes.loadRoute()
+            savedBase = active.isCustom ? active.baseURL : try routes.loadSavedCustomBase()
+            route = active
+            issue = nil
         } catch {
             route = nil
             savedBase = nil
@@ -87,52 +95,123 @@ final class RouteSettings {
         }
     }
 
-    func editCustom() {
-        guard !editingCustom else { return }
-        check.configurationChanged()
-        editingCustom = true
+    func selectCustom() {
+        guard !busy, route == .direct, !hasChanges else { return }
+        if let savedBase {
+            pending = .activate(savedBase)
+        } else {
+            addingProxy = true
+            check.configurationChanged()
+        }
     }
 
-    func validatedBase() -> URL? {
+    func selectDirect() {
+        guard !busy, route?.isCustom == true, !hasChanges else { return }
+        pending = .direct
+    }
+
+    func edit(_ value: String) {
+        guard !busy, hasChanges || route?.isCustom == true, value != draft else { return }
+        if draft.isEmpty { check.configurationChanged() }
+        draft = value
+        validation = nil
+    }
+
+    private func validatedBase() -> URL? {
         do {
             return try GeminiEndpoint.normalizeCustomBase(draft)
+        } catch GeminiEndpointValidationError.misplacedVersionSegment {
+            validation = "請核對代理網址的路徑。"
         } catch let error as GeminiEndpointValidationError {
             validation = error.localizedDescription
         } catch {
-            validation = "請檢查自訂代理基址。"
+            validation = "請檢查自訂代理網址。"
         }
         return nil
     }
 
-    func save(_ url: URL) { update { try routes.saveCustom(url) } }
-    func selectDirect() { update { try routes.selectDirect() } }
-    func delete() { update { try routes.deleteCustom() } }
+    func requestSave() {
+        guard !busy, hasChanges, let base = validatedBase() else { return }
+        pending = .activate(base)
+    }
 
-    private func update(_ change: () throws -> Void) {
+    func requestDelete() {
+        guard !busy, canDelete else { return }
+        pending = .delete
+    }
+
+    func requestDiscard() {
+        guard !busy, hasChanges else { return }
+        pending = .discard
+    }
+
+    func requestDismiss() -> Bool {
+        guard !busy else { return false }
+        guard hasChanges else { return true }
+        pending = .unsaved
+        return false
+    }
+
+    func cancel() {
+        guard !isWriting else { return }
+        pending = nil
+    }
+
+    @discardableResult
+    func discard() -> Bool {
+        guard !isWriting, pending == .unsaved || pending == .discard else { return false }
+        let closing = pending == .unsaved
+        pending = nil
+        clearDraft()
+        return closing
+    }
+
+    private func clearDraft() {
+        draft = ""
+        addingProxy = false
+        validation = nil
+    }
+
+    /// Only a successful save from the exit prompt may close settings.
+    @discardableResult
+    func confirm() -> Bool {
+        guard !isWriting, let action = pending else { return false }
+        isWriting = true
+        pending = nil
+        defer { isWriting = false }
         do {
-            try change()
-            load()
+            switch action {
+            case .activate(let base): try routes.saveCustom(base)
+            case .unsaved:
+                guard let base = validatedBase() else { return false }
+                try routes.saveCustom(base)
+            case .direct: try routes.selectDirect()
+            case .delete: try routes.deleteCustom()
+            case .discard: return false
+            }
+            clearDraft()
+            refresh()
+            return action == .unsaved && issue == nil
         } catch {
             check.configurationChanged()
             issue = "未能更新連線設定，請解鎖裝置後重試。（GEM-ROUTE）"
+            return false
         }
     }
 
     func checkConnection(to displayed: GeminiRoute) async {
         guard checkRoute == displayed else { return }
-        guard (try? routes.loadRoute()) == displayed else {
-            load()
-            return
-        }
-        await check.run()
+        await check.run(expectedRoute: displayed)
+        if checkRoute == displayed, check.route == nil { load() }
     }
 }
 
 struct RouteEditor: View {
-    @Bindable var settings: RouteSettings
+    let settings: RouteSettings
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var pendingBase: URL?
-    @State private var confirmDelete = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showingHost = false
+    @State private var showingURL = false
     @FocusState private var editingURL: Bool
 
     var body: some View {
@@ -141,34 +220,31 @@ struct RouteEditor: View {
                 .font(Theme.Typography.action)
                 .accessibilityAddTraits(.isHeader)
             if let route = settings.route {
+                status(route)
                 GallerySegments {
                     if typeSize.isAccessibilitySize {
-                        VStack(spacing: 0) { segments }
+                        VStack(spacing: 0) { segments(route) }
                     } else {
-                        segments
+                        segments(route)
                     }
-                }
-                if settings.editingCustom {
-                    custom(route)
-                } else {
-                    Text("直接連接 \(route.displayHost)，Key 只經 header 傳送。")
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.Text.secondary)
                 }
             } else if settings.issue == nil {
                 ProgressView("正在讀取連線設定")
             }
+            if settings.route?.isCustom == true || settings.hasChanges { proxyEditor }
             if let issue = settings.issue {
                 warning(issue)
                 Button { settings.load() } label: {
-                    Text("重新讀取").frame(minHeight: Theme.Space.tap)
+                    Text("重新讀取").frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
                 }
                 .buttonStyle(.bordered)
             }
-            if settings.route == nil && settings.issue != nil {
-                deleteButton(reset: true)
-            } else if settings.editingCustom && settings.savedBase != nil {
-                deleteButton(reset: false)
+            if settings.canDelete {
+                Button(role: .destructive, action: settings.requestDelete) {
+                    Text(settings.route == nil ? "重設為直連 Google" : "刪除自訂代理")
+                        .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                }
+                .foregroundStyle(Theme.Status.danger)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -176,91 +252,106 @@ struct RouteEditor: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .galleryPanel()
         .onAppear { settings.load() }
+        .onDisappear(perform: conceal)
+        .onChange(of: scenePhase) { _, phase in if phase != .active { conceal() } }
+        .onChange(of: settings.route) { _, _ in conceal() }
+        .onChange(of: settings.pending) { _, action in if action != nil { conceal() } }
+        .onChange(of: settings.addingProxy) { _, adding in editingURL = adding }
     }
 
-    @ViewBuilder private var segments: some View {
-        GallerySegment(title: "直連 Google（預設）", selected: !settings.editingCustom) {
-            if settings.editingCustom { settings.selectDirect() }
+    private func conceal() {
+        editingURL = false
+        showingURL = false
+        showingHost = false
+    }
+
+    private func status(_ route: GeminiRoute) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Label("使用中", systemImage: "checkmark.circle.fill")
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Status.success)
+            Text(RouteCopy(route: route).modeName)
+                .font(Theme.Typography.status)
+                .foregroundStyle(Theme.Text.primary)
+            Button { showingHost.toggle() } label: {
+                Label(showingHost ? "收起目的地" : "核對目的地", systemImage: showingHost ? "eye.slash" : "eye")
+                    .font(Theme.Typography.label)
+                    .frame(minHeight: Theme.Space.tap)
+            }
+            if showingHost {
+                Text(route.displayHost).privacySensitive()
+                if !route.isCustom, let saved = settings.savedBase {
+                    Text("已儲存的代理（未使用）").foregroundStyle(Theme.Text.secondary)
+                    Text(GeminiRoute.custom(saved).displayHost).privacySensitive()
+                }
+            }
         }
-        GallerySegment(title: "自訂代理", selected: settings.editingCustom) {
-            settings.editCustom()
-        }
+        .font(Theme.Typography.body)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Theme.Space.gutter)
+        .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
     }
 
     @ViewBuilder
-    private func custom(_ route: GeminiRoute) -> some View {
-        if let base = settings.savedBase {
-            Label("\(route.isCustom ? "使用中" : "已儲存") · \(GeminiRoute.custom(base).displayHost)",
-                  systemImage: route.isCustom ? "checkmark.circle" : "lock")
+    private func segments(_ route: GeminiRoute) -> some View {
+        GallerySegment(title: "直連 Google", selected: !route.isCustom, action: settings.selectDirect)
+            .disabled(route.isCustom && settings.hasChanges)
+        GallerySegment(title: "自訂代理", selected: route.isCustom, action: settings.selectCustom)
+    }
+
+    @ViewBuilder
+    private var proxyEditor: some View {
+        if settings.hasChanges {
+            Label("待儲存", systemImage: "clock")
                 .font(Theme.Typography.label)
-                .privacySensitive()
+                .foregroundStyle(Theme.Status.warning)
         }
-        TextField("https://proxy.example.com", text: $settings.draft)
+        HStack(spacing: Theme.Space.xs) {
+            let title = settings.savedBase == nil ? "輸入代理網址" : "輸入新網址以更換代理"
+            let input = Binding(get: { settings.draft }, set: { value in settings.edit(value) })
+            Group {
+                if showingURL {
+                    TextField(title, text: input)
+                } else {
+                    SecureField(title, text: input)
+                }
+            }
             .keyboardType(.URL)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .privacySensitive()
             .focused($editingURL)
             .submitLabel(.done)
-            .onSubmit(prepareSave)
-            .padding(Theme.Space.md)
+            .onSubmit { if settings.hasChanges { settings.requestSave() } }
             .frame(minHeight: Theme.Space.tap)
-            .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
-            .accessibilityLabel("自訂代理 HTTPS 基址")
-        if let validation = settings.validation {
-            warning(validation)
+            .accessibilityLabel("自訂代理網址")
+            Button { showingURL.toggle() } label: {
+                Image(systemName: showingURL ? "eye.slash" : "eye")
+                    .frame(width: Theme.Space.tap, height: Theme.Space.tap)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(showingURL ? "隱藏輸入的網址" : "顯示輸入的網址")
         }
-        Text("只填寫你信任的 Gemini 相容 HTTPS 基址，可帶或不帶 /v1beta。確認儲存後才生效，設定只存於此裝置。")
-            .font(.subheadline)
+        .padding(.leading, Theme.Space.md)
+        .padding(.vertical, Theme.Space.xs)
+        .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
+        if let validation = settings.validation { warning(validation) }
+        Text(RouteCopy.proxyGuidance)
+            .font(Theme.Typography.body)
             .foregroundStyle(Theme.Text.secondary)
-        if !route.isCustom || !settings.draft.isEmpty {
-            Button(settings.draft.isEmpty && settings.savedBase != nil ? "使用已儲存的代理" : "儲存代理",
-                   action: prepareSave)
-            .buttonStyle(GoldButtonStyle())
-            .confirmationDialog("使用此自訂代理？", isPresented: Binding(
-                get: { pendingBase != nil }, set: { if !$0 { pendingBase = nil } }
-            ), titleVisibility: .visible, presenting: pendingBase) { base in
-                Button("確認並儲存") { settings.save(base) }
-                Button("取消", role: .cancel) {}
-            } message: { base in
-                Text(RouteCopy(route: .custom(base)).confirmation)
-                    .privacySensitive()
+        if settings.hasChanges {
+            Button("儲存並使用", action: settings.requestSave)
+                .buttonStyle(GoldButtonStyle())
+            Button(action: settings.requestDiscard) {
+                Text("取消修改").frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
             }
-        }
-        if route.isCustom {
-            Button { settings.selectDirect() } label: {
-                Text("改用直連 Google").frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
-            }
-        }
-    }
-
-    private func prepareSave() {
-        editingURL = false
-        if settings.draft.isEmpty, let saved = settings.savedBase {
-            if settings.route == .direct { pendingBase = saved }
-        } else {
-            pendingBase = settings.validatedBase()
-        }
-    }
-
-    private func deleteButton(reset: Bool) -> some View {
-        let title = reset ? "重設為直連 Google" : "刪除自訂代理"
-        return Button(role: .destructive) { confirmDelete = true } label: {
-            Text(title).frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
-        }
-        .confirmationDialog("刪除此裝置的自訂代理並改用直連 Google？",
-                            isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button(title, role: .destructive) { settings.delete() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("已儲存的 API Key 會保留。")
         }
     }
 
     private func warning(_ message: String) -> some View {
         Label(message, systemImage: "exclamationmark.triangle")
-            .font(.subheadline)
-            .foregroundStyle(Theme.Accent.gold)
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Status.warning)
             .onChange(of: message, initial: true) { _, value in
                 AccessibilityNotification.Announcement(value).post()
             }

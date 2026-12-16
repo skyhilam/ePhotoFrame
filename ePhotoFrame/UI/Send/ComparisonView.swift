@@ -6,55 +6,109 @@ struct ComparisonView: View {
     @State private var preview: EditorPreview?
     @State private var split: CGFloat = 0.5
 
+    // Photo equality includes the options, file names and processed fingerprint.
+    private struct Request: Equatable {
+        let photo: Photo
+        let enabled: Bool
+    }
+
     var body: some View {
         let photos = plan.reviewPhotos
         let index = plan.reviewIndex
         if photos.indices.contains(index) {
-            comparisonPage(photos[index], index: index, total: photos.count)
+            let saved = photos[index]
+            let current = library.photos.first { $0.id == saved.id && $0.originalFilename == saved.originalFilename }
+            if let current {
+                comparisonPage(Request(photo: current, enabled: library.aiSettings.masterEnabled),
+                               index: index, total: photos.count)
+            } else {
+                Label("相片已移除，請關閉後重新傳送。", systemImage: "exclamationmark.triangle")
+            }
         }
     }
 
-    private func comparisonPage(_ photo: Photo, index: Int, total: Int) -> some View {
+    private func comparisonPage(_ request: Request, index: Int, total: Int) -> some View {
         let last = index == total - 1
+        let id = request.photo.id
         return VStack(spacing: Theme.Space.gutter) {
             Text("比較修圖 · \(index + 1) / \(total)")
                 .font(Theme.Typography.title.monospacedDigit())
                 .accessibilityAddTraits(.isHeader)
-            if plan.usingExistingEdits {
-                Text("這些修圖可能來自早前的設定。")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.Text.secondary)
-            }
-            if let preview, preview.photo.id == photo.id {
+            if let preview, preview.photo == request.photo, preview.masterEnabled == request.enabled {
+                let available = preview.original != nil && preview.processed != nil
+                let selected = plan.usesEdit(id)
+                let result = plan.results[id] ?? preview.result
+                VStack(spacing: Theme.Space.xs) {
+                    if let failure = plan.priorFailures[id] {
+                        Label("本次修圖失敗 · \(failure)", systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.Typography.label)
+                            .foregroundStyle(Theme.Status.danger)
+                    }
+                    Label(plan.resultTitle(for: id), systemImage: result.symbol)
+                        .font(Theme.Typography.action)
+                        .foregroundStyle(result.tint)
+                    Text(selected ? "目前用修圖" : "目前用原相")
+                        .font(Theme.Typography.label)
+                    if result == .stale, !preview.skippedReasons.isEmpty {
+                        Text(preview.skippedReasons.map(\.explanation).joined(separator: "、"))
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Text.secondary)
+                    }
+                    if let notice = preview.changeNotice {
+                        Text(notice).font(Theme.Typography.body)
+                    }
+                }
+                .padding(Theme.Space.md)
+                .frame(maxWidth: .infinity)
+                .galleryPanel()
+                .accessibilityElement(children: .combine)
                 if let original = preview.original, let processed = preview.processed {
-                    comparison(original, processed)
-                    Text("左右拖動分隔線，比較左邊原相和右邊修圖。")
-                        .font(.subheadline)
+                    PhotoSplit(original: original, processed: processed, split: $split)
+                        .aspectRatio(4 / 3, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
+                        .focusable()
+                        .onKeyPress(.leftArrow) { adjust(-0.1); return .handled }
+                        .onKeyPress(.rightArrow) { adjust(0.1); return .handled }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("左邊原相，右邊修圖")
+                        .accessibilityValue("分隔線位置 \(Int((split * 100).rounded()))%")
+                        .accessibilityAdjustableAction { adjust($0 == .increment ? 0.1 : -0.1) }
+                    Text("左邊原相 · 右邊修圖，拖動分隔線比較")
+                        .font(Theme.Typography.body)
                         .foregroundStyle(Theme.Text.secondary)
-                    GallerySegments {
-                        GallerySegment(title: "用原相", selected: plan.originals.contains(photo.id)) {
-                            plan.originals.insert(photo.id)
-                        }
-                        GallerySegment(title: "用修圖", selected: !plan.originals.contains(photo.id)) {
-                            plan.originals.remove(photo.id)
+                    if result == .stale {
+                        Text("修圖與目前設定不符。\(preview.redo)")
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Text.secondary)
+                    }
+                    if result.canUseEdit || (plan.usingExistingEdits && result == .stale) {
+                        GallerySegments {
+                            GallerySegment(title: "用原相", selected: !selected) {
+                                plan.selectEdit(false, for: id)
+                            }
+                            GallerySegment(title: result == .stale ? "用舊修圖" : "用修圖", selected: selected) {
+                                plan.selectEdit(true, for: id)
+                            }
                         }
                     }
+                } else if preview.original == nil {
+                    Text("無法讀取原相，請返回並重新加入相片。")
                 } else {
-                    Label("未能顯示比較預覽。請確認本機檔案，或選擇原相繼續。", systemImage: "exclamationmark.triangle")
+                    Text("無法讀取修圖，可改用原相繼續。")
                 }
-                let available = preview.original != nil && preview.processed != nil
                 Button {
                     guard plan.reviewIndex == index else { return }
-                    if !available { plan.originals.insert(photo.id) }
+                    if !available { plan.selectEdit(false, for: id) }
                     if last { plan.chooseDestination() } else { plan.reviewIndex = index + 1 }
                 } label: {
                     let next = last ? "確認並選擇目的地" : "下一張"
                     Label(available ? next : "這張改用原相並繼續", systemImage: last ? "checkmark" : "arrow.right")
                 }
                 .buttonStyle(GoldButtonStyle())
+                .disabled(preview.original == nil)
                 .keyboardShortcut(.rightArrow, modifiers: .command)
             } else {
-                ProgressView("正在載入預覽…")
+                ProgressView("正在核對修圖設定…")
                     .frame(minHeight: 160)
             }
             if index > 0 {
@@ -63,56 +117,14 @@ struct ComparisonView: View {
                     .keyboardShortcut(.leftArrow, modifiers: .command)
             }
         }
-        .task(id: photo.id) {
+        .task(id: request) {
             split = 0.5
-            let result = await EditorPreview.load(photo, masterEnabled: false, storage: library.storage)
+            let loaded = await EditorPreview.load(request.photo, masterEnabled: request.enabled, storage: library.storage)
             guard !Task.isCancelled else { return }
-            preview = result
+            plan.acceptPreview(loaded)
+            preview = loaded
         }
-    }
-
-    private func comparison(_ original: CGImage, _ processed: CGImage) -> some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            ZStack {
-                layer(processed, size: size)
-                layer(original, size: size)
-                    .mask(alignment: .leading) { Rectangle().frame(width: size.width * split) }
-                Rectangle()
-                    .fill(.white)
-                    .frame(width: 2)
-                    .overlay {
-                        Image(systemName: "arrow.left.and.right")
-                            .frame(width: 40, height: 40)
-                            .photoGlass()
-                    }
-                    .position(x: size.width * split, y: size.height / 2)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-            .contentShape(Rectangle())
-            .simultaneousGesture(DragGesture(minimumDistance: 5).onChanged { drag in
-                if abs(drag.translation.width) > abs(drag.translation.height) {
-                    split = min(1, max(0, drag.location.x / max(1, size.width)))
-                }
-            })
-            .focusable()
-            .onKeyPress(.leftArrow) { adjust(-0.1); return .handled }
-            .onKeyPress(.rightArrow) { adjust(0.1); return .handled }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("原相與修圖分隔線")
-            .accessibilityValue("原相佔 \(Int((split * 100).rounded()))%")
-            .accessibilityAdjustableAction { adjust($0 == .increment ? 0.1 : -0.1) }
-        }
-        .aspectRatio(4 / 3, contentMode: .fit)
     }
 
     private func adjust(_ delta: CGFloat) { split = min(1, max(0, split + delta)) }
-
-    private func layer(_ image: CGImage, size: CGSize) -> some View {
-        Image(decorative: image, scale: 1)
-            .resizable()
-            .scaledToFit()
-            .frame(width: size.width, height: size.height)
-            .background(.black)
-    }
 }

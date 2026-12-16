@@ -36,6 +36,7 @@ final class KeyConnectionCheckTests: XCTestCase {
         await check.run()
         XCTAssertEqual(check.state, .success)
         XCTAssertEqual(check.route, .direct)
+        XCTAssertTrue(check.accessibilityLabel.contains("直連 Google"))
         let directRequests = MockURLProtocol.requests()
         XCTAssertEqual(directRequests.count, 1)
         let directRecorded = try XCTUnwrap(directRequests.first)
@@ -66,6 +67,8 @@ final class KeyConnectionCheckTests: XCTestCase {
         XCTAssertEqual(check.state, .success)
         let expectedNormalized = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/gw")
         XCTAssertEqual(check.route, .custom(expectedNormalized))
+        XCTAssertTrue(check.accessibilityLabel.contains("自訂代理"))
+        XCTAssertFalse(check.accessibilityLabel.contains(".invalid"))
         let customRequests = MockURLProtocol.requests()
         XCTAssertEqual(customRequests.count, 1)
         XCTAssertEqual(
@@ -94,8 +97,8 @@ final class KeyConnectionCheckTests: XCTestCase {
         XCTAssertEqual(check.state.detail, "GEM-ROUTE")
         XCTAssertNil(check.route)
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
-        XCTAssertFalse(check.state.accessibilityLabel.contains("proxy.example.invalid"))
-        XCTAssertFalse(check.state.accessibilityLabel.contains("https://"))
+        XCTAssertFalse(check.accessibilityLabel.contains("proxy.example.invalid"))
+        XCTAssertFalse(check.accessibilityLabel.contains("https://"))
     }
 
     func testArrayInvalidKeyAndRegionUseSafeCategoriesWithoutRetry() async throws {
@@ -104,6 +107,7 @@ final class KeyConnectionCheckTests: XCTestCase {
             (.direct, 400, #"[{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#, .invalidKey),
             (.direct, 400, #"{"error":{"message":"User location is not supported for the API use."}}"#, .locationUnsupported),
             (.direct, 403, #"{"error":{"details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#, .iosAppRestricted),
+            (.custom(try GeminiEndpoint.normalizeCustomBase(customURL.absoluteString)), 400, #"{"error":{"message":"private-text mock-saved-key"}}"#, .unknown),
             (.custom(try GeminiEndpoint.normalizeCustomBase(customURL.absoluteString)), 403, #"{"error":"Forbidden"}"#, .proxyForbidden),
             (.direct, 403, #"{"error":"Forbidden"}"#, .permissionDenied),
             (.direct, 403, #"{"error":{"status":"PERMISSION_DENIED"}}"#, .permissionDenied),
@@ -124,7 +128,9 @@ final class KeyConnectionCheckTests: XCTestCase {
             XCTAssertEqual(check.state, .failure(.rejected(category, status: status)))
             XCTAssertEqual(check.route, route)
 
-            let label = check.state.accessibilityLabel
+            let label = check.accessibilityLabel
+            XCTAssertTrue(label.contains(route.isCustom ? "自訂代理" : "直連 Google"))
+            XCTAssertTrue(label.contains("HTTP \(status)"))
             XCTAssertTrue(label.contains(category.code))
             XCTAssertFalse(label.contains("private-text"))
             XCTAssertFalse(label.contains("mock-saved-key"))
@@ -156,7 +162,7 @@ final class KeyConnectionCheckTests: XCTestCase {
             let check = makeCheck(status: 200, body: body)
             await check.run()
             XCTAssertEqual(check.state, .failure(.invalidResponse))
-            XCTAssertFalse(check.state.accessibilityLabel.contains("private-text"))
+            XCTAssertFalse(check.accessibilityLabel.contains("private-text"))
             XCTAssertEqual(MockURLProtocol.requests().count, 1)
         }
     }

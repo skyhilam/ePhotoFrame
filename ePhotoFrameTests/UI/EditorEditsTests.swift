@@ -166,6 +166,35 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertEqual(library.photos.map(\.options), [.default, .allOff])
     }
 
+    func testIdenticalReturnChecksOriginalBytesAndDecodedPixels() async throws {
+        let image = TestFixtures.makeImageData(width: 60, height: 144, color: .blue, format: .png)
+        let different = TestFixtures.makeImageData(width: 60, height: 144, color: .red, format: .png)
+        XCTAssertTrue(EditorPreview.sameImage(image, image))
+        XCTAssertTrue(EditorPreview.sameImage(image, image + Data([0])))
+        XCTAssertFalse(EditorPreview.sameImage(image, different))
+        let photo = library.photos[0]
+        let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
+        let filename = try library.storage.saveProcessed(
+            data: data, photoID: photo.id, fingerprint: "older", fileExtension: "jpg"
+        )
+        library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: "older")
+        let preview = await EditorPreview.load(library.photos[0], masterEnabled: false, storage: library.storage)
+        XCTAssertTrue(preview.identical)
+        XCTAssertEqual(preview.changeNotice, "AI 回圖與原相相同，沒有可見變化")
+    }
+
+    func testDividerUsesOnlySharedAspectFitPhotoArea() {
+        let size = CGSize(width: 400, height: 300)
+        let portrait = CGSize(width: 100, height: 200)
+        let wide = CGSize(width: 400, height: 200)
+        let rect = PhotoSplit.bounds(original: portrait, processed: wide, in: size)
+        XCTAssertEqual(rect, CGRect(x: 125, y: 50, width: 150, height: 200))
+        XCTAssertEqual(PhotoSplit.fraction(at: 0, in: rect), 0)
+        XCTAssertEqual(PhotoSplit.fraction(at: 275, in: rect), 1)
+        XCTAssertEqual(PhotoSplit.fraction(at: 162.5, in: rect), 0.25)
+        XCTAssertEqual(PhotoSplit.bounds(original: wide, processed: wide, in: .zero), .zero)
+    }
+
     func testEditorPreviewKeepsOldEditForComparisonButDisplaysOriginalWhenSettingsChange() async throws {
         edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         let photo = library.photos[0]
@@ -181,10 +210,12 @@ final class EditorEditsTests: XCTestCase {
         library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: fingerprint)
         let current = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
         XCTAssertTrue(current.matchesSettings)
+        XCTAssertEqual(current.result, .reusedCached)
         XCTAssertTrue(try XCTUnwrap(current.display) === current.processed)
         edits.changePhoto(library.photos[0], option: .quality, enabled: false, in: library)
         let stale = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
         XCTAssertFalse(stale.matchesSettings)
+        XCTAssertEqual(stale.result.title, "舊修圖，未套用")
         XCTAssertTrue(try XCTUnwrap(stale.display) === stale.original)
         XCTAssertNotNil(stale.processed)
     }

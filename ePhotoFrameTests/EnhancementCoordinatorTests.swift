@@ -588,6 +588,38 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requests().count, 3)
     }
 
+    func testChangedProxyRequiresFreshConsentBeforeCallingClient() async throws {
+        let photo = try libraryStore.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        let approved = try GeminiEndpoint.normalizeCustomBase("https://first.invalid")
+        try routeStore.saveCustom(approved)
+        let spy = UnapprovedClient()
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore, apiKeyStore: keyStore, routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)), client: spy
+        )
+        try routeStore.saveCustom(try GeminiEndpoint.normalizeCustomBase("https://second.invalid"))
+        do {
+            _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .custom(approved))
+            XCTFail("Expected consentRequired")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        let calls = await spy.calls
+        XCTAssertEqual(calls, 0)
+    }
+
+    private actor UnapprovedClient: ImageEnhancingClient {
+        private(set) var calls = 0
+
+        func enhanceImage(
+            imageData: Data, mimeType: String, prompt: String, expandToFourByThree: Bool,
+            apiKey: String, route: GeminiRoute
+        ) async throws -> EnhancedImageResult {
+            calls += 1
+            throw AIError.invalidResponse
+        }
+    }
+
     func testMismatchedApprovedRouteMakesZeroRequestsAndRequiresConsent() async throws {
         let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .red)
         let added = try libraryStore.add(imageDataList: [wide])

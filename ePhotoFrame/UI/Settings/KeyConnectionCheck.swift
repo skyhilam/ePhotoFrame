@@ -23,10 +23,6 @@ final class KeyConnectionCheck {
             case .failure(let failure): failure.detail
             }
         }
-
-        var accessibilityLabel: String {
-            detail.isEmpty ? title : "\(title)。\(detail)"
-        }
     }
 
     // Retain only local categories and status codes, never the error or response body.
@@ -90,7 +86,16 @@ final class KeyConnectionCheck {
         configurationChanged()
     }
 
-    func run() async {
+    var title: String {
+        guard let route else { return state.title }
+        return "\(RouteCopy(route: route).modeName) · \(state.title)"
+    }
+
+    var accessibilityLabel: String {
+        state.detail.isEmpty ? title : "\(title)。\(state.detail)"
+    }
+
+    func run(expectedRoute: GeminiRoute? = nil) async {
         guard state != .checking else { return }
         let token = generation
 
@@ -100,6 +105,11 @@ final class KeyConnectionCheck {
         } catch {
             route = nil
             state = .failure(.route)
+            return
+        }
+        // Check the snapshot used for the request, not a separate preflight read.
+        if let expectedRoute, expectedRoute != activeRoute {
+            configurationChanged()
             return
         }
         route = activeRoute

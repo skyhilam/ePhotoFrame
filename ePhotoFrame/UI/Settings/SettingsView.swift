@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     let session: FrameSync
@@ -36,8 +37,9 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.Text.secondary)
                         if visible, let issue = session.nearbyIssue {
                             Label(issue, systemImage: "exclamationmark.triangle")
-                            Button("重新開啟") { session.setVisibility(true) }
-                                .frame(minHeight: Theme.Space.tap)
+                            Button { session.setVisibility(true) } label: {
+                                Text("重新開啟").frame(minHeight: Theme.Space.tap)
+                            }
                         }
                     }
                     .padding(Theme.Space.gutter)
@@ -62,9 +64,114 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button(action: finish) {
+                        Text("完成").frame(minWidth: Theme.Space.tap, minHeight: Theme.Space.tap)
+                    }
+                    .keyboardShortcut(.cancelAction)
                 }
             }
+        }
+        .interactiveDismissDisabled(connection.hasChanges || connection.busy)
+        .background(DismissAttempt(enabled: connection.hasChanges, attempt: finish))
+        // Each alert action consumes the pending decision, including keyboard cancellation.
+        .alert(connection.pending?.title ?? "", isPresented: Binding(
+            get: { connection.pending != nil }, set: { _ in }
+        ), presenting: connection.pending) { action in
+            switch action {
+            case .unsaved:
+                Button("儲存並使用") { if connection.confirm() { dismiss() } }
+                Button("捨棄修改", role: .destructive) { if connection.discard() { dismiss() } }
+                Button("繼續編輯", role: .cancel, action: connection.cancel)
+            case .discard:
+                Button("捨棄修改", role: .destructive) { connection.discard() }
+                Button("繼續編輯", role: .cancel, action: connection.cancel)
+            case .delete:
+                Button("刪除代理", role: .destructive) { connection.confirm() }
+                Button("取消", role: .cancel, action: connection.cancel)
+            case .activate, .direct:
+                Button(action == .direct ? "確認直連" : "確認並使用") { connection.confirm() }
+                Button("取消", role: .cancel, action: connection.cancel)
+            }
+        } message: { action in
+            Text(action.message)
+        }
+    }
+
+    private func finish() {
+        if connection.requestDismiss() { dismiss() }
+    }
+}
+
+private extension RouteSettings.Pending {
+    var title: String {
+        switch self {
+        case .activate: "儲存並使用自訂代理？"
+        case .direct: "切換至直連 Google？"
+        case .delete: "刪除自訂代理並使用直連 Google？"
+        case .unsaved: "代理設定尚未儲存"
+        case .discard: "捨棄代理修改？"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .activate(let base): RouteCopy(route: .custom(base)).confirmation
+        case .direct: RouteCopy(route: .direct).confirmation + "已儲存的代理會保留。"
+        case .delete: RouteCopy(route: .direct).confirmation + "已儲存的 API Key 會保留。"
+        case .unsaved: "儲存後會使用自訂代理。" + RouteCopy.proxyConfirmation
+        case .discard: "目前使用的路線不會改變。"
+        }
+    }
+}
+
+// SwiftUI blocks the swipe but doesn't report the attempt. Listen only while
+// editing and return control to the sheet's original delegate before dismissal.
+private struct DismissAttempt: UIViewControllerRepresentable {
+    let enabled: Bool
+    let attempt: () -> Void
+
+    func makeUIViewController(context: Context) -> Observer { Observer() }
+
+    func updateUIViewController(_ controller: Observer, context: Context) {
+        controller.attempt = enabled ? attempt : nil
+        controller.installIfNeeded()
+    }
+
+    static func dismantleUIViewController(_ controller: Observer, coordinator: ()) {
+        controller.restore()
+    }
+
+    final class Observer: UIViewController, UIAdaptivePresentationControllerDelegate {
+        var attempt: (() -> Void)?
+        private weak var sheet: UIPresentationController?
+        private weak var original: (any UIAdaptivePresentationControllerDelegate)?
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            installIfNeeded()
+        }
+
+        func installIfNeeded() {
+            guard attempt != nil, var host = parent else { return restore() }
+            while let parent = host.parent { host = parent }
+            guard let presentation = host.presentationController, presentation.delegate !== self else { return }
+            sheet = presentation
+            original = presentation.delegate
+            presentation.delegate = self
+        }
+
+        func restore() {
+            if sheet?.delegate === self { sheet?.delegate = original }
+            sheet = nil
+            original = nil
+        }
+
+        func presentationControllerShouldDismiss(_ presentationController: UIPresentationController) -> Bool {
+            false
+        }
+
+        func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController) {
+            attempt?()
         }
     }
 }
