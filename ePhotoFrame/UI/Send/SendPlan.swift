@@ -21,6 +21,10 @@ final class SendPlan {
     private(set) var processed = 0
     private(set) var issue = ""
     private(set) var needsKey = false
+    private(set) var issueCategory: GeminiErrorCategory?
+    private(set) var issueSuggestion: String?
+    private(set) var issueAllowsRetry = true
+    private(set) var issueRecommendsRetry = true
     var originals: Set<UUID> = []
     var reviewIndex = 0
 
@@ -52,6 +56,11 @@ final class SendPlan {
                     uploads.append(photo)
                 } catch {
                     guard step == .checking, !stopped, !Task.isCancelled else { return }
+                    needsKey = false
+                    issueCategory = nil
+                    issueSuggestion = nil
+                    issueAllowsRetry = true
+                    issueRecommendsRetry = true
                     issue = "未能讀取第 \(checked + 1) 張原相，請檢查本機儲存空間或重新加入相片。"
                     step = .issue
                     return
@@ -72,6 +81,10 @@ final class SendPlan {
             checkKey()
         } else {
             needsKey = false
+            issueCategory = nil
+            issueSuggestion = nil
+            issueAllowsRetry = true
+            issueRecommendsRetry = true
             issue = "已儲存新 Key，請按「重試」再次處理這張相片。"
         }
     }
@@ -103,6 +116,11 @@ final class SendPlan {
         guard library.aiSettings.masterEnabled,
               let current = library.photos.first(where: { $0.id == photo.id }),
               current.options == photo.options, current.originalFilename == photo.originalFilename else {
+            needsKey = false
+            issueCategory = nil
+            issueSuggestion = "你已在開始傳送後改動修圖設定，請改用原相或關閉後重新傳送。"
+            issueAllowsRetry = false
+            issueRecommendsRetry = false
             issue = "這張相片或設定已更改，請改用原相或關閉後重新傳送。"
             step = .issue
             return false
@@ -115,6 +133,10 @@ final class SendPlan {
         while processed < uploads.count && !stopped && !Task.isCancelled {
             let photo = uploads[processed]
             needsKey = false
+            issueCategory = nil
+            issueSuggestion = nil
+            issueAllowsRetry = true
+            issueRecommendsRetry = true
             guard validateSettings(for: photo) else { return }
             do {
                 let outcome = try await enhancer.enhance(photoID: photo.id, consentGranted: true)
@@ -126,14 +148,26 @@ final class SendPlan {
                 switch error {
                 case let AIError.rejected(_, category):
                     needsKey = category.needsKeyChange
+                    issueCategory = category
                     issue = error.localizedDescription
+                    issueSuggestion = category.recoverySuggestion
+                    issueAllowsRetry = category.allowsRetry
+                    issueRecommendsRetry = false
                 case AIError.server(let status, _) where status >= 500:
                     issue = "Google 伺服器暫時未能完成修圖（HTTP \(status)），請稍後再試或改用原相。"
+                    issueSuggestion = AIError.server(status: status, message: "").recoverySuggestion
+                    issueAllowsRetry = true
+                    issueRecommendsRetry = true
                 case let error as AIError:
                     needsKey = error == .unauthorized || error == .missingKey
                     issue = error.localizedDescription
+                    issueSuggestion = error.recoverySuggestion
+                    issueAllowsRetry = !needsKey
+                    issueRecommendsRetry = !needsKey
                 default:
                     issue = "未能讀取或儲存相片，請檢查裝置的可用空間。"
+                    issueAllowsRetry = true
+                    issueRecommendsRetry = true
                 }
                 step = .issue
                 return

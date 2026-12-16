@@ -201,5 +201,21 @@ final class GeminiErrorClassifierTests: XCTestCase {
             with: Data(#"{"error":"Forbidden"}"#.utf8)
         )
         XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden), .proxyForbidden)
+
+        let nullErrorModel = try JSONSerialization.jsonObject(
+            with: Data(#"{"name":"models/gemini-nano-banana-3","error":null}"#.utf8)
+        )
+        XCTAssertNil(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: nullErrorModel))
+    }
+
+    func testUnknownParameterWithImageFieldTokenClassifiesAsInvalidRequest() {
+        let json = #"{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"aspect_ratio\" at 'response_format': Cannot find field.","status":"INVALID_ARGUMENT"}}"#
+        let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8))
+        XCTAssertEqual(category, .invalidRequest)
+        XCTAssertEqual(category.code, "GEM-REQUEST")
+        XCTAssertEqual(
+            GeminiErrorCategory.availableRegionsURL.absoluteString,
+            "https://ai.google.dev/gemini-api/docs/available-regions"
+        )
     }
 }

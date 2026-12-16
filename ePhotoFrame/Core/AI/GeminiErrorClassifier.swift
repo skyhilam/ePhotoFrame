@@ -2,6 +2,8 @@ import Foundation
 
 /// Gemini 與代理回應的安全錯誤分類，僅輸出可信白名單說明與固定代號。
 public enum GeminiErrorCategory: Equatable, Sendable {
+    public static let availableRegionsURL = URL(string: "https://ai.google.dev/gemini-api/docs/available-regions")!
+
     case locationUnsupported
     case invalidKey
     case iosAppRestricted
@@ -49,6 +51,24 @@ public enum GeminiErrorCategory: Equatable, Sendable {
              .permissionDenied,
              .billingOrPrecondition,
              .modelUnavailable,
+             .imageRejected,
+             .payloadTooLarge,
+             .invalidRequest,
+             .unknown:
+            return false
+        }
+    }
+
+    public var allowsRetry: Bool {
+        switch self {
+        case .iosAppRestricted,
+             .proxyForbidden,
+             .permissionDenied,
+             .billingOrPrecondition,
+             .modelUnavailable:
+            return true
+        case .locationUnsupported,
+             .invalidKey,
              .imageRejected,
              .payloadTooLarge,
              .invalidRequest,
@@ -145,7 +165,9 @@ public enum GeminiErrorClassifier {
             return classify(errorDict: errorDict) ?? .unknown
         }
 
-        if let dict = jsonObject as? [String: Any], dict["error"] != nil {
+        if let dict = jsonObject as? [String: Any],
+           let errorValue = dict["error"],
+           !(errorValue is NSNull) {
             return .unknown
         }
 
@@ -284,6 +306,9 @@ public enum GeminiErrorClassifier {
             lower.contains("invalid api key") ||
             lower.contains("please pass a valid api key") ||
             lower.contains("api key expired") ||
+            lower.contains("api key revoked") ||
+            lower.contains("api key has been revoked") ||
+            lower.contains("api key was not found") ||
             lower.contains("api_key_invalid") {
             return .invalidKey
         }
@@ -316,13 +341,6 @@ public enum GeminiErrorClassifier {
             return .modelUnavailable
         }
 
-        if lower.contains("mime type") ||
-            lower.contains("inline data") ||
-            lower.contains("aspect ratio") ||
-            containsToken(in: lower, tokens: ["image", "images", "mime", "mime_type", "inline_data", "inline", "aspect_ratio"]) {
-            return .imageRejected
-        }
-
         if lower.contains("unknown parameter") ||
             lower.contains("parameter_unknown") ||
             lower.contains("unknown name") ||
@@ -330,6 +348,13 @@ public enum GeminiErrorClassifier {
             lower.contains("invalid json") ||
             lower.contains("missing required field") {
             return .invalidRequest
+        }
+
+        if lower.contains("mime type") ||
+            lower.contains("inline data") ||
+            lower.contains("aspect ratio") ||
+            containsToken(in: lower, tokens: ["image", "images", "mime", "mime_type", "inline_data", "inline", "aspect_ratio"]) {
+            return .imageRejected
         }
 
         return nil

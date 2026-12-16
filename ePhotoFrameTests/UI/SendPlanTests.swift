@@ -162,6 +162,105 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(plan.selectedEdits.isEmpty)
     }
 
+    func testIssueMetadataSuppressesRetryForUnknownAndLocationAndResetsAfterKeySaved() async throws {
+        // 1. 未知 400：不允許/不建議重試，提供安全建議
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"code":400,"message":"opaque-server-detail"}}"#.utf8))
+        }
+        let unknownPlan = makePlan()
+        await unknownPlan.check()
+        unknownPlan.consent()
+        await unknownPlan.process()
+        XCTAssertEqual(unknownPlan.step, .issue)
+        XCTAssertEqual(unknownPlan.issueCategory, .unknown)
+        XCTAssertFalse(unknownPlan.issueAllowsRetry)
+        XCTAssertFalse(unknownPlan.issueRecommendsRetry)
+        XCTAssertFalse((unknownPlan.issueSuggestion ?? "").contains("重試"))
+        XCTAssertFalse((unknownPlan.issueSuggestion ?? "").contains("稍後再試"))
+        XCTAssertFalse((unknownPlan.issueSuggestion ?? "").contains("opaque-server-detail"))
+
+        // 2. 地區不支援：公開 locationUnsupported 類別以顯示官方支援地區連結，且不建議重試
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#.utf8))
+        }
+        let locationPlan = makePlan()
+        await locationPlan.check()
+        locationPlan.consent()
+        await locationPlan.process()
+        XCTAssertEqual(locationPlan.step, .issue)
+        XCTAssertEqual(locationPlan.issueCategory, .locationUnsupported)
+        XCTAssertFalse(locationPlan.issueAllowsRetry)
+        XCTAssertFalse(locationPlan.issueRecommendsRetry)
+        XCTAssertTrue((locationPlan.issueSuggestion ?? "").contains("支援地區"))
+
+        // 3. 代理 403：需更換或白名單化 Key；儲存新 Key 後清除舊類別並允許主按鈕重試
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":"Forbidden"}"#.utf8))
+        }
+        let proxyPlan = makePlan()
+        await proxyPlan.check()
+        proxyPlan.consent()
+        await proxyPlan.process()
+        XCTAssertEqual(proxyPlan.step, .issue)
+        XCTAssertEqual(proxyPlan.issueCategory, .proxyForbidden)
+        XCTAssertTrue(proxyPlan.needsKey)
+        XCTAssertTrue((proxyPlan.issueSuggestion ?? "").contains(GeminiImageClient.proxyHost))
+        XCTAssertFalse(proxyPlan.issueRecommendsRetry)
+
+        try keys.saveAPIKey("AIza-NEW-WHITELISTED")
+        proxyPlan.keySaved()
+        XCTAssertFalse(proxyPlan.needsKey)
+        XCTAssertNil(proxyPlan.issueCategory)
+        XCTAssertNil(proxyPlan.issueSuggestion)
+        XCTAssertTrue(proxyPlan.issueAllowsRetry)
+        XCTAssertTrue(proxyPlan.issueRecommendsRetry)
+
+        // 4. 413 檔案過大與圖片格式錯誤：不建議重試，保留安全建議
+        for (status, body, expectedCategory) in [
+            (413, #"{"error":"Payload too large"}"#, GeminiErrorCategory.payloadTooLarge),
+            (400, #"{"error":{"code":400,"message":"Unsupported MIME type: image/heic"}}"#, GeminiErrorCategory.imageRejected),
+            (400, #"{"error":{"code":"parameter_unknown","message":"Unknown field"}}"#, GeminiErrorCategory.invalidRequest)
+        ] {
+            MockURLProtocol.setHandler { request, _ in
+                let url = try XCTUnwrap(request.url)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+                return (try XCTUnwrap(response), Data(body.utf8))
+            }
+            let rejectedPlan = makePlan()
+            await rejectedPlan.check()
+            rejectedPlan.consent()
+            await rejectedPlan.process()
+            XCTAssertEqual(rejectedPlan.step, .issue)
+            XCTAssertEqual(rejectedPlan.issueCategory, expectedCategory)
+            XCTAssertFalse(rejectedPlan.issueAllowsRetry)
+            XCTAssertFalse(rejectedPlan.issueRecommendsRetry)
+            XCTAssertNotNil(rejectedPlan.issueSuggestion)
+        }
+
+        // 5. 503 伺服器暫時失敗：允許並推薦重試
+        MockURLProtocol.setHandler { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"message":"backend-secret"}}"#.utf8))
+        }
+        let serverPlan = makePlan()
+        await serverPlan.check()
+        serverPlan.consent()
+        await serverPlan.process()
+        XCTAssertEqual(serverPlan.step, .issue)
+        XCTAssertNil(serverPlan.issueCategory)
+        XCTAssertFalse(serverPlan.needsKey)
+        XCTAssertTrue(serverPlan.issueAllowsRetry)
+        XCTAssertTrue(serverPlan.issueRecommendsRetry)
+        XCTAssertFalse((serverPlan.issueSuggestion ?? "").contains("backend-secret"))
+    }
+
     func testHTTP400AndProxyIssuesOfferSpecificReasonsWithoutAutomaticRetry() async throws {
         struct ErrorCase {
             let status: Int
