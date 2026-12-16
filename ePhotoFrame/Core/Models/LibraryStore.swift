@@ -543,7 +543,7 @@ public final class LibraryStore {
                             // 檔案缺失或無法讀取時保持 nil，不作預設標記。
                             continue
                         }
-                        let origin: ProcessedOrigin = (digest.sha256 == candidate.processedFingerprint)
+                        let origin: ProcessedOrigin = (digest.sha256 == candidate.processedFingerprint?.lowercased())
                             ? .received
                             : .legacyLocal
                         results.append((candidate.photoID, candidate.processedFilename, origin))

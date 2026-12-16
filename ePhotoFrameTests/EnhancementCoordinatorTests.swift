@@ -1014,7 +1014,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
     func testEditorPreviewMarksLegacyMergedEditStaleAndCoordinatorReusesProtectedPose() async throws {
         let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemTeal)
         let photo = try libraryStore.add(imageDataList: [wide])[0]
-        libraryStore.setOption(photo: photo.id, option: .pose, value: false)
 
         let imageDigest = EnhancementCoordinator.sha256Hex(for: wide)
         let legacyMergedRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
@@ -1023,14 +1022,22 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let legacyFile = try storage.saveProcessed(
             data: legacyData, photoID: photo.id, fingerprint: legacyMergedFP, fileExtension: "jpg"
         )
-        libraryStore.attachProcessedResult(photoID: photo.id, processedFilename: legacyFile, fingerprint: legacyMergedFP)
+        var legacyPhoto = libraryStore.photos[0]
+        legacyPhoto.processedFilename = legacyFile
+        legacyPhoto.processedFingerprint = legacyMergedFP
+        legacyPhoto.processedOrigin = .legacyLocal
+        try storage.save(LibraryManifest(
+            selectedPhotoID: libraryStore.selectedPhotoID,
+            aiSettings: libraryStore.aiSettings,
+            photos: [legacyPhoto]
+        ))
+        libraryStore = LibraryStore(storage: storage)
 
         let stalePreview = await EditorPreview.load(libraryStore.photos[0], masterEnabled: true, storage: storage)
         XCTAssertFalse(stalePreview.matchesSettings)
         XCTAssertEqual(stalePreview.result, .stale)
         XCTAssertNotNil(stalePreview.processed)
 
-        libraryStore.setOption(photo: photo.id, option: .pose, value: true)
         let poseFP = EnhancementCoordinator.makeFingerprint(
             originalData: wide,
             steps: [.pose([.posture])]
@@ -1046,6 +1053,9 @@ final class EnhancementCoordinatorTests: XCTestCase {
             fingerprint: poseFP,
             signature: sig
         )
+        let freshPreview = await EditorPreview.load(libraryStore.photos[0], masterEnabled: true, storage: storage)
+        XCTAssertTrue(freshPreview.matchesSettings)
+        XCTAssertEqual(freshPreview.result, .reusedCached)
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,

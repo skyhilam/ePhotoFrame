@@ -469,4 +469,83 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertTrue(legacyLibrary.aiSettings.masterEnabled)
         XCTAssertFalse(legacyLibrary.photos[0].options.pose)
     }
+
+    func testEditorPreviewRespectsProcessedOriginWithoutPersonDetection() async throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "PreviewOrigins")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let storage = PhotoStorage(baseDirectory: dir)
+
+        let origData = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let editedData = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+
+        let idLegacy = UUID()
+        let idNilOrigin = UUID()
+        let idReceived = UUID()
+        let orig0 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idLegacy)
+        let orig1 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idNilOrigin)
+        let orig2 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idReceived)
+
+        let currentPoseFP = EnhancementCoordinator.makeFingerprint(
+            originalData: origData,
+            steps: [.pose([.posture])]
+        )
+        let proc0 = try storage.saveProcessed(data: editedData, photoID: idLegacy, fingerprint: currentPoseFP, fileExtension: "jpg")
+        let proc1 = try storage.saveProcessed(data: editedData, photoID: idNilOrigin, fingerprint: currentPoseFP, fileExtension: "jpg")
+        let proc2 = try storage.saveProcessed(data: editedData, photoID: idReceived, fingerprint: "sync-sha", fileExtension: "jpg")
+
+        let photoLegacy = Photo(
+            id: idLegacy,
+            originalFilename: orig0,
+            processedFilename: proc0,
+            processedFingerprint: currentPoseFP,
+            processedOrigin: .legacyLocal,
+            options: .default,
+            isCustomized: false
+        )
+        let photoNilOrigin = Photo(
+            id: idNilOrigin,
+            originalFilename: orig1,
+            processedFilename: proc1,
+            processedFingerprint: currentPoseFP,
+            processedOrigin: nil,
+            options: .default,
+            isCustomized: false
+        )
+        let photoReceived = Photo(
+            id: idReceived,
+            originalFilename: orig2,
+            processedFilename: proc2,
+            processedFingerprint: "sync-sha",
+            processedOrigin: .received,
+            options: EnhancementOptions(pose: false, poseStyles: [.posture]),
+            isCustomized: false
+        )
+
+        // 1. 即使指紋欄位相同，.legacyLocal 與 nil 來源絕不可自動採用
+        for stalePhoto in [photoLegacy, photoNilOrigin] {
+            let preview = await EditorPreview.load(stalePhoto, masterEnabled: true, storage: storage)
+            XCTAssertFalse(preview.matchesSettings)
+            XCTAssertEqual(preview.result, .stale)
+            XCTAssertTrue(try XCTUnwrap(preview.display) === preview.original)
+            XCTAssertNotNil(preview.processed)
+            XCTAssertEqual(preview.redo, "要用目前設定重修，請在「相片」按「開始修圖」。")
+            let thumb = await EditorPreview.thumbnail(stalePhoto, showCurrentEdit: true, storage: storage)
+            XCTAssertEqual(thumb?.width, 64)
+        }
+
+        // 2. .received 來源在 masterEnabled 時沿用（即使本機 pose 關閉）；關閉 masterEnabled 則顯示原相
+        let receivedActive = await EditorPreview.load(photoReceived, masterEnabled: true, storage: storage)
+        XCTAssertTrue(receivedActive.matchesSettings)
+        XCTAssertEqual(receivedActive.result, .reusedCached)
+        XCTAssertTrue(try XCTUnwrap(receivedActive.display) === receivedActive.processed)
+        let receivedThumb = await EditorPreview.thumbnail(photoReceived, showCurrentEdit: true, storage: storage)
+        XCTAssertEqual(receivedThumb?.width, 80)
+
+        let receivedPaused = await EditorPreview.load(photoReceived, masterEnabled: false, storage: storage)
+        XCTAssertFalse(receivedPaused.matchesSettings)
+        XCTAssertEqual(receivedPaused.result, .stale)
+        XCTAssertTrue(try XCTUnwrap(receivedPaused.display) === receivedPaused.original)
+        let pausedThumb = await EditorPreview.thumbnail(photoReceived, showCurrentEdit: false, storage: storage)
+        XCTAssertEqual(pausedThumb?.width, 64)
+    }
 }

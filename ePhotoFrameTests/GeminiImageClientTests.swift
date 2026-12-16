@@ -826,23 +826,24 @@ final class GeminiImageClientTests: XCTestCase {
 
     func testPromptBuilderProducesSingleFeaturePromptPerStep() throws {
         let labels = ["畫質修復", "智能擴圖", "自然修姿"]
-        let stepPrompts = EnhancementOptions.default.orderedSteps.map { PromptBuilder.buildPrompt(for: $0) }
-        XCTAssertEqual(stepPrompts.count, 3)
+        let defaultSteps = EnhancementOptions.default.orderedSteps
+        XCTAssertEqual(defaultSteps, [.pose([.posture])])
+        let defaultPrompt = PromptBuilder.buildPrompt(for: try XCTUnwrap(defaultSteps.first))
+        XCTAssertEqual(labels.filter { defaultPrompt.contains($0) }, ["自然修姿"])
 
-        for (index, prompt) in stepPrompts.enumerated() {
+        XCTAssertTrue(EnhancementOptions(quality: true, expand: false, pose: false).orderedSteps.isEmpty)
+        XCTAssertTrue(EnhancementOptions(quality: true, expand: true, pose: false).orderedSteps.isEmpty)
+
+        let stepCases: [(EnhancementStep, String)] = [
+            (.quality, "畫質修復"),
+            (.expand, "智能擴圖"),
+            (.pose([.posture]), "自然修姿")
+        ]
+        for (step, expectedLabel) in stepCases {
+            let prompt = PromptBuilder.buildPrompt(for: step)
             let matchedLabels = labels.filter { prompt.contains($0) }
-            XCTAssertEqual(matchedLabels, [labels[index]], "Step \(index) should contain only \(labels[index]): \(prompt)")
+            XCTAssertEqual(matchedLabels, [expectedLabel], "Step \(step) should contain only \(expectedLabel): \(prompt)")
         }
-
-        let qualityOnlySteps = EnhancementOptions(quality: true, expand: false, pose: false).orderedSteps
-        XCTAssertEqual(qualityOnlySteps.count, 1)
-        let qualityOnlyStep = try XCTUnwrap(qualityOnlySteps.first)
-        XCTAssertEqual(qualityOnlyStep, .quality)
-
-        let qualityOnlyPrompt = PromptBuilder.buildPrompt(for: qualityOnlyStep)
-        XCTAssertTrue(qualityOnlyPrompt.contains("畫質修復"))
-        XCTAssertFalse(qualityOnlyPrompt.contains("智能擴圖"))
-        XCTAssertFalse(qualityOnlyPrompt.contains("自然修姿"))
     }
 
     private func assertError(apiKey: String, route: GeminiRoute, verify: (AIError) -> Void) async {

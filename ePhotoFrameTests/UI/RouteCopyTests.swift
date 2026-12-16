@@ -75,7 +75,7 @@ final class EnhancementRouteTests: XCTestCase {
     private func makeSession() -> EnhanceSession {
         let coordinator = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: keys, routeStore: routes,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: GeminiImageClient(session: MockURLProtocol.makeSession())
         )
         return EnhanceSession(library: library, enhancer: coordinator, keys: keys, routes: routes, scope: .all)
