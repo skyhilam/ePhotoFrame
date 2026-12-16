@@ -35,12 +35,11 @@ final class SendPlan {
     var originals: Set<UUID> = []
     var reviewIndex = 0
 
-    // 暫時為 routes 設預設值，待下一步 RootView 更新注入後再行移除。
     init(
         library: LibraryStore,
         enhancer: EnhancementCoordinator,
         keys: any APIKeyStore,
-        routes: any GeminiEndpointStore = KeychainGeminiEndpointStore(),
+        routes: any GeminiEndpointStore,
         pending: PendingSendLoadResult? = nil,
         resumeImmediately: Bool = false
     ) {
