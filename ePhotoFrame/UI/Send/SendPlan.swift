@@ -1,6 +1,38 @@
 import Foundation
 import Observation
 
+/// What happened to one photo in this send. A comparison file is not
+/// necessarily eligible for delivery.
+enum PhotoResult: Equatable {
+    case enhanced, reusedCached, stale
+    case usedOriginal([EnhancementSkipReason])
+    case failed(String)
+
+    var canUseEdit: Bool { self == .enhanced || self == .reusedCached }
+
+    var title: String {
+        switch self {
+        case .enhanced: "本次已取得 AI 回圖"
+        case .reusedCached: "沿用已有修圖"
+        case .stale: "舊修圖，未套用"
+        case .failed(let detail): "修圖失敗 · \(detail)"
+        case .usedOriginal(let reasons):
+            reasons.isEmpty ? "本次未修圖" : "未修圖 · " + reasons.map(\.explanation).joined(separator: "、")
+        }
+    }
+}
+
+extension EnhancementSkipReason {
+    var explanation: String {
+        switch self {
+        case .masterDisabled: "AI 修圖已關閉"
+        case .allOptionsDisabled: "未選修圖項目"
+        case .alreadyFourByThree: "原相已是 4:3"
+        case .noPersonDetected: "未偵測到人物"
+        }
+    }
+}
+
 /// Keep the original selection fixed, even if iCloud adds photos while the
 /// consent sheet is open. A choice here never changes the editor's AI options.
 @MainActor @Observable
@@ -24,6 +56,7 @@ final class SendPlan {
     private var approvedRoute: GeminiRoute?
     private(set) var uploads: [Photo] = []
     private(set) var edits: [UUID: Photo] = [:]
+    private(set) var results: [UUID: PhotoResult] = [:]
     private(set) var checked = 0
     private(set) var processed = 0
     private(set) var issue = ""
@@ -89,6 +122,13 @@ final class SendPlan {
 
     private func beginNewSend() {
         findExistingEdits()
+        for photo in photos {
+            if !library.aiSettings.masterEnabled {
+                results[photo.id] = .usedOriginal([.masterDisabled])
+            } else if !photo.options.hasAnyEnabled {
+                results[photo.id] = .usedOriginal([.allOptionsDisabled])
+            }
+        }
         step = library.aiSettings.masterEnabled && photos.contains(where: { $0.options.hasAnyEnabled })
             ? .checking : .destination
     }
@@ -101,7 +141,8 @@ final class SendPlan {
     private func findExistingEdits() {
         existingEdits = [:]
         for photo in photos {
-            let candidate = edits[photo.id] ?? photo
+            guard let candidate = library.photos.first(where: { $0.id == photo.id }),
+                  candidate.originalFilename == photo.originalFilename else { continue }
             if let name = candidate.processedFilename, !name.isEmpty,
                library.storage.processedFileExists(filename: name) {
                 existingEdits[photo.id] = candidate
@@ -126,6 +167,11 @@ final class SendPlan {
             enhancer.cancel(photoID: photos[checked].id)
         }
         usingExistingEdits = true
+        // Files found before the local check completes stay comparison-only
+        // until their page verifies the effective fingerprint.
+        for (id, candidate) in existingEdits where candidate != edits[id] {
+            if results[id]?.canUseEdit == true { results[id] = nil }
+        }
         edits = existingEdits
         originals = []
         reviewIndex = 0
@@ -133,7 +179,27 @@ final class SendPlan {
     }
 
     var reviewPhotos: [Photo] { photos.compactMap { edits[$0.id] } }
-    var selectedEdits: [UUID: Photo] { edits.filter { !originals.contains($0.key) } }
+    var selectedEdits: [UUID: Photo] { edits.filter { usesEdit($0.key) } }
+
+    func usesEdit(_ id: UUID) -> Bool {
+        results[id]?.canUseEdit == true && !originals.contains(id)
+    }
+
+    func acceptPreview(_ preview: EditorPreview) {
+        let photo = preview.photo
+        let id = photo.id
+        guard step == .review, let previous = edits[id],
+              library.photos.contains(photo), library.aiSettings.masterEnabled == preview.masterEnabled else { return }
+        edits[id] = photo
+        if preview.original == nil || preview.processed == nil {
+            results[id] = .failed("無法讀取預覽")
+        } else if !preview.matchesSettings {
+            results[id] = .stale
+        } else if results[id] != .enhanced || previous.processedFilename != photo.processedFilename
+                    || previous.processedFingerprint != photo.processedFingerprint {
+            results[id] = .reusedCached
+        }
+    }
 
     func check() async {
         while step == .checking && checked < photos.count && !stopped && !Task.isCancelled {
@@ -156,6 +222,7 @@ final class SendPlan {
                     issueSuggestion = nil
                     issueAllowsRetry = true
                     issueRecommendsRetry = true
+                    results[photo.id] = .failed("無法讀取原相")
                     issue = "未能讀取第 \(checked + 1) 張原相，請檢查本機儲存空間或重新加入相片。"
                     step = .issue
                     return
@@ -229,6 +296,7 @@ final class SendPlan {
             issueSuggestion = "你已在開始傳送後改動修圖設定，請改用原相或關閉後重新傳送。"
             issueAllowsRetry = false
             issueRecommendsRetry = false
+            results[photo.id] = .failed("相片或設定已更改")
             issue = "這張相片或設定已更改，請改用原相或關閉後重新傳送。"
             step = .issue
             return false
@@ -283,6 +351,16 @@ final class SendPlan {
                     issueAllowsRetry = true
                     issueRecommendsRetry = true
                 }
+                if let failure = error as? AIError, let approvedRoute {
+                    let mode = RouteCopy(route: approvedRoute).modeName
+                    let detail = failure.httpStatus.map { "\(mode) · HTTP \($0)" } ?? mode
+                    results[photo.id] = .failed(detail)
+                    if failure != .missingKey {
+                        issue = "\(detail)\n" + failure.sendReason
+                    }
+                } else {
+                    results[photo.id] = .failed("無法讀取或儲存相片")
+                }
                 step = .issue
                 return
             }
@@ -311,6 +389,9 @@ final class SendPlan {
         approvedRoute = nil
         needsKey = false
         issueCategory = nil
+        if uploads.indices.contains(processed) {
+            results[uploads[processed].id] = .failed("無法讀取路線")
+        }
         issue = AIError.routeUnavailable.localizedDescription
         issueSuggestion = AIError.routeUnavailable.recoverySuggestion
         issueAllowsRetry = false
@@ -321,12 +402,17 @@ final class SendPlan {
     private func record(_ outcome: EnhancementOutcome, for photo: Photo) {
         switch outcome {
         case let .enhanced(filename, fingerprint), let .reusedCached(filename, fingerprint):
+            if case .enhanced = outcome {
+                results[photo.id] = .enhanced
+            } else {
+                results[photo.id] = .reusedCached
+            }
             var result = photo
             result.processedFilename = filename
             result.processedFingerprint = fingerprint
             edits[photo.id] = result
             existingEdits[photo.id] = result
-        case .usedOriginal: break
+        case .usedOriginal(let reasons): results[photo.id] = .usedOriginal(reasons)
         }
     }
 
@@ -347,6 +433,9 @@ final class SendPlan {
 
     func useOriginals() {
         guard step != .pending, step != .unreadable, delivery.pendingRecord == nil else { return }
+        for photo in photos where results[photo.id] == nil {
+            results[photo.id] = .usedOriginal([])
+        }
         originals = Set(photos.map(\.id))
         step = .destination
     }

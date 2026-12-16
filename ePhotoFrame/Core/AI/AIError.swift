@@ -74,3 +74,25 @@ public enum AIError: LocalizedError, Equatable, Sendable {
         return sanitized
     }
 }
+
+extension AIError {
+    var httpStatus: Int? {
+        switch self {
+        case .unauthorized: 401
+        case .rateLimited: 429
+        case .rejected(let status, _), .server(let status, _): status
+        default: nil
+        }
+    }
+
+    // The send sheet shows the approved route and HTTP status separately.
+    var sendReason: String {
+        switch self {
+        case .unauthorized: "API Key 無效或未獲授權，請檢查設定或改用原相。"
+        case .rateLimited: "請求過於頻繁，請稍後再試或改用原相。"
+        case .rejected(_, let category): "\(category.localizedReason)（\(category.code)）"
+        case .server: "伺服器未能完成修圖，請稍後再試或改用原相。"
+        default: localizedDescription
+        }
+    }
+}

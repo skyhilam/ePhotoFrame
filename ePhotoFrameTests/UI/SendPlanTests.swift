@@ -29,6 +29,42 @@ final class SendPlanTests: XCTestCase {
         SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes)
     }
 
+    func testOldEditIsComparableButNeverSelectedByDefault() async throws {
+        let photo = try XCTUnwrap(library.selectedPhoto)
+        let name = try library.storage.saveProcessed(
+            data: TestFixtures.makeImageData(width: 80, height: 60), photoID: photo.id,
+            fingerprint: "older", fileExtension: "jpg"
+        )
+        library.attachProcessedResult(photoID: photo.id, processedFilename: name, fingerprint: "older")
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .consent)
+        plan.useExistingEdits()
+        XCTAssertEqual(plan.reviewPhotos.first?.processedFilename, name)
+        XCTAssertNil(plan.selectedEdits[photo.id])
+        plan.consent()
+        await plan.process()
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        XCTAssertTrue(library.storage.processedFileExists(filename: name))
+    }
+
+    func testHTTP400IdentifiesApprovedProxyWithoutDisclosingDestination() async throws {
+        try routes.saveCustom(try GeminiEndpoint.normalizeCustomBase("https://private.invalid"))
+        MockURLProtocol.setHandler { request, _ in
+            let response = HTTPURLResponse(url: try XCTUnwrap(request.url), statusCode: 400,
+                                           httpVersion: nil, headerFields: nil)
+            return (try XCTUnwrap(response), Data(#"{"error":{"message":"private.invalid"}}"#.utf8))
+        }
+        let plan = makePlan()
+        await plan.check()
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .issue)
+        XCTAssertTrue(plan.issue.contains("自訂代理 · HTTP 400"))
+        XCTAssertFalse(plan.issue.contains("private.invalid"))
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+    }
+
     func testReopeningPendingSendSkipsChecksAndKeyEvenWithNewPhotos() async throws {
         let photo = try XCTUnwrap(library.selectedPhoto)
         let data = try library.storage.loadOriginalData(filename: photo.originalFilename)

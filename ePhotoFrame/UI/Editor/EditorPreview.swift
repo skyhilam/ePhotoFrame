@@ -1,3 +1,4 @@
+import CoreImage
 import SwiftUI
 
 /// Only local files are read here. The send flow owns consent and enhancement.
@@ -5,7 +6,19 @@ struct EditorPreview {
     let photo: Photo
     let original: CGImage?
     let processed: CGImage?
+    let masterEnabled: Bool
     let matchesSettings: Bool
+    let identical: Bool
+    let skippedReasons: [EnhancementSkipReason]
+
+    static let unchanged = "AI 回圖與原相相同，沒有可見變化"
+    static let redo = "要按目前設定重修，請返回後重新傳送並同意修圖。"
+
+    var result: PhotoResult {
+        if processed != nil { return matchesSettings ? .reusedCached : .stale }
+        if photo.processedFilename != nil { return .failed("無法讀取修圖") }
+        return .usedOriginal(skippedReasons)
+    }
 
     var display: CGImage? {
         matchesSettings ? processed : original
@@ -17,21 +30,65 @@ struct EditorPreview {
             storage.thumbnail(for: $0, isProcessed: true, maxPixelSize: 2048)
         }
         var matches = false
-        // A previous edit remains available for comparison, but may no longer
-        // represent this photo's effective options (including Vision skips).
-        if processed != nil, masterEnabled, photo.options.hasAnyEnabled,
+        var identical = false
+        var reasons: [EnhancementSkipReason] = []
+        if !masterEnabled {
+            reasons = [.masterDisabled]
+        } else if !photo.options.hasAnyEnabled {
+            reasons = [.allOptionsDisabled]
+        }
+        if processed != nil, let name = photo.processedFilename,
            let data = try? storage.loadOriginalData(filename: photo.originalFilename) {
-            let plan = await EnhancementPlanner().makePlan(
-                for: photo.options, masterEnabled: true, imageData: data, filename: photo.originalFilename
-            )
-            if plan.shouldCallAPI && !Task.isCancelled {
-                let fingerprint = await EnhancementCoordinator.makeFingerprint(
-                    originalData: data, effectiveOptions: plan.effectiveOptions
+            if reasons.isEmpty {
+                let plan = await EnhancementPlanner().makePlan(
+                    for: photo.options, masterEnabled: masterEnabled, imageData: data, filename: photo.originalFilename
                 )
-                matches = photo.hasMatchingProcessedVersion(for: fingerprint)
+                reasons = plan.skippedReasons
+                if plan.shouldCallAPI && !Task.isCancelled {
+                    let fingerprint = await EnhancementCoordinator.makeFingerprint(
+                        originalData: data, effectiveOptions: plan.effectiveOptions
+                    )
+                    matches = photo.hasMatchingProcessedVersion(for: fingerprint)
+                }
+            }
+            if !Task.isCancelled, let output = try? storage.loadProcessedData(filename: name) {
+                identical = sameImage(data, output)
             }
         }
-        return EditorPreview(photo: photo, original: original, processed: processed, matchesSettings: matches)
+        return EditorPreview(photo: photo, original: original, processed: processed, masterEnabled: masterEnabled,
+                             matchesSettings: matches, identical: identical, skippedReasons: reasons)
+    }
+
+    // Compare oriented pixels at full resolution. Two identical thumbnails
+    // alone cannot establish equality. Limit scratch buffers to one strip.
+    static func sameImage(_ lhs: Data, _ rhs: Data) -> Bool {
+        if lhs == rhs { return true }
+        let options: [CIImageOption: Any] = [.applyOrientationProperty: true]
+        guard let a = CIImage(data: lhs, options: options), let b = CIImage(data: rhs, options: options),
+              a.extent.size == b.extent.size, !a.extent.isEmpty,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return false }
+        let context = CIContext(options: [.cacheIntermediates: false])
+        let row = Int(a.extent.width) * 4
+        let height = Int(a.extent.height)
+        let rows = min(128, height)
+        var first = Data(count: rows * row)
+        var second = Data(count: rows * row)
+        for y in stride(from: 0, to: height, by: rows) {
+            if Task.isCancelled { return false }
+            let count = min(rows, height - y)
+            func render(_ image: CIImage, into buffer: inout Data) {
+                let rect = CGRect(x: image.extent.minX, y: image.extent.minY + CGFloat(y),
+                                  width: image.extent.width, height: CGFloat(count))
+                buffer.withUnsafeMutableBytes { bytes in
+                    context.render(image, toBitmap: bytes.baseAddress!, rowBytes: row,
+                                   bounds: rect, format: .RGBA8, colorSpace: space)
+                }
+            }
+            render(a, into: &first)
+            render(b, into: &second)
+            if first != second { return false }
+        }
+        return true
     }
 }
 
@@ -54,7 +111,9 @@ struct EditorThumbnail: View {
                 }
             }
             .clipped()
-            .task(id: photo.id) {
+            .task(id: photo) {
+                image = nil
+                failed = false
                 let result = await Self.load(photo.originalFilename, from: library.storage)
                 guard !Task.isCancelled else { return }
                 image = result
