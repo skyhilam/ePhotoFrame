@@ -120,4 +120,58 @@ final class PhotoStorageTests: XCTestCase {
         XCTAssertEqual(dims.height, 400)
         XCTAssertFalse(dims.isFourByThree)
     }
+
+    func testCleanupUnreferencedFilesPreservesPendingSendFilesAndConservativelySkipsWhenUnreadable() throws {
+        let storage = PhotoStorage(baseDirectory: tempDir)
+        let pendingStore = PendingSendStore(storage: storage)
+
+        let origKeepID = UUID()
+        let origDropID = UUID()
+        let img1 = TestFixtures.makeImageData(width: 120, height: 90, color: .red)
+        let img2 = TestFixtures.makeImageData(width: 120, height: 90, color: .blue)
+        let procKeep = TestFixtures.makeImageData(width: 160, height: 120, color: .green)
+        let procDrop = TestFixtures.makeImageData(width: 160, height: 120, color: .yellow)
+
+        let origKeepName = try storage.saveOriginal(data: img1, preferredExtension: "jpg", id: origKeepID)
+        let origDropName = try storage.saveOriginal(data: img2, preferredExtension: "jpg", id: origDropID)
+        let procKeepName = try storage.saveProcessed(
+            data: procKeep, photoID: origKeepID, fingerprint: "fp-keep", fileExtension: "jpg"
+        )
+        let procDropName = try storage.saveProcessed(
+            data: procDrop, photoID: origDropID, fingerprint: "fp-drop", fileExtension: "jpg"
+        )
+
+        _ = try pendingStore.create(items: [
+            PendingSendItem(
+                photoID: origKeepID,
+                variant: .processed,
+                originalFilename: origKeepName,
+                originalSHA256: SyncPayload.sha256Hex(for: img1),
+                processedFilename: procKeepName,
+                processedSHA256: SyncPayload.sha256Hex(for: procKeep),
+                processedFingerprint: "fp-keep",
+                byteCount: procKeep.count,
+                confirmed: false
+            )
+        ])
+
+        // 即使 LibraryStore 不再引用 origKeepName / procKeepName，清理亦必須保留續傳引用檔
+        storage.cleanupUnreferencedFiles(referencedOriginals: [], referencedProcessed: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.originalURL(for: origKeepName).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.processedURL(for: procKeepName).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storage.originalURL(for: origDropName).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storage.processedURL(for: procDropName).path))
+
+        // 新增一個未被引用的 processed 檔，並將 pending-send.json 設為損毀／不可讀
+        let extraProcName = try storage.saveProcessed(
+            data: procDrop, photoID: UUID(), fingerprint: "fp-extra", fileExtension: "jpg"
+        )
+        try Data("{ corrupted".utf8).write(to: pendingStore.fileURL, options: [.atomic])
+
+        storage.cleanupUnreferencedFiles(referencedOriginals: [], referencedProcessed: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.processedURL(for: procKeepName).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.processedURL(for: extraProcName).path))
+        // 清理過程中不可搬走或刪除損毀的續傳紀錄，以便 UI 之後載入提示使用者
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingStore.fileURL.path))
+    }
 }

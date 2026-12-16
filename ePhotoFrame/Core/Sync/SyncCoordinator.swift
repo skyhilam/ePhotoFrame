@@ -28,6 +28,7 @@ public final class SyncCoordinator {
         let retryablePhotoIDs: [UUID]
         let destination: SyncDestination?
         let variantOverride: SyncPhotoVariant?
+        let selectionsByPhotoID: [UUID: SyncPhotoSelection]?
     }
 
     private let importLedger: SyncImportLedger
@@ -223,7 +224,7 @@ public final class SyncCoordinator {
 
         let batch: SyncTransferBatch
         do {
-            batch = try SyncPayloadBuilder.prepareBatch(
+            batch = try await SyncPayloadBuilder.prepareBatchAsync(
                 from: libraryStore,
                 photoIDs: photoIDs,
                 variantOverride: variantOverride,
@@ -244,8 +245,109 @@ public final class SyncCoordinator {
             via: kind,
             transport: transport,
             to: destination,
-            variantOverride: variantOverride
+            variantOverride: variantOverride,
+            selectionsByPhotoID: nil
         )
+    }
+
+    @discardableResult
+    public func send(
+        selections: [SyncPhotoSelection],
+        via kind: SyncTransportKind,
+        to destination: SyncDestination? = nil
+    ) async -> SyncState {
+        lastActiveKind = kind
+
+        var seen: Set<UUID> = []
+        let uniqueSelections = selections.filter { seen.insert($0.photoID).inserted }
+        guard !uniqueSelections.isEmpty else {
+            let failedState = SyncState.failed(
+                reason: SyncError.noPhotosToSend.localizedDescription,
+                retryableItems: [],
+                succeededPhotoIDs: []
+            )
+            setChannelState(failedState, for: kind)
+            return failedState
+        }
+
+        guard let transport = transport(for: kind) else {
+            let missing = SyncState.unavailable(reason: "尚未配置「\(kind.displayName)」同步通道。")
+            setChannelState(missing, for: kind)
+            return missing
+        }
+
+        let availability = await transport.checkAvailability()
+        switch availability {
+        case .available:
+            break
+        case .unconfigured(let reason):
+            let unavailableState = SyncState.unavailable(reason: reason)
+            setChannelState(unavailableState, for: kind)
+            return unavailableState
+        case .unavailable(let reason):
+            let unavailableState = SyncState.unavailable(reason: reason)
+            setChannelState(unavailableState, for: kind)
+            return unavailableState
+        }
+
+        let prepared = await SyncPayloadBuilder.prepareValidatedBatch(
+            selections: uniqueSelections,
+            storage: libraryStore.storage,
+            senderDeviceName: deviceNameProvider()
+        )
+        let issueFailures = prepared.issues.map { issue in
+            SyncFailedItem(
+                photoID: issue.photoID,
+                filename: issue.filename,
+                reason: issue.localizedReason
+            )
+        }
+
+        guard let batch = prepared.batch else {
+            let failedState = SyncState.failed(
+                reason: issueFailures.first?.reason ?? SyncError.noPhotosToSend.localizedDescription,
+                retryableItems: issueFailures,
+                succeededPhotoIDs: []
+            )
+            retryContexts.removeValue(forKey: kind)
+            setChannelState(failedState, for: kind)
+            return failedState
+        }
+
+        let selectionsMap = Dictionary(uniqueKeysWithValues: uniqueSelections.map { ($0.photoID, $0) })
+        let sentState = await sendPreparedBatch(
+            batch,
+            via: kind,
+            transport: transport,
+            to: destination,
+            variantOverride: nil,
+            selectionsByPhotoID: selectionsMap
+        )
+
+        guard !issueFailures.isEmpty else {
+            return sentState
+        }
+
+        let finalState: SyncState
+        switch sentState {
+        case .confirmedByPeer, .uploadedToICloud:
+            finalState = .failed(
+                reason: issueFailures.first?.reason ?? "部分相片檔案遺失或已變更。",
+                retryableItems: issueFailures,
+                succeededPhotoIDs: batch.stagedPhotos.map(\.item.photoID)
+            )
+        case .failed(let reason, let failures, let succeededPhotoIDs):
+            finalState = .failed(
+                reason: reason,
+                retryableItems: failures + issueFailures,
+                succeededPhotoIDs: succeededPhotoIDs
+            )
+        case .queued, .unavailable, .unconfigured, .transferring:
+            finalState = sentState
+        }
+
+        setChannelState(finalState, for: kind)
+        return finalState
     }
 
     @discardableResult
@@ -255,6 +357,25 @@ public final class SyncCoordinator {
     ) async -> SyncState {
         guard let context = retryContexts[kind], !context.retryablePhotoIDs.isEmpty else {
             return state(for: kind)
+        }
+
+        if let selectionsMap = context.selectionsByPhotoID {
+            let retrySelections = context.retryablePhotoIDs.compactMap { selectionsMap[$0] }
+            guard !retrySelections.isEmpty else {
+                let failedState = SyncState.failed(
+                    reason: SyncError.noPhotosToSend.localizedDescription,
+                    retryableItems: [],
+                    succeededPhotoIDs: []
+                )
+                retryContexts.removeValue(forKey: kind)
+                setChannelState(failedState, for: kind)
+                return failedState
+            }
+            return await send(
+                selections: retrySelections,
+                via: kind,
+                to: overrideDestination ?? context.destination
+            )
         }
 
         let availableIDs = Set(libraryStore.photos.map(\.id))
@@ -403,7 +524,8 @@ public final class SyncCoordinator {
         via kind: SyncTransportKind,
         transport: any PhotoSyncTransport,
         to destination: SyncDestination?,
-        variantOverride: SyncPhotoVariant?
+        variantOverride: SyncPhotoVariant?,
+        selectionsByPhotoID: [UUID: SyncPhotoSelection]?
     ) async -> SyncState {
         importLedger.recordOutboundTransfer(batch.payload.transferID)
         setChannelState(.queued(totalCount: batch.stagedPhotos.count), for: kind)
@@ -436,7 +558,8 @@ public final class SyncCoordinator {
                 retryContexts[kind] = RetryContext(
                     retryablePhotoIDs: retryIDs,
                     destination: destination,
-                    variantOverride: variantOverride
+                    variantOverride: variantOverride,
+                    selectionsByPhotoID: selectionsByPhotoID
                 )
             } else {
                 retryContexts.removeValue(forKey: kind)
