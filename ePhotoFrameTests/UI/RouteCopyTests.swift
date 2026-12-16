@@ -30,3 +30,129 @@ final class RouteCopyTests: XCTestCase {
         }
     }
 }
+
+// Route consent and request errors belong to the standalone editor.
+@MainActor
+final class EnhancementRouteTests: XCTestCase {
+    private var library: LibraryStore!
+    private var keys: InMemoryAPIKeyStore!
+    private var routes: InMemoryGeminiEndpointStore!
+
+    override func setUp() async throws {
+        library = try makeTestLibrary()
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
+        keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
+        routes = InMemoryGeminiEndpointStore()
+        MockURLProtocol.reset()
+    }
+
+    override func tearDown() async throws {
+        MockURLProtocol.reset()
+    }
+
+    private func makeSession() -> EnhanceSession {
+        let coordinator = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: GeminiImageClient(session: MockURLProtocol.makeSession())
+        )
+        return EnhanceSession(library: library, enhancer: coordinator, keys: keys, routes: routes, scope: .all)
+    }
+
+    func testRouteChangeBeforeConsentRequiresFreshApprovalAndRouteReadErrorStopsUpload() async throws {
+        let session = makeSession()
+        await session.run()
+        XCTAssertEqual(session.route, .direct)
+        let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        try routes.saveCustom(base)
+        session.consent(to: .direct)
+        await session.run()
+        XCTAssertEqual(session.phase, .checking)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.route, .custom(base))
+        XCTAssertFalse(try XCTUnwrap(session.notice).contains("proxy.example.invalid"))
+        session.consent(to: .direct)
+        XCTAssertEqual(session.phase, .consent)
+        session.consent(to: .custom(base))
+        routes.setSimulatedReadError(.missingCustomBase)
+        await session.run()
+        XCTAssertEqual(session.issue?.error, .routeUnavailable)
+        XCTAssertNil(session.route)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testKeyRemovedAfterConsentRequiresNewKeyAndConsent() async throws {
+        let session = makeSession()
+        await session.run()
+        session.consent(to: .direct)
+        try keys.deleteAPIKey()
+        await session.run()
+        XCTAssertEqual(session.issue?.error, .missingKey)
+        XCTAssertTrue(try XCTUnwrap(session.issue).needsKey)
+        try keys.saveAPIKey(UUID().uuidString)
+        session.keySaved()
+        XCTAssertNil(session.issue)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testEnhancementErrorsHideHostsAndServerDetailsAndNeverRetryAutomatically() async throws {
+        let cases: [(Int?, String, AIError, Bool, Bool)] = [
+            (nil, "", .offline, false, true),
+            (401, "", .unauthorized, true, false),
+            (429, "", .rateLimited, false, true),
+            (503, #"{"error":{"message":"private-detail"}}"#, .server(status: 503, message: ""), false, true),
+            (400, #"{"error":{"message":"User location is not supported for the API use."}}"#,
+             .rejected(status: 400, category: .locationUnsupported), false, false),
+            (400, #"{"error":{"details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#,
+             .rejected(status: 400, category: .iosAppRestricted), true, true),
+            (400, #"[{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}]"#,
+             .rejected(status: 400, category: .invalidKey), true, false),
+            (400, #"{"error":{"message":"Unsupported MIME type: image/heic"}}"#,
+             .rejected(status: 400, category: .imageRejected), false, false),
+            (400, #"{"error":{"code":"parameter_unknown","message":"Unknown field"}}"#,
+             .rejected(status: 400, category: .invalidRequest), false, false),
+            (400, #"{"error":{"message":"private-detail"}}"#,
+             .rejected(status: 400, category: .unknown), false, false),
+            (413, "", .rejected(status: 413, category: .payloadTooLarge), false, false),
+            (403, #"{"error":"Forbidden"}"#, .rejected(status: 403, category: .permissionDenied), false, true),
+            (403, #"{"error":"Forbidden"}"#, .rejected(status: 403, category: .proxyForbidden), true, true)
+        ]
+        let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        for (status, body, expected, needsKey, retry) in cases {
+            let proxy = expected == .rejected(status: 403, category: .proxyForbidden)
+            if proxy { try routes.saveCustom(base) } else { try routes.selectDirect() }
+            MockURLProtocol.setHandler { request, _ in
+                guard let status else { throw URLError(.notConnectedToInternet) }
+                let url = try XCTUnwrap(request.url)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+                return (try XCTUnwrap(response), Data(body.utf8))
+            }
+            let session = makeSession()
+            await session.run()
+            XCTAssertEqual(session.phase, .consent)
+            XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+            session.consent(to: try XCTUnwrap(session.route))
+            await session.run()
+            XCTAssertEqual(session.phase, .issue)
+            let issue = try XCTUnwrap(session.issue)
+            XCTAssertEqual(issue.reason, expected.localizedDescription)
+            XCTAssertEqual(issue.needsKey, needsKey)
+            XCTAssertEqual(issue.allowsRetry, retry)
+            XCTAssertEqual(session.route?.isCustom, proxy)
+            let message = issue.summary + issue.suggestion
+            for token in ["private-detail", "白名單", "proxy.example.invalid", GeminiEndpoint.officialHost, "https://"] {
+                XCTAssertFalse(message.contains(token))
+            }
+            if !proxy { XCTAssertFalse(message.contains("代理")) }
+            if !retry { XCTAssertFalse(issue.reason.contains("重試")) }
+            await session.run()
+            session.resume(skipping: true)
+            await session.run()
+            XCTAssertEqual(session.phase, .completed)
+            XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        }
+    }
+}

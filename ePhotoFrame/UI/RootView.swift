@@ -206,8 +206,7 @@ struct RootView: View {
 
     private func openSend(_ session: FrameSync, resume: Bool = false) {
         sheet = .send(SendPlan(
-            library: library, enhancer: enhancer, keys: keys, routes: routes,
-            pending: SendPlan.loadPending(from: session.pendingSendStore), resumeImmediately: resume
+            library: library, pending: SendPlan.loadPending(from: session.pendingSendStore), resumeImmediately: resume
         ))
     }
 

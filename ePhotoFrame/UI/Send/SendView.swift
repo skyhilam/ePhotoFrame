@@ -8,18 +8,14 @@ struct SendView: View {
     @State private var changingFiles = false
     @State private var confirmingAbandon = false
     @State private var confirmingRemoval = false
-    @State private var editingKey = false
-    @State private var showingHost = false
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(LibraryStore.self) private var library
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: Theme.Space.lg) {
-                    if plan.offersExistingEdits && plan.step == .destination { existingEditsButton }
                     content
-                    if plan.offersExistingEdits && plan.step != .destination { existingEditsButton }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 520)
@@ -36,29 +32,23 @@ struct SendView: View {
             .toolbar {
                 if plan.step != .sending {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(plan.step == .result ? "關閉" : "取消", action: close)
+                        Button(plan.step == .result ? "關閉" : "取消", action: { dismiss() })
                             .keyboardShortcut(.cancelAction)
                     }
                 }
             }
         }
         .disabled(changingFiles)
-        .interactiveDismissDisabled(plan.step == .sending || plan.step == .processing || changingFiles)
+        .interactiveDismissDisabled(plan.step == .sending || changingFiles)
         .onChange(of: plan.step) { _, newStep in
-            showingHost = false
-            editingKey = false
             if newStep != .destination { checkedFiles = false }
-            if newStep == .review || newStep == .pending { session.sync.stopNearbyBrowsing() }
-        }
-        .onChange(of: plan.route) { _, _ in showingHost = false }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { showingHost = false }
+            if newStep == .review || newStep == .pending || newStep == .versions {
+                session.sync.stopNearbyBrowsing()
+            }
         }
         .task(id: plan.step) { [step = plan.step] in
             guard !Task.isCancelled else { return }
             switch step {
-            case .checking: await plan.check()
-            case .processing: await plan.process()
             case .destination:
                 if delivery.pendingRecord != nil {
                     await delivery.validatePendingItems(session: session)
@@ -77,15 +67,7 @@ struct SendView: View {
             default: break
             }
         }
-        .onDisappear {
-            showingHost = false
-            session.sync.stopNearbyBrowsing()
-        }
-    }
-
-    private func close() {
-        plan.cancel()
-        dismiss()
+        .onDisappear { session.sync.stopNearbyBrowsing() }
     }
 
     @ViewBuilder private var content: some View {
@@ -100,111 +82,29 @@ struct SendView: View {
                     Button("重新選擇傳送版本") { plan.restartAfterReadError() }
                         .buttonStyle(GoldButtonStyle())
                 } else {
-                    Text("請返回編輯器加入相片。")
+                    Text("請返回「相片」加入相片。")
                 }
             }
             .padding(Theme.Space.gutter)
             .galleryPanel()
-        case .checking:
-            progress("正在本機檢查相片", done: plan.checked, total: plan.photos.count)
-            Text("未有上傳相片。").foregroundStyle(Theme.Text.secondary)
-            originalsButton
-        case .missingKey:
-            heading("修圖需要 API Key", symbol: "key")
-            Text(plan.issue)
-            if let route = plan.route {
-                Label(RouteCopy(route: route).missingKey, systemImage: "network")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.Text.secondary)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Theme.Space.gutter)
-                    .galleryPanel()
-                    .privacySensitive()
-            }
-            keyButton
-            originalsButton
-        case .consent:
-            if let route = plan.route {
-                consent(route: route)
-            } else {
-                Text(AIError.routeUnavailable.localizedDescription)
-                originalsButton
-            }
-        case .processing:
-            currentThumbnail
-            progress("正在修圖", done: plan.processed, total: plan.uploads.count)
-            if let route = plan.route {
-                let copy = RouteCopy(route: route)
-                Label(copy.modeName, systemImage: "network").font(Theme.Typography.action)
-                Text(copy.processing)
-                    .foregroundStyle(Theme.Text.secondary)
-                    .privacySensitive()
-            }
-            Button("取消修圖", action: close)
-                .frame(minHeight: Theme.Space.tap)
-        case .issue:
-            if plan.checked == plan.photos.count { currentThumbnail }
-            heading(plan.checked < plan.photos.count ? "無法檢查相片" : "第 \(plan.processed + 1) 張修圖失敗",
-                    symbol: "exclamationmark.triangle")
-            Text(plan.issue)
-            if !plan.needsKey && (plan.issueSuggestion != nil || plan.issueCategory == .locationUnsupported) {
-                VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    if let suggestion = plan.issueSuggestion {
-                        Label(suggestion, systemImage: "lightbulb")
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.Text.secondary)
-                    }
-                    if plan.issueCategory == .locationUnsupported {
-                        Link(destination: GeminiErrorCategory.availableRegionsURL) {
-                            Label("查看 Google 支援地區", systemImage: "arrow.up.right.square")
-                        }
-                        .font(Theme.Typography.label)
-                        .frame(minHeight: Theme.Space.tap)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .multilineTextAlignment(.leading)
-                .padding(Theme.Space.gutter)
-                .galleryPanel()
-            }
-            if plan.needsKey { keyButton }
-            if plan.checked == plan.photos.count, plan.issueAllowsRetry, let route = plan.route {
-                Text(RouteCopy(route: route).retry)
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.Text.secondary)
-                    .privacySensitive()
-                destinationCheck(route)
-            }
-            if plan.issueAllowsRetry {
-                if plan.issueRecommendsRetry && !plan.needsKey {
-                    Button("重試", systemImage: "arrow.clockwise") { plan.resume(skipCurrent: false) }
-                        .buttonStyle(GoldButtonStyle())
-                } else {
-                    Button("重試", systemImage: "arrow.clockwise") { plan.resume(skipCurrent: false) }
-                        .frame(minHeight: Theme.Space.tap)
-                }
-            }
-            if plan.needsKey || (plan.issueAllowsRetry && plan.issueRecommendsRetry) {
-                Button("這張改用原相") { plan.resume(skipCurrent: true) }
-                    .frame(minHeight: Theme.Space.tap)
-            } else {
-                Button("這張改用原相") { plan.resume(skipCurrent: true) }
-                    .buttonStyle(GoldButtonStyle())
-            }
-            originalsButton
+        case .versions:
+            versionChoices
+                .task(id: library.photos) { await plan.loadVersions() }
+                .id(library.aiSettings.masterEnabled)
         case .review:
             ComparisonView(plan: plan)
+                .id(plan.reviewIndex)
         case .destination:
             if delivery.pendingRecord != nil && !checkedFiles {
                 ProgressView("正在核對本機檔案…")
             } else if plan.outdatedReviewIndex != nil {
                 Label("相片或設定已更改，請重新確認傳送版本。", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Theme.Status.warning)
-                Button("返回比較預覽") { plan.review() }
+                Button("返回逐張比較") { plan.review() }
                     .buttonStyle(GoldButtonStyle())
+                Button("重新選擇版本") { plan.returnToVersions() }
+                    .frame(minHeight: Theme.Space.tap)
             } else {
-                if delivery.total == 0 { resultSummary }
                 DestinationView(session: session, plan: plan, delivery: delivery)
             }
         case .sending:
@@ -218,55 +118,48 @@ struct SendView: View {
         }
     }
 
-    private var resultSummary: some View {
-        let groups = Dictionary(grouping: plan.photos) { photo in
-            let version = plan.usesEdit(photo.id) ? "用修圖" : "用原相"
-            return "\(version) · \(plan.resultTitle(for: photo.id))"
-        }
-        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            ForEach(groups.keys.sorted(), id: \.self) { title in
-                if let photos = groups[title], let first = photos.first, let result = plan.results[first.id] {
-                    Label("\(photos.count) 張\(title)", systemImage: result.symbol)
-                        .foregroundStyle(result.tint)
-                        .font(Theme.Typography.label)
+    private var versionChoices: some View {
+        let matching = plan.matchingCount
+        let total = plan.existingEdits.count
+        let old = plan.oldCount
+        let unreadable = total - matching - old
+        let ready = plan.versionsReady
+        return VStack(spacing: Theme.Space.lg) {
+            heading("選擇版本", symbol: "photo.on.rectangle.angled")
+            VStack(spacing: Theme.Space.sm) {
+                if ready {
+                    Button("使用已有修圖（\(matching) 張）", systemImage: "checkmark.circle") {
+                        plan.useExistingEdits()
+                    }
+                    .buttonStyle(GoldButtonStyle())
+                    .disabled(matching == 0)
+                    .opacity(matching == 0 ? 0.55 : 1)
+                    .accessibilityLabel("使用已有修圖，\(matching) 張符合目前設定，其餘 \(plan.photos.count - matching) 張用原相")
+                    if matching > 0 {
+                        Text(matching == plan.photos.count ? "全部修圖都符合目前設定。" : "只用符合目前設定的修圖，其餘 \(plan.photos.count - matching) 張用原相。")
+                    } else {
+                        Text("沒有符合目前設定的修圖。")
+                    }
+                    if unreadable > 0 {
+                        Label("未能讀取 \(unreadable) 張預覽，請逐張檢查或用原相。", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(Theme.Status.warning)
+                    }
+                } else {
+                    ProgressView(value: Double(plan.results.count), total: Double(max(1, total))) {
+                        Text("正在核對本機版本 · \(plan.results.count) / \(total) 張")
+                    }
+                    .frame(minHeight: Theme.Space.tap)
                 }
             }
-        }
-        .multilineTextAlignment(.leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Theme.Space.gutter)
-        .galleryPanel()
-    }
-
-    @ViewBuilder
-    private func destinationCheck(_ route: GeminiRoute) -> some View {
-        Button { showingHost.toggle() } label: {
-            Label(showingHost ? "收起目的地" : "核對目的地", systemImage: showingHost ? "eye.slash" : "eye")
-                .font(Theme.Typography.label)
-                .frame(minHeight: Theme.Space.tap)
-        }
-        if showingHost {
-            Text(route.displayHost)
-                .font(Theme.Typography.body)
-                .privacySensitive()
-        }
-    }
-
-    private var existingEditsButton: some View {
-        Button {
-            plan.useExistingEdits()
-        } label: {
-            VStack(spacing: Theme.Space.xs) {
-                Label("使用已有修圖（\(plan.existingEdits.count) 張）", systemImage: "photo.on.rectangle")
-                    .font(Theme.Typography.action)
-                Text("不用 Key，不會重修。舊修圖預設不套用，可逐張選用。")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.Text.secondary)
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Text.secondary)
+            VStack(spacing: Theme.Space.md) {
+                SendOption(title: "逐張比較（\(total) 張）", symbol: "rectangle.split.2x1",
+                           detail: ready && old > 0 ? "有 \(old) 張舊修圖，逐張選用才會傳送。" : "逐張選用原相或修圖。",
+                           action: plan.review)
+                SendOption(title: "全部用原相（\(plan.photos.count) 張）", symbol: "photo",
+                           detail: "保留本機修圖，這次只傳原相。", action: plan.useOriginals)
             }
-            .padding(Theme.Space.md)
-            .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
-            .galleryPanel()
-            .contentShape(Rectangle())
         }
     }
 
@@ -387,104 +280,6 @@ struct SendView: View {
         }
     }
 
-    private var keyButton: some View {
-        Group {
-            if editingKey {
-                KeyEditor(store: plan.keys) {
-                    editingKey = false
-                    plan.keySaved()
-                }
-                .multilineTextAlignment(.leading)
-            } else {
-                Button(plan.step == .missingKey ? "輸入 Key" : "更換 Key", systemImage: "key") { editingKey = true }
-                    .buttonStyle(GoldButtonStyle())
-            }
-        }
-    }
-
-    private var originalsButton: some View {
-        Button("不修圖，直接傳原相") { plan.useOriginals() }
-            .frame(minHeight: Theme.Space.tap)
-    }
-
-    @ViewBuilder private var currentThumbnail: some View {
-        if plan.uploads.indices.contains(plan.processed) {
-            let photo = plan.uploads[plan.processed]
-            EditorThumbnail(photo: photo)
-                .id(photo.id)
-                .aspectRatio(4 / 3, contentMode: .fit)
-                .frame(maxWidth: 240)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
-                .accessibilityLabel("待修圖的原相")
-        }
-    }
-
-    private func consent(route: GeminiRoute) -> some View {
-        let remaining = plan.uploads.dropFirst(plan.processed)
-        let copy = RouteCopy(route: route)
-        return Group {
-            if !plan.issue.isEmpty {
-                Label(plan.issue, systemImage: "exclamationmark.triangle")
-                    .font(Theme.Typography.action)
-                    .foregroundStyle(Theme.Accent.gold)
-                    .onAppear { AccessibilityNotification.Announcement(plan.issue).post() }
-            }
-            Text("使用 Google Gemini 修圖？")
-                .font(.title2.bold())
-                .accessibilityAddTraits(.isHeader)
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: Theme.Space.sm) {
-                    ForEach(remaining) { photo in
-                        EditorThumbnail(photo: photo)
-                            .frame(width: 104, height: 78)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.element))
-                    }
-                }
-            }
-            .frame(height: 78)
-            .scrollBounceBehavior(.basedOnSize)
-            .defaultScrollAnchor(.center, for: .alignment)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("將上傳的 \(remaining.count) 張原相")
-            Text("修圖完成後，你可以逐張比較，再選擇傳送版本。")
-            VStack(alignment: .leading, spacing: Theme.Space.md) {
-                Label("可能會使用你的 API 額度或產生費用。", systemImage: "creditcard")
-                    .font(Theme.Typography.action)
-                Divider()
-                Label(copy.modeName, systemImage: "network")
-                    .font(Theme.Typography.action)
-                Text(copy.consent(count: remaining.count))
-                    .privacySensitive()
-                destinationCheck(route)
-                if !plan.edits.isEmpty {
-                    Label("另有 \(plan.edits.count) 張會沿用本機版本，無需再次上傳或收費。", systemImage: "arrow.triangle.2.circlepath")
-                }
-                Label("修圖失敗時不會自動重送。", systemImage: "arrow.clockwise")
-                Label("會要求 Google 不儲存這次互動。原相會保留在裝置。", systemImage: "lock.shield")
-            }
-            .font(.subheadline)
-            .multilineTextAlignment(.leading)
-            .padding(Theme.Space.gutter)
-            .galleryPanel()
-            Button("同意並修圖", systemImage: "sparkles") {
-                guard plan.route == route else { return }
-                plan.consent()
-            }
-            .buttonStyle(GoldButtonStyle())
-            .accessibilityHint(copy.consent(count: remaining.count))
-            originalsButton
-        }
-    }
-
-    private func progress(_ title: String, done: Int, total: Int) -> some View {
-        VStack(spacing: Theme.Space.gutter) {
-            Text(title).font(Theme.Typography.title)
-            ProgressView(value: Double(done), total: Double(max(1, total))) {
-                Text("第 \(min(done + 1, total)) / \(total) 張").monospacedDigit()
-            }
-        }
-    }
-
     private var sending: some View {
         Group {
             heading("正在傳送至「\(delivery.target)」", symbol: "paperplane")
@@ -547,5 +342,46 @@ struct SendView: View {
                 Button("完成") { dismiss() }.buttonStyle(GoldButtonStyle())
             }
         }
+    }
+}
+
+/// Version and destination cards share the same adaptive layout.
+struct SendOption: View {
+    let title: String
+    let symbol: String
+    let detail: String
+    var unavailable = false
+    let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let stacked = typeSize.isAccessibilitySize
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.sm))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.md))
+        return Button(action: action) {
+            layout {
+                Image(systemName: symbol)
+                    .font(.title2)
+                    .foregroundStyle(unavailable ? Theme.Text.secondary : Theme.Accent.gold)
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text(title).font(Theme.Typography.action)
+                        .foregroundStyle(unavailable ? Theme.Text.secondary : Theme.Text.primary)
+                    Text(detail).font(.subheadline).foregroundStyle(Theme.Text.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !stacked {
+                    Image(systemName: unavailable ? "exclamationmark.circle" : "chevron.right")
+                        .foregroundStyle(Theme.Text.secondary)
+                }
+            }
+            .padding(Theme.Space.gutter)
+            .frame(minHeight: Theme.Space.tap)
+            .galleryPanel()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .multilineTextAlignment(.leading)
+        .accessibilityLabel(title)
+        .accessibilityHint(detail)
     }
 }

@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// Local version status shared with the editor canvas.
+enum PhotoResult: Equatable {
+    case enhanced, reusedCached, stale
+    case usedOriginal([EnhancementSkipReason])
+    case failed(String)
+
+    var title: String {
+        switch self {
+        case .enhanced, .reusedCached: "符合目前設定"
+        case .stale: "舊修圖，未套用"
+        case .failed(let detail): detail
+        case .usedOriginal(let reasons):
+            reasons.isEmpty ? "原相" : reasons.map(\.explanation).joined(separator: "、")
+        }
+    }
+}
+
+extension EnhancementSkipReason {
+    var explanation: String {
+        switch self {
+        case .masterDisabled: "AI 修圖已關閉"
+        case .allOptionsDisabled: "未選修圖項目"
+        case .alreadyFourByThree: "原相已是 4:3"
+        case .noPersonDetected: "未偵測到人物"
+        }
+    }
+}
+
 struct ComparisonView: View {
     let plan: SendPlan
     @Environment(LibraryStore.self) private var library
@@ -38,23 +66,16 @@ struct ComparisonView: View {
                 let selected = plan.usesEdit(id)
                 let result = plan.results[id] ?? preview.result
                 VStack(spacing: Theme.Space.xs) {
-                    if let failure = plan.priorFailures[id] {
-                        Label("本次修圖失敗 · \(failure)", systemImage: "exclamationmark.triangle.fill")
-                            .font(Theme.Typography.label)
-                            .foregroundStyle(Theme.Status.danger)
-                    }
-                    Label(plan.resultTitle(for: id), systemImage: result.symbol)
+                    Label(plan.resultTitle(for: id), systemImage: selected ? "checkmark.circle.fill" : "photo")
                         .font(Theme.Typography.action)
-                        .foregroundStyle(result.tint)
-                    Text(selected ? "目前用修圖" : "目前用原相")
-                        .font(Theme.Typography.label)
-                    if result == .stale, !preview.skippedReasons.isEmpty {
-                        Text(preview.skippedReasons.map(\.explanation).joined(separator: "、"))
+                        .foregroundStyle(selected ? Theme.Accent.gold : Theme.Text.primary)
+                    if result == .stale {
+                        Label("舊修圖與目前設定不符，只有選「用舊修圖」才會傳送。", systemImage: "clock.badge.exclamationmark")
                             .font(Theme.Typography.body)
-                            .foregroundStyle(Theme.Text.secondary)
+                            .foregroundStyle(Theme.Status.warning)
                     }
-                    if let notice = preview.changeNotice {
-                        Text(notice).font(Theme.Typography.body)
+                    if preview.identical {
+                        Text("修圖與原相相同，沒有可見變化。").font(Theme.Typography.body)
                     }
                 }
                 .padding(Theme.Space.md)
@@ -64,19 +85,12 @@ struct ComparisonView: View {
                 if let original = preview.original, let processed = preview.processed {
                     ComparisonSlider(original: original, processed: processed)
                         .id(request.photo)
-                    if result == .stale {
-                        Text("修圖與目前設定不符。\(preview.redo)")
-                            .font(Theme.Typography.body)
-                            .foregroundStyle(Theme.Text.secondary)
-                    }
-                    if result.canUseEdit || (plan.usingExistingEdits && result == .stale) {
-                        GallerySegments {
-                            GallerySegment(title: "用原相", selected: !selected) {
-                                plan.selectEdit(false, for: id)
-                            }
-                            GallerySegment(title: result == .stale ? "用舊修圖" : "用修圖", selected: selected) {
-                                plan.selectEdit(true, for: id)
-                            }
+                    GallerySegments {
+                        GallerySegment(title: "用原相", selected: !selected) {
+                            plan.selectEdit(false, for: id)
+                        }
+                        GallerySegment(title: result == .stale ? "用舊修圖" : "用修圖", selected: selected) {
+                            plan.selectEdit(true, for: id)
                         }
                     }
                 } else if preview.original == nil {
@@ -94,6 +108,7 @@ struct ComparisonView: View {
                 }
                 .buttonStyle(GoldButtonStyle())
                 .disabled(preview.original == nil)
+                .opacity(preview.original == nil ? 0.55 : 1)
                 .keyboardShortcut(.rightArrow, modifiers: .command)
             } else {
                 ProgressView("正在核對修圖設定…")
@@ -104,6 +119,8 @@ struct ComparisonView: View {
                     .frame(minHeight: Theme.Space.tap)
                     .keyboardShortcut(.leftArrow, modifiers: .command)
             }
+            Button("返回選擇版本") { plan.returnToVersions() }
+                .frame(minHeight: Theme.Space.tap)
         }
         .task(id: request) {
             let loaded = await EditorPreview.load(request.photo, masterEnabled: request.enabled, storage: library.storage)
