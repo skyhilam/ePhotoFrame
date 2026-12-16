@@ -242,9 +242,15 @@ final class PendingSendStoreTests: XCTestCase {
         let failingStore = PendingSendStore(baseDirectory: blockingFile)
 
         XCTAssertThrowsError(try failingStore.create(items: makeSampleItems())) { error in
-            guard case PendingSendStoreError.persistenceFailed = error else {
+            guard case PendingSendStoreError.persistenceFailed(let detail) = error,
+                  let storeError = error as? PendingSendStoreError else {
                 return XCTFail("Expected PendingSendStoreError.persistenceFailed, got \(error)")
             }
+            XCTAssertFalse(detail.isEmpty)
+            let description = storeError.errorDescription ?? ""
+            XCTAssertFalse(description.isEmpty)
+            XCTAssertFalse(description.contains("已停止傳送"))
+            XCTAssertTrue(description.contains("未能寫入本機續傳紀錄"))
         }
     }
 }
