@@ -56,7 +56,7 @@ struct EditorPreview {
                 canRequestEdit = plan.shouldCallAPI
                 if plan.shouldCallAPI && !Task.isCancelled {
                     let fingerprint = await EnhancementCoordinator.makeFingerprint(
-                        originalData: data, effectiveOptions: plan.effectiveOptions
+                        originalData: data, steps: plan.steps
                     )
                     matches = photo.hasMatchingProcessedVersion(for: fingerprint)
                 }

@@ -140,21 +140,25 @@ final class PoseStyleTests: XCTestCase {
     }
 
     func testPromptBuilderVersionAndSingleNonContradictoryPoseParagraphAcrossCombinations() {
-        XCTAssertEqual(PromptBuilder.version, 2)
+        XCTAssertEqual(PromptBuilder.version, 3)
 
         func poseLine(for styles: Set<PoseStyle>, pose: Bool = true) -> String {
-            let prompt = PromptBuilder.buildPrompt(
-                for: EnhancementOptions(quality: true, expand: true, pose: pose, poseStyles: styles)
-            )
-            XCTAssertTrue(prompt.contains("畫質修復"))
-            XCTAssertTrue(prompt.contains("智能擴圖"))
+            if !pose || styles.isEmpty {
+                let steps = EnhancementOptions(quality: true, expand: true, pose: pose, poseStyles: styles).orderedSteps
+                XCTAssertFalse(steps.contains { $0.kind == .pose })
+                return ""
+            }
+            let prompt = PromptBuilder.buildPrompt(for: .pose(styles))
+            XCTAssertTrue(prompt.contains("原有光線"))
+            XCTAssertTrue(prompt.contains("保留現有畫幅"))
+            XCTAssertTrue(prompt.contains("前面步驟"))
+            XCTAssertFalse(prompt.contains("畫質修復"))
+            XCTAssertFalse(prompt.contains("智能擴圖"))
+            XCTAssertFalse(prompt.contains("擴圖"))
+            XCTAssertFalse(prompt.contains("4:3"))
             let poseLines = prompt
                 .components(separatedBy: "\n")
                 .filter { $0.contains("自然修姿") }
-            if !pose || styles.isEmpty {
-                XCTAssertTrue(poseLines.isEmpty)
-                return ""
-            }
             XCTAssertEqual(poseLines.count, 1, "只應有一段自然修姿指令: \(prompt)")
             return poseLines[0]
         }
@@ -271,6 +275,23 @@ final class PoseStyleTests: XCTestCase {
             "肩頸", "寒背", "圓肩", "頭前傾", "腰腹", "腰線", "手腳", "體型", "身形"
         ]
 
+        let singleStepPrompts = [
+            PromptBuilder.buildPrompt(for: .quality),
+            PromptBuilder.buildPrompt(for: .expand)
+        ]
+        for prompt in singleStepPrompts {
+            XCTAssertTrue(prompt.contains("原有光線"))
+            for word in forbiddenWords {
+                XCTAssertFalse(prompt.contains(word), "單步 Prompt 不應含修姿字眼「\(word)」: \(prompt)")
+            }
+        }
+        XCTAssertTrue(singleStepPrompts[0].contains("畫質修復"))
+        XCTAssertFalse(singleStepPrompts[0].contains("擴圖"))
+        XCTAssertFalse(singleStepPrompts[0].contains("4:3"))
+        XCTAssertTrue(singleStepPrompts[1].contains("智能擴圖"))
+        XCTAssertTrue(singleStepPrompts[1].contains("4:3"))
+        XCTAssertFalse(singleStepPrompts[1].contains("畫質"))
+
         let cases = [
             EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.slim, .sculpt, .arrange]),
             EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: []),
@@ -278,6 +299,7 @@ final class PoseStyleTests: XCTestCase {
         ]
 
         for options in cases {
+            XCTAssertFalse(options.orderedSteps.contains { $0.kind == .pose })
             let prompt = PromptBuilder.buildPrompt(for: options)
             XCTAssertTrue(prompt.contains("原有光線"))
             XCTAssertTrue(prompt.contains("畫質修復"))
@@ -290,17 +312,21 @@ final class PoseStyleTests: XCTestCase {
     func testFingerprintOrderIndependenceCombinationSeparationAndLegacyCompatibility() {
         let sampleImage = TestFixtures.makeImageData(width: 200, height: 150, color: .cyan)
 
-        // 勾選次序無關
+        // 勾選次序無關，且反映有序步驟及版本
         let optA = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.slim, .posture])
         let optB = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.posture, .slim])
-        XCTAssertEqual(optA.fingerprintComponent, "q=1,e=0,p=1;ps=posture+slim;pv=2")
+        XCTAssertEqual(optA.fingerprintComponent, "steps=quality>pose:posture+slim;pv=3")
         XCTAssertEqual(optA.fingerprintComponent, optB.fingerprintComponent)
         XCTAssertEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optA),
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optB)
         )
+        XCTAssertEqual(
+            EnhancementCoordinator.makeFingerprint(originalData: sampleImage, steps: [.quality, .pose([.slim, .posture])]),
+            EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optA)
+        )
 
-        // 不同組合應有不同指紋，且不可等於舊版 p=1
+        // 不同組合應有不同指紋，且不可等於舊版 v1/v2 合併請求指紋
         let postureOnly = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.posture])
         let sculptOnly = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.sculpt])
         let allFour = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: Set(PoseStyle.allCases))
@@ -310,24 +336,31 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertNotEqual(sculptOnly.fingerprintComponent, allFour.fingerprintComponent)
 
         let imageDigest = SHA256.hash(data: sampleImage).map { String(format: "%02x", $0) }.joined()
-        let legacyPoseRaw = "\(imageDigest)|q=1,e=0,p=1|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
-        let legacyPoseFP = SHA256.hash(data: Data(legacyPoseRaw.utf8)).map { String(format: "%02x", $0) }.joined()
+        let legacyPoseV1Raw = "\(imageDigest)|q=1,e=0,p=1|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
+        let legacyPoseV1FP = SHA256.hash(data: Data(legacyPoseV1Raw.utf8)).map { String(format: "%02x", $0) }.joined()
         XCTAssertNotEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: postureOnly),
-            legacyPoseFP
+            legacyPoseV1FP
         )
 
-        // 修姿關閉、空選或隱藏選項時，指紋完全等於舊版非修姿格式
+        let legacyPoseV2Raw = "\(imageDigest)|q=1,e=0,p=1;ps=posture;pv=2|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
+        let legacyPoseV2FP = SHA256.hash(data: Data(legacyPoseV2Raw.utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertNotEqual(
+            EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: postureOnly),
+            legacyPoseV2FP
+        )
+
+        // 修姿關閉、空選或隱藏選項時，指紋仍彼此一致，且絕不等於舊合併請求格式
         let poseOffDefault = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         let poseOffHidden = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.slim, .sculpt, .arrange])
         let poseEmpty = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [])
-        XCTAssertEqual(poseOffDefault.fingerprintComponent, "q=1,e=1,p=0")
-        XCTAssertEqual(poseOffHidden.fingerprintComponent, "q=1,e=1,p=0")
-        XCTAssertEqual(poseEmpty.fingerprintComponent, "q=1,e=1,p=0")
+        XCTAssertEqual(poseOffDefault.fingerprintComponent, "steps=quality>expand;pv=3")
+        XCTAssertEqual(poseOffHidden.fingerprintComponent, "steps=quality>expand;pv=3")
+        XCTAssertEqual(poseEmpty.fingerprintComponent, "steps=quality>expand;pv=3")
 
         let legacyNonPoseRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let legacyNonPoseFP = SHA256.hash(data: Data(legacyNonPoseRaw.utf8)).map { String(format: "%02x", $0) }.joined()
-        XCTAssertEqual(
+        XCTAssertNotEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: poseOffHidden),
             legacyNonPoseFP
         )
@@ -346,7 +379,8 @@ final class PoseStyleTests: XCTestCase {
         )
         XCTAssertTrue(withQuality.shouldCallAPI)
         XCTAssertFalse(withQuality.effectiveOptions.pose)
-        XCTAssertEqual(withQuality.effectiveOptions.fingerprintComponent, "q=1,e=0,p=0")
+        XCTAssertEqual(withQuality.steps, [.quality])
+        XCTAssertEqual(withQuality.effectiveOptions.fingerprintComponent, "steps=quality;pv=3")
         XCTAssertTrue(withQuality.skippedReasons.isEmpty)
         XCTAssertEqual(detector.callCount, 0)
 
@@ -358,6 +392,7 @@ final class PoseStyleTests: XCTestCase {
         )
         XCTAssertFalse(emptyOnly.shouldCallAPI)
         XCTAssertFalse(emptyOnly.effectiveOptions.pose)
+        XCTAssertTrue(emptyOnly.steps.isEmpty)
         XCTAssertEqual(emptyOnly.skippedReasons, [.allOptionsDisabled])
         XCTAssertEqual(detector.callCount, 0)
 
@@ -369,7 +404,8 @@ final class PoseStyleTests: XCTestCase {
         )
         XCTAssertTrue(noPerson.shouldCallAPI)
         XCTAssertFalse(noPerson.effectiveOptions.pose)
-        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "q=1,e=0,p=0")
+        XCTAssertEqual(noPerson.steps, [.quality])
+        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "steps=quality;pv=3")
         XCTAssertEqual(noPerson.skippedReasons, [.noPersonDetected])
         XCTAssertEqual(detector.callCount, 1)
     }

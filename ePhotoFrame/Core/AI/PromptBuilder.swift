@@ -1,27 +1,48 @@
 import Foundation
 
-/// 根據實際啟用的修圖項目組合 Gemini prompt，只包含未略過的項目。
+/// 根據單一步驟（或相容設定）建立 Gemini prompt；串行管線每步只傳入對應單一功能的指令。
 public enum PromptBuilder {
-    public static let version = 2
+    public static let version = 3
+
+    public static func buildPrompt(for step: EnhancementStep) -> String {
+        let header: String
+        switch step {
+        case .quality, .expand:
+            header = "請以自然真實的攝影風格處理這張相片，保持原有光線與人物／景物真實感。"
+        case .pose:
+            header = "請以自然真實的攝影風格處理這張相片，保持原有光線與人物／景物真實感，並完整保留現有畫幅比例及前面步驟已處理的畫面成果。"
+        }
+
+        guard let bullet = stepInstructionLine(for: step) else {
+            return header
+        }
+        return [header, bullet].joined(separator: "\n")
+    }
 
     public static func buildPrompt(for options: EnhancementOptions) -> String {
         var lines: [String] = [
             "請以自然真實的攝影風格處理這張相片，保持原有光線與人物／景物真實感。"
         ]
-
-        if options.quality {
-            lines.append("• 畫質修復：降噪提升清晰，保持自然，避免過度平滑或失真。")
+        for step in options.orderedSteps {
+            if let bullet = stepInstructionLine(for: step) {
+                lines.append(bullet)
+            }
         }
-
-        if options.expand {
-            lines.append("• 智能擴圖：自然延伸背景至 4:3，保留完整主體並無縫補齊邊緣。")
-        }
-
-        if let poseInstruction = buildPoseInstruction(for: options.activePoseStyles) {
-            lines.append("• 自然修姿：\(poseInstruction)")
-        }
-
         return lines.joined(separator: "\n")
+    }
+
+    private static func stepInstructionLine(for step: EnhancementStep) -> String? {
+        switch step {
+        case .quality:
+            return "• 畫質修復：降噪提升清晰，保持自然，避免過度平滑或失真，並維持原有構圖與畫幅比例。"
+        case .expand:
+            return "• 智能擴圖：自然延伸背景至 4:3，保留完整主體並無縫補齊邊緣，同時保持原有清晰細節與主體原貌。"
+        case .pose(let styles):
+            guard let poseInstruction = buildPoseInstruction(for: styles) else {
+                return nil
+            }
+            return "• 自然修姿：\(poseInstruction)"
+        }
     }
 
     private static func buildPoseInstruction(for styles: Set<PoseStyle>) -> String? {

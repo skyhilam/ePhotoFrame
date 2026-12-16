@@ -189,6 +189,92 @@ final class StubPersonDetector: PersonDetector, @unchecked Sendable {
     }
 }
 
+final class RecordingPersonDetector: PersonDetector, @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Bool
+    private var inputs: [Data] = []
+
+    init(containsPerson: Bool) {
+        self.result = containsPerson
+    }
+
+    var callCount: Int {
+        lock.withLock { inputs.count }
+    }
+
+    var recordedInputs: [Data] {
+        lock.withLock { inputs }
+    }
+
+    func setResult(_ value: Bool) {
+        lock.withLock { result = value }
+    }
+
+    func containsPerson(in imageData: Data) async -> Bool {
+        lock.withLock {
+            inputs.append(imageData)
+            return result
+        }
+    }
+}
+
+actor RecordingImageEnhancingClient: ImageEnhancingClient {
+    struct Call: Equatable, Sendable {
+        let imageData: Data
+        let mimeType: String
+        let prompt: String
+        let expandToFourByThree: Bool
+        let apiKey: String
+        let route: GeminiRoute
+    }
+
+    typealias StepHandler = @Sendable (Int, Call) async throws -> EnhancedImageResult
+
+    private(set) var calls: [Call] = []
+    private var stepHandler: StepHandler
+
+    init(responses: [EnhancedImageResult] = []) {
+        self.stepHandler = { index, _ in
+            if responses.indices.contains(index) {
+                return responses[index]
+            }
+            if let last = responses.last {
+                return last
+            }
+            return EnhancedImageResult(imageData: Data("mock-\(index)".utf8), mimeType: "image/jpeg")
+        }
+    }
+
+    init(handler: @escaping StepHandler) {
+        self.stepHandler = handler
+    }
+
+    func setHandler(_ handler: @escaping StepHandler) {
+        self.stepHandler = handler
+    }
+
+    func enhanceImage(
+        imageData: Data,
+        mimeType: String,
+        prompt: String,
+        expandToFourByThree: Bool,
+        apiKey: String,
+        route: GeminiRoute
+    ) async throws -> EnhancedImageResult {
+        let index = calls.count
+        let call = Call(
+            imageData: imageData,
+            mimeType: mimeType,
+            prompt: prompt,
+            expandToFourByThree: expandToFourByThree,
+            apiKey: apiKey,
+            route: route
+        )
+        calls.append(call)
+        return try await stepHandler(index, call)
+    }
+}
+
 @MainActor
 final class MockSlideshowClock: SlideshowClock {
     private final class Token: SlideshowTimerToken, @unchecked Sendable {
