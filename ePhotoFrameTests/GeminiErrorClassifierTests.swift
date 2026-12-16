@@ -104,11 +104,13 @@ final class GeminiErrorClassifierTests: XCTestCase {
         XCTAssertTrue(category.needsKeyChange)
     }
 
-    func testForbiddenWithoutDetailsDoesNotAssumeAKeyProblem() {
-        let forbidden = #"{"error":"Forbidden"}"#
-        let category = GeminiErrorClassifier.classify(statusCode: 403, data: Data(forbidden.utf8))
-        XCTAssertEqual(category, .permissionDenied)
-        XCTAssertFalse(category.needsKeyChange)
+    func testGooglePermissionDeniedAndProxyForbiddenAreDistinct() {
+        let proxyJSON = #"{"error":"Forbidden"}"#
+        let proxyCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(proxyJSON.utf8))
+        XCTAssertEqual(proxyCategory, .proxyForbidden)
+        XCTAssertEqual(proxyCategory.code, "GEM-PROXY-FORBIDDEN")
+        XCTAssertTrue(proxyCategory.needsKeyChange)
+        XCTAssertTrue(proxyCategory.localizedReason.contains("白名單"))
 
         let googleJSON = #"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#
         let googleCategory = GeminiErrorClassifier.classify(statusCode: 403, data: Data(googleJSON.utf8))
@@ -201,10 +203,10 @@ final class GeminiErrorClassifierTests: XCTestCase {
         )
         XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: embeddedError), .invalidKey)
 
-        let unstructuredError = try JSONSerialization.jsonObject(
+        let proxyForbidden = try JSONSerialization.jsonObject(
             with: Data(#"{"error":"Forbidden"}"#.utf8)
         )
-        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: unstructuredError), .unknown)
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden), .proxyForbidden)
 
         let nullErrorModel = try JSONSerialization.jsonObject(
             with: Data(#"{"name":"models/gemini-nano-banana-3","error":null}"#.utf8)

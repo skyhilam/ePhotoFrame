@@ -19,7 +19,7 @@ final class KeyConnectionCheckTests: XCTestCase {
         return KeyConnectionCheck(store: keys, checker: client)
     }
 
-    func testManualCheckReadsModelOnceFromGoogleWithoutPhotoOrPrompt() async throws {
+    func testManualCheckReadsModelOnceThroughProxyWithoutPhotoOrPrompt() async throws {
         let check = makeCheck(status: 200, body: #"{"name":"models/gemini-nano-banana-3"}"#)
         XCTAssertEqual(check.state, .idle)
         XCTAssertTrue(MockURLProtocol.requests().isEmpty)
@@ -31,7 +31,7 @@ final class KeyConnectionCheckTests: XCTestCase {
         let request = recorded.request
         XCTAssertEqual(request.httpMethod, "GET")
         XCTAssertEqual(request.url?.absoluteString,
-                       "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3")
+                       "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/models/gemini-nano-banana-3")
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "mock-saved-key")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"), Bundle.main.bundleIdentifier)
         XCTAssertNil(recorded.bodyData)
@@ -50,7 +50,7 @@ final class KeyConnectionCheckTests: XCTestCase {
             (400, #"[{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#, .invalidKey),
             (400, #"{"error":{"message":"User location is not supported for the API use."}}"#, .locationUnsupported),
             (403, #"{"error":{"details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#, .iosAppRestricted),
-            (403, #"{"error":"Forbidden"}"#, .permissionDenied),
+            (403, #"{"error":"Forbidden"}"#, .proxyForbidden),
             (403, #"{"error":{"status":"PERMISSION_DENIED"}}"#, .permissionDenied),
             (413, "too large", .payloadTooLarge),
             (400, #"{"error":{"message":"private-text mock-saved-key"}}"#, .unknown)

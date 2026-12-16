@@ -69,7 +69,7 @@ final class GeminiImageClientTests: XCTestCase {
             XCTAssertEqual(item.request.httpMethod, "POST")
             XCTAssertEqual(
                 item.request.url?.absoluteString,
-                "https://generativelanguage.googleapis.com/v1beta/interactions"
+                "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/interactions"
             )
             XCTAssertFalse(item.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
             XCTAssertNil(URLComponents(url: item.request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" }))
@@ -157,7 +157,7 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertEqual(recorded.request.httpMethod, "GET")
         XCTAssertEqual(
             recorded.request.url?.absoluteString,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3"
+            "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/models/gemini-nano-banana-3"
         )
         XCTAssertFalse(recorded.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
         XCTAssertFalse(recorded.request.url?.absoluteString.contains("key=") ?? true)
@@ -283,9 +283,9 @@ final class GeminiImageClientTests: XCTestCase {
 
         do {
             try await cachedClient.checkModelAccess(apiKey: "AIza-NEW-KEY")
-            XCTFail("Expected 403 permissionDenied instead of reusing stale URLCache")
+            XCTFail("Expected 403 proxyForbidden instead of reusing stale URLCache")
         } catch let error as AIError {
-            XCTAssertEqual(error, .rejected(status: 403, category: .permissionDenied))
+            XCTAssertEqual(error, .rejected(status: 403, category: .proxyForbidden))
         }
 
         // 成功 GET 與 POST（即使伺服器回傳 Cache-Control max-age）都須設忽略快取與停用 cookies；
@@ -512,7 +512,7 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
     }
 
-    func testDirectGoogleURLBundleHeaderAndHTTP400DoesNotLeakRawMessage() async throws {
+    func testDefaultProxyURLBundleHeaderAndHTTP400DoesNotLeakRawMessage() async throws {
         let sentinelKey = "AIza-SECRET-SENTINEL-400"
         let rawDetail = "private-server-400-detail"
         let payload = #"[{"error":{"code":400,"message":"API key not valid. \#(rawDetail) \#(sentinelKey)","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#
@@ -533,12 +533,32 @@ final class GeminiImageClientTests: XCTestCase {
         let recorded = try XCTUnwrap(MockURLProtocol.requests().first)
         XCTAssertEqual(
             recorded.request.url?.absoluteString,
-            "https://generativelanguage.googleapis.com/v1beta/interactions"
+            "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/interactions"
         )
         XCTAssertEqual(
             recorded.request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"),
             Bundle.main.bundleIdentifier
         )
+    }
+
+    func testHTTP400DistinguishesLocationFromPrivateImageTextWithoutRetry() async {
+        let cases = [
+            (#"{"code":400,"message":"User location is not supported for the API use."}"#, "GEM-LOCATION"),
+            (#"{"error":{"code":400,"message":"private prompt and image data"}}"#, "GEM-UNKNOWN"),
+            (#"{"error":{"code":"parameter_unknown","message":"Unsupported image field"}}"#, "GEM-REQUEST")
+        ]
+        for (body, code) in cases {
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            await assertError(apiKey: "mock-key") { error in
+                XCTAssertTrue(error.localizedDescription.contains(code), "Expected \(code)")
+                XCTAssertFalse(error.localizedDescription.contains("private prompt"))
+                XCTAssertFalse(error.localizedDescription.contains("重試"))
+                XCTAssertTrue(error.allowsOriginalFallback)
+            }
+            XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        }
     }
 
     func testClassifiedErrorsForPOSTAndGETAndNoRawLeakage() async throws {
@@ -574,7 +594,7 @@ final class GeminiImageClientTests: XCTestCase {
             (
                 403,
                 #"{"error":"Forbidden"}"#,
-                .permissionDenied
+                .proxyForbidden
             ),
             (
                 403,

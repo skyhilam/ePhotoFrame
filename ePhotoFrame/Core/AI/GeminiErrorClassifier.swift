@@ -191,6 +191,12 @@ public enum GeminiErrorClassifier {
             }
         }
 
+        // 未知參數的訊息可能包含 image 或 mime_type 等欄位名稱。
+        let code = (errorDict["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code?.uppercased() == "PARAMETER_UNKNOWN" {
+            return .invalidRequest
+        }
+
         if let message = (errorDict["message"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !message.isEmpty,
@@ -205,14 +211,7 @@ public enum GeminiErrorClassifier {
             return category
         }
 
-        if let stringCode = (errorDict["code"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !stringCode.isEmpty,
-           let category = classify(statusOrCode: stringCode) {
-            return category
-        }
-
-        return nil
+        return code.flatMap { classify(statusOrCode: $0) }
     }
 
     private static func extractExplicitErrorDictionary(from jsonObject: Any?) -> [String: Any]? {
@@ -243,7 +242,7 @@ public enum GeminiErrorClassifier {
         }
 
         if dict["error"] == nil,
-           dict["details"] != nil || dict["status"] != nil || (dict["code"] as? String) != nil {
+           dict["details"] != nil || dict["status"] != nil || dict["code"] is String || dict["code"] is Int {
             return dict
         }
 
@@ -350,10 +349,16 @@ public enum GeminiErrorClassifier {
             return .invalidRequest
         }
 
-        if lower.contains("mime type") ||
+        // 只提及相片或欄位名稱不足以判定是圖片錯誤。
+        let mentionsImage = lower.contains("mime type") ||
             lower.contains("inline data") ||
             lower.contains("aspect ratio") ||
-            containsToken(in: lower, tokens: ["image", "images", "mime", "mime_type", "inline_data", "inline", "aspect_ratio"]) {
+            containsToken(in: lower, tokens: ["image", "images", "mime", "mime_type", "inline_data", "aspect_ratio"])
+        let imageFailures = [
+            "unable to process", "cannot process", "could not process", "failed to process",
+            "invalid", "unsupported", "not supported", "corrupt", "decode", "too large", "too small"
+        ]
+        if mentionsImage && imageFailures.contains(where: lower.contains) {
             return .imageRejected
         }
 
