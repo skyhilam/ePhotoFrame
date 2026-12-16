@@ -61,7 +61,7 @@ struct PhotoCanvas: View {
         } message: {
             Text(
                 canEnhance
-                    ? "你同意經第三方代理（\(GeminiImageClient.proxyHost)）將相片與 API Key 轉交 Google 後才會修圖，完成後即可比較。"
+                    ? "你同意後，才會按設定中選擇的路線傳送相片與 API Key。修圖完成後即可比較。"
                     : "開啟 AI 自動修圖後，可在傳送時選擇修圖或直接傳原相。"
             )
         }

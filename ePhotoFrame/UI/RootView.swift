@@ -26,6 +26,7 @@ struct RootView: View {
     @State private var session: FrameSync?
     @State private var sheet: Sheet?
     private let keys = KeychainAPIKeyStore()
+    private let routes = KeychainGeminiEndpointStore()
     @Environment(\.horizontalSizeClass) private var widthClass
     @State private var mode: Mode = UIDevice.current.userInterfaceIdiom == .pad ? .frame : .editor
     @State private var edits = EditorEdits()
@@ -99,9 +100,9 @@ struct RootView: View {
             Group {
                 switch item {
                 case .settings:
-                    SettingsView(session: session, keys: keys, visible: $visible)
+                    SettingsView(session: session, keys: keys, routes: routes, visible: $visible)
                 case .send:
-                    SendView(session: session, plan: SendPlan(library: library, enhancer: enhancer, keys: keys))
+                    SendView(session: session, plan: SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes))
                 }
             }
             .receivePanel(session)

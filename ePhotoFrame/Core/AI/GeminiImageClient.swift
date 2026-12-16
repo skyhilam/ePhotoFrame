@@ -27,8 +27,6 @@ public protocol GeminiModelChecking: Sendable {
 
 /// 依傳入的 GeminiRoute（預設直連官方 Google Gemini，或經使用者自訂的 HTTPS 代理）發送 Nano Banana 3 REST 請求，不跨主機退回、不跟隨重新導向。
 public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking, @unchecked Sendable {
-    // 暫時保留供尚未更新的介面檔案編譯，將於下一步介面更新時刪除。
-    public static var proxyHost: String { GeminiEndpoint.officialBaseURL.host! }
     public static let modelName = "gemini-nano-banana-3"
     public static let apiRevision = "2026-05-20"
     public static let outputMimeType = "image/jpeg"

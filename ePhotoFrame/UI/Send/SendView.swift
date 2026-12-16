@@ -66,25 +66,33 @@ struct SendView: View {
         case .missingKey:
             heading("修圖需要 API Key", symbol: "key")
             Text(plan.issue)
-            Label(
-                "API Key 只存於本機 Keychain；如你同意修圖，Key 與相片會經第三方代理（\(GeminiImageClient.proxyHost)）轉交 Google。",
-                systemImage: "network"
-            )
-            .font(.subheadline)
-            .foregroundStyle(Theme.Text.secondary)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(Theme.Space.gutter)
-            .galleryPanel()
+            if let route = plan.route {
+                Label(RouteCopy(route: route).missingKey, systemImage: "network")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Text.secondary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(Theme.Space.gutter)
+                    .galleryPanel()
+                    .privacySensitive()
+            }
             keyButton
             originalsButton
         case .consent:
-            consent
+            if let route = plan.route {
+                consent(route: route)
+            } else {
+                Text(AIError.routeUnavailable.localizedDescription)
+                originalsButton
+            }
         case .processing:
             currentThumbnail
             progress("Google Gemini 正在修圖", done: plan.processed, total: plan.uploads.count)
-            Text("正經第三方代理（\(GeminiImageClient.proxyHost)）轉交 Google 處理。取消會停止餘下的修圖，已送出的請求仍可能收費。")
-                .foregroundStyle(Theme.Text.secondary)
+            if let route = plan.route {
+                Text(RouteCopy(route: route).processing)
+                    .foregroundStyle(Theme.Text.secondary)
+                    .privacySensitive()
+            }
             Button("取消修圖", action: close)
                 .frame(minHeight: Theme.Space.tap)
         case .issue:
@@ -113,10 +121,11 @@ struct SendView: View {
                 .galleryPanel()
             }
             if plan.needsKey { keyButton }
-            if plan.checked == plan.photos.count && plan.issueAllowsRetry {
-                Text("按「重試」會經第三方代理（\(GeminiImageClient.proxyHost)）將已儲存的 API Key 和這張相片再次轉交 Google，可能會收費。")
+            if plan.checked == plan.photos.count, plan.issueAllowsRetry, let route = plan.route {
+                Text(RouteCopy(route: route).retry)
                     .font(.subheadline)
                     .foregroundStyle(Theme.Text.secondary)
+                    .privacySensitive()
             }
             if plan.issueAllowsRetry {
                 if plan.issueRecommendsRetry && !plan.needsKey {
@@ -190,14 +199,22 @@ struct SendView: View {
         }
     }
 
-    private var consent: some View {
-        Group {
+    private func consent(route: GeminiRoute) -> some View {
+        let remaining = plan.uploads.dropFirst(plan.processed)
+        let copy = RouteCopy(route: route)
+        return Group {
+            if !plan.issue.isEmpty {
+                Label(plan.issue, systemImage: "exclamationmark.triangle")
+                    .font(Theme.Typography.action)
+                    .foregroundStyle(Theme.Accent.gold)
+                    .onAppear { AccessibilityNotification.Announcement(plan.issue).post() }
+            }
             Text("使用 Google Gemini 修圖？")
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
             ScrollView(.horizontal) {
                 LazyHStack(spacing: Theme.Space.sm) {
-                    ForEach(plan.uploads) { photo in
+                    ForEach(remaining) { photo in
                         EditorThumbnail(photo: photo)
                             .frame(width: 104, height: 78)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.element))
@@ -208,24 +225,30 @@ struct SendView: View {
             .scrollBounceBehavior(.basedOnSize)
             .defaultScrollAnchor(.center, for: .alignment)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("將上傳的 \(plan.uploads.count) 張原相")
+            .accessibilityLabel("將上傳的 \(remaining.count) 張原相")
             Text("修圖完成後，你可以逐張比較，再選擇傳送版本。")
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 Label("可能會使用你的 API 額度或產生費用。", systemImage: "creditcard")
                     .font(Theme.Typography.action)
                 Divider()
-                Label("同意後，第三方代理（\(GeminiImageClient.proxyHost)）會將你的 API Key 和這 \(plan.uploads.count) 張原相轉交 Google Gemini。Key 須列入代理白名單。失敗時不會自動重新提交。", systemImage: "network")
+                Label(copy.consent(count: remaining.count), systemImage: "network")
+                    .privacySensitive()
                 if !plan.edits.isEmpty {
-                    Label("另有 \(plan.edits.count) 張會重用本機版本，不會再次上傳或收費。", systemImage: "arrow.triangle.2.circlepath")
+                    Label("另有 \(plan.edits.count) 張會沿用本機版本，無需再次上傳或收費。", systemImage: "arrow.triangle.2.circlepath")
                 }
+                Label("修圖失敗時不會自動重送。", systemImage: "arrow.clockwise")
                 Label("請求設為 store: false，要求 Google 不儲存這次互動。原相會保留在裝置。", systemImage: "lock.shield")
             }
             .font(.subheadline)
             .multilineTextAlignment(.leading)
             .padding(Theme.Space.gutter)
             .galleryPanel()
-            Button("同意並修圖", systemImage: "sparkles") { plan.consent() }
-                .buttonStyle(GoldButtonStyle())
+            Button("同意並修圖", systemImage: "sparkles") {
+                guard plan.route == route else { return }
+                plan.consent()
+            }
+            .buttonStyle(GoldButtonStyle())
+            .accessibilityHint(copy.consent(count: remaining.count))
             originalsButton
         }
     }
