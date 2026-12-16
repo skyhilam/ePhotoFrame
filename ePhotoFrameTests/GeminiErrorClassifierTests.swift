@@ -255,7 +255,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
             .missingKey, .routeUnavailable, .consentRequired, .offline,
             .unauthorized, .rateLimited,
             .server(status: 500, message: "https://proxy.example.invalid/raw"),
-            .invalidResponse, .noImage, .cancelled
+            .invalidResponse, .noImage, .settingsChanged, .cancelled
         ] + categories.map { .rejected(status: 400, category: $0) }
 
         let forbiddenTokens = [
@@ -283,6 +283,10 @@ final class GeminiErrorClassifierTests: XCTestCase {
 
         for error in aiErrors {
             XCTAssertTrue(error.allowsOriginalFallback)
+            for copy in [error.localizedDescription, error.recoverySuggestion ?? "", error.sendReason] {
+                XCTAssertFalse(copy.contains("傳送原相"))
+                XCTAssertFalse(copy.contains("用原相"))
+            }
             assertNoHostOrURL("error.description(\(error))", error.errorDescription ?? "")
             assertNoHostOrURL("error.suggestion(\(error))", error.recoverySuggestion ?? "")
         }
@@ -296,7 +300,7 @@ final class GeminiErrorClassifierTests: XCTestCase {
             assertNoHostOrURL("checkFailure.detail(\(failure))", failure.detail)
         }
 
-        XCTAssertTrue(AIError.consentRequired.localizedDescription.contains("需你同意後才會將相片與 API Key 傳送至所選路線"))
+        XCTAssertTrue(AIError.consentRequired.localizedDescription.contains("你同意後，才會按所選路線上傳相片和 API Key"))
         XCTAssertFalse(AIError.consentRequired.localizedDescription.contains("代理"))
     }
 }

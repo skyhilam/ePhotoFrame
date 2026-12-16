@@ -9,11 +9,13 @@ struct RootView: View {
         var id: String { rawValue }
     }
     private enum Sheet: Identifiable {
-        case settings, send(SendPlan)
-        var id: String {
+        case settings, enhance(EnhanceSession), send(SendPlan)
+        enum ID { case settings, enhance, send }
+        var id: ID {
             switch self {
-            case .settings: "settings"
-            case .send: "send"
+            case .settings: .settings
+            case .enhance: .enhance
+            case .send: .send
             }
         }
     }
@@ -21,6 +23,7 @@ struct RootView: View {
     private struct PreviewRequest: Equatable {
         let photo: Photo?
         let enabled: Bool
+        let enhancing: Bool
     }
 
     @Environment(LibraryStore.self) private var library
@@ -33,6 +36,7 @@ struct RootView: View {
     @State private var resumeTitle: String?
     private let keys = KeychainAPIKeyStore()
     private let routes = KeychainGeminiEndpointStore()
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var widthClass
     @State private var mode: Mode = UIDevice.current.userInterfaceIdiom == .pad ? .frame : .editor
     @State private var edits = EditorEdits()
@@ -44,11 +48,15 @@ struct RootView: View {
     @State private var notice: String?
 
     private var request: PreviewRequest {
-        PreviewRequest(photo: library.selectedPhoto, enabled: library.aiSettings.masterEnabled)
+        // A repaired missing file may have the same name and fingerprint.
+        PreviewRequest(photo: library.selectedPhoto, enabled: library.aiSettings.masterEnabled,
+                       enhancing: sheet?.id == .enhance)
     }
 
     private var currentPreview: EditorPreview? {
-        preview?.photo == library.selectedPhoto ? preview : nil
+        guard preview?.photo == library.selectedPhoto,
+              preview?.masterEnabled == library.aiSettings.masterEnabled else { return nil }
+        return preview
     }
 
     var body: some View {
@@ -73,9 +81,15 @@ struct RootView: View {
                 header
                 EditorView(
                     preview: currentPreview,
+                    enhancing: request.enhancing,
                     addPhotos: { showingPicker = true },
                     showPhoto: { presentation = .photo },
                     showRoom: { presentation = .room },
+                    enhance: { scope in
+                        sheet = .enhance(EnhanceSession(
+                            library: library, enhancer: enhancer, keys: keys, routes: routes, scope: scope
+                        ))
+                    },
                     send: { openSend(session) },
                     resumeTitle: resumeTitle,
                     resume: { openSend(session, resume: true) }
@@ -85,6 +99,8 @@ struct RootView: View {
             }
         }
         .animation(Theme.Motion.fade, value: mode)
+        .disabled(importing)
+        .accessibilityHidden(importing)
         .overlay {
             if importing {
                 ZStack {
@@ -105,11 +121,16 @@ struct RootView: View {
             session.sync.attachSlideshowController(mode == .frame ? player : nil)
         }
         .receivePanel(session, enabled: sheet == nil && presentation == nil && !showingPicker)
-        .sheet(item: $sheet, onDismiss: { refreshPending(session) }) { item in
+        .onChange(of: sheet?.id) { previous, current in
+            if previous == .send && current == nil { refreshPending(session) }
+        }
+        .sheet(item: $sheet) { item in
             Group {
                 switch item {
                 case .settings:
                     SettingsView(session: session, keys: keys, routes: routes, visible: $visible)
+                case .enhance(let enhancement):
+                    EnhanceView(session: enhancement)
                 case .send(let plan):
                     SendView(session: session, plan: plan)
                 }
@@ -129,6 +150,7 @@ struct RootView: View {
             Task { await importPhotos(selection) }
         }
         .task(id: request) { [request] in
+            guard !request.enhancing else { return }
             guard let photo = request.photo else {
                 preview = nil
                 presentation = nil
@@ -163,6 +185,7 @@ struct RootView: View {
                             PhotoGlassButton(title: "關閉實景預覽", symbol: "xmark") { presentation = nil }
                                 .padding(Theme.Space.md)
                                 .keyboardShortcut(.cancelAction)
+                                .accessibilityHint("返回相片頁")
                         }
                 }
             }
@@ -189,30 +212,35 @@ struct RootView: View {
     }
 
     private var header: some View {
-        let wide = widthClass == .regular
-        return HStack(spacing: wide ? Theme.Space.md : Theme.Space.xs) {
-            HStack(spacing: Theme.Space.sm) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.title2)
-                    .foregroundStyle(Theme.Accent.gradient)
-                if wide {
+        let wide = widthClass == .regular && !typeSize.isAccessibilitySize
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: Theme.Space.xs))
+            : AnyLayout(HStackLayout(spacing: wide ? Theme.Space.md : Theme.Space.xs))
+        return layout {
+            if wide {
+                HStack(spacing: Theme.Space.sm) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.title2)
+                        .foregroundStyle(Theme.Accent.gradient)
                     ViewThatFits {
                         Text("ePhotoFrame").font(Theme.Typography.title).fixedSize()
                         Color.clear.frame(width: 0, height: 0)
                     }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("ePhotoFrame")
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("ePhotoFrame")
-            .frame(maxWidth: wide ? .infinity : nil, alignment: .leading)
             GallerySegments(rounded: true) {
-                GallerySegment(title: "iPhone 上傳", symbol: "iphone", compactTitle: "iPhone", selected: mode == .editor) {
+                GallerySegment(title: "相片", symbol: "photo.on.rectangle", compactTitle: "相片", selected: mode == .editor) {
                     mode = .editor
                 }
+                .accessibilityHint("加入相片、修圖或傳送到相框")
                 .keyboardShortcut("1", modifiers: .command)
-                GallerySegment(title: "iPad 相框", symbol: "ipad", compactTitle: "iPad", selected: mode == .frame) {
+                GallerySegment(title: "相框", symbol: "ipad", compactTitle: "相框", selected: mode == .frame) {
                     mode = .frame
                 }
+                .accessibilityHint("查看相框播放畫面")
                 .keyboardShortcut("2", modifiers: .command)
             }
             .frame(maxWidth: wide ? 288 : .infinity)
@@ -222,12 +250,14 @@ struct RootView: View {
                         toolbarIcon("arrow.uturn.backward")
                     }
                     .accessibilityLabel("復原")
+                    .accessibilityHint("復原上一次相庫操作")
                     .keyboardShortcut("z", modifiers: .command)
                     .disabled(!edits.canUndo(library))
                     Button(action: { edits.redo(library) }) {
                         toolbarIcon("arrow.uturn.forward")
                     }
                     .accessibilityLabel("重做")
+                    .accessibilityHint("重做剛才復原的操作")
                     .keyboardShortcut("z", modifiers: [.command, .shift])
                     .disabled(!library.canRedo)
                 }
@@ -254,6 +284,7 @@ struct RootView: View {
                 mode = .editor
                 showingPicker = true
             }
+            .accessibilityHint(EditorView.importNote)
             .keyboardShortcut("o", modifiers: .command)
             if library.selectedPhoto != nil {
                 Button("上一張", systemImage: "chevron.left") { library.selectPrevious() }
@@ -267,12 +298,19 @@ struct RootView: View {
             Button("設定", systemImage: "gearshape") { sheet = .settings }
                 .keyboardShortcut(",", modifiers: .command)
             Button("編輯提示", systemImage: "questionmark.circle") {
-                notice = "左右掃以切換相片，長按可查看原相。修圖後點按「比較原相」，再左右拖動分隔線。移除相片後可點按「復原」取回。"
+                notice = """
+                左右掃切換相片，長按查看原相。移除後可按「復原」取回。
+
+                在「AI 修圖」選擇範圍及效果，按「開始修圖」。完成後按「比較原相」，左右拖動分隔線查看分別。
+
+                要送到相框，請另按「傳送」。
+                """
             }
         } label: {
             toolbarIcon("ellipsis")
         }
         .accessibilityLabel("更多選項")
+        .accessibilityHint("加入相片、查看設定或編輯提示")
     }
 
     private var roomScene: some View {

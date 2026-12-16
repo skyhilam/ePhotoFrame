@@ -1,6 +1,6 @@
 import Foundation
 
-/// AI 修圖流程錯誤類型，提供香港繁體中文說明，且所有錯誤均可退回使用原相。
+/// AI 修圖流程錯誤類型，提供香港繁體中文說明。
 public enum AIError: LocalizedError, Equatable, Sendable {
     case missingKey
     case routeUnavailable
@@ -23,25 +23,25 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingKey:
-            return "未設定 Gemini API Key，請先喺設定輸入，或者改為直接傳送原相。"
+            return "未設定 Gemini API Key。"
         case .routeUnavailable:
-            return "無法讀取本機連線路線設定，請到設定重新選擇連線路線，或改為直接傳送原相。"
+            return "無法讀取本機連線路線設定。"
         case .consentRequired:
-            return "需你同意後才會將相片與 API Key 傳送至所選路線。"
+            return "你同意後，才會按所選路線上傳相片和 API Key。"
         case .offline:
-            return "目前離線或網絡連接中斷，未能執行 AI 修圖，你可以改為直接傳送原相。"
+            return "目前離線或網絡連接中斷，未能執行 AI 修圖。"
         case .unauthorized:
-            return "Gemini API Key 無效或未獲授權（HTTP 401），請檢查設定或改用原相。"
+            return "Gemini API Key 無效或未獲授權（HTTP 401）。"
         case .rateLimited:
-            return "Gemini API 請求過於頻繁（HTTP 429），請稍後再試或改用原相。"
+            return "Gemini API 請求過於頻繁（HTTP 429）。"
         case .rejected(let status, let category):
             return "\(category.localizedReason)（HTTP \(status) · \(category.code)）"
         case .server(let status, _):
-            return "Gemini 伺服器錯誤（HTTP \(status)），你可以改為直接傳送原相。"
+            return "Gemini 伺服器錯誤（HTTP \(status)）。"
         case .invalidResponse:
-            return "未能解析 Gemini API 回傳資料，你可以改為直接傳送原相。"
+            return "未能解析 Gemini API 回傳資料。"
         case .noImage:
-            return "Gemini API 未有回傳處理後相片，你可以改為直接傳送原相。"
+            return "Gemini API 未有回傳處理後相片。"
         case .settingsChanged:
             return "相片或修圖設定在處理期間已更改，已停止後續步驟。"
         case .cancelled:
@@ -52,17 +52,17 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     public var recoverySuggestion: String? {
         switch self {
         case .missingKey, .unauthorized:
-            return "請到設定頁面輸入有效的 Gemini API Key，或選擇「直接用原相」。"
+            return "請輸入有效的 Gemini API Key。"
         case .routeUnavailable:
-            return "請到設定重新選擇「直連 Google」或「自訂代理」，或選擇「直接用原相」。"
+            return "請到設定重新選擇「直連 Google」或「自訂代理」。"
         case .consentRequired:
-            return "請閱讀上傳私隱說明並點選同意，或關閉 AI 直接使用原相。"
+            return "請先核對上傳資料和連線路線，再決定是否開始修圖。"
         case .settingsChanged:
-            return "請按目前設定重新檢查並開始修圖，或改用原相。"
+            return "請返回相片頁，核對設定後重新開始修圖。"
         case .rejected(_, let category):
             return category.recoverySuggestion
         case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled:
-            return "可稍後重試，或直接保留並傳送原相。"
+            return "可稍後重試或略過這張。"
         }
     }
 
@@ -93,11 +93,11 @@ extension AIError {
     // The send sheet shows the approved route and HTTP status separately.
     var sendReason: String {
         switch self {
-        case .unauthorized: "API Key 無效或未獲授權，請檢查設定或改用原相。"
-        case .rateLimited: "請求過於頻繁，請稍後再試或改用原相。"
+        case .unauthorized: "API Key 無效或未獲授權。"
+        case .rateLimited: "請求過於頻繁。"
         case .rejected(_, let category): "\(category.localizedReason)（\(category.code)）"
-        case .server: "伺服器未能完成修圖，請稍後再試或改用原相。"
-        case .settingsChanged: "相片或修圖設定已更改，請按目前設定重新檢查或改用原相。"
+        case .server: "伺服器未能完成修圖。"
+        case .settingsChanged: "相片或修圖設定已更改。"
         default: localizedDescription
         }
     }

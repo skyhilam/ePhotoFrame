@@ -1,5 +1,46 @@
 import SwiftUI
 
+/// Counts configured photos only. Image checks and cache hits belong to the
+/// session so browsing and editing never start a preflight.
+struct EditorEnhancementSelection {
+    let scope: EnhanceSession.Scope?
+    let title: String
+    let disabledReason: String?
+
+    @MainActor
+    init(library: LibraryStore, allPhotos: Bool) {
+        let enabled = library.aiSettings.masterEnabled
+        if allPhotos {
+            let count = enabled ? library.photos.count(where: { $0.options.hasAnyEnabled }) : 0
+            scope = count > 0 ? .all : nil
+            if count == 0 {
+                title = "開始修圖"
+            } else if count == library.photos.count {
+                title = "開始修圖 · 全部 \(count) 張"
+            } else {
+                title = "開始修圖 · 其中 \(count) 張"
+            }
+        } else {
+            title = "開始修圖 · 這張相片"
+            if enabled, let photo = library.selectedPhoto, photo.options.hasAnyEnabled {
+                scope = .single(photo.id)
+            } else {
+                scope = nil
+            }
+        }
+
+        if !enabled {
+            disabledReason = "AI 修圖已關閉。請先開啟上方的開關。"
+        } else if scope == nil {
+            disabledReason = allPhotos
+                ? "全部相片都未選效果。請為至少一張相片選擇效果。"
+                : "這張相片未選效果。請開啟 AI 修圖並選擇效果。"
+        } else {
+            disabledReason = nil
+        }
+    }
+}
+
 struct EnhancementCard: View {
     @Environment(LibraryStore.self) private var library
     @Environment(EditorEdits.self) private var edits
@@ -11,6 +52,7 @@ struct EnhancementCard: View {
 
     let photo: Photo
     let wide: Bool
+    let enhance: (EnhanceSession.Scope) -> Void
 
     private enum BatchChange {
         case toggle(EnhancementOptionKind?, Bool)
@@ -41,21 +83,24 @@ struct EnhancementCard: View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             Toggle(isOn: binding()) {
                 Label {
-                    Text("AI 自動修圖").font(Theme.Typography.title)
+                    Text("AI 修圖").font(Theme.Typography.title)
                 } icon: {
                     Image(systemName: "sparkles").foregroundStyle(Theme.Accent.gold)
                 }
             }
             .toggleStyle(GallerySwitch())
+            .accessibilityLabel("AI 修圖")
             .accessibilityHint(allPhotos ? "更改批量設定" : "只更改這張相片")
 
             GallerySegments {
                 GallerySegment(title: "這張相片", selected: !allPhotos) { allPhotos = false }
+                    .accessibilityHint("只調整這張相片的設定")
                 GallerySegment(title: "全部 \(library.photos.count) 張", selected: allPhotos) { allPhotos = true }
+                    .accessibilityHint("按每張相片的設定批量修圖")
             }
 
             Group {
-                if wide || typeSize.isAccessibilitySize {
+                if wide || typeSize > .large {
                     VStack(spacing: 0) {
                         ForEach(EnhancementOptionKind.allCases) { kind in
                             if kind != .quality { Divider() }
@@ -78,22 +123,18 @@ struct EnhancementCard: View {
             poseOptions
                 .disabled(!library.aiSettings.masterEnabled)
 
-            if !enabled {
-                let exceptions = allPhotos && library.aiSettings.masterEnabled &&
-                    library.photos.contains { $0.isCustomized && $0.options.hasAnyEnabled }
-                Label(exceptions ? "未個別設定的相片將直接傳送原相" : "將直接傳送原相", systemImage: "photo")
-                    .font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Text.secondary)
-            }
             if allPhotos && library.photos.contains(where: \.isCustomized) {
-                Text("批量設定預設略過已個別設定的相片。")
+                Text(enabled
+                    ? "更改批量設定時可保留個別設定。修圖時會按每張相片的設定處理。"
+                    : "批量設定已關閉，個別設定會保留。")
                     .font(Theme.Typography.detail)
                     .foregroundStyle(Theme.Text.secondary)
             }
+            startButton
         }
         .padding(.horizontal, wide ? 28 : Theme.Space.lg)
         .padding(.top, wide ? Theme.Space.lg : Theme.Space.sm)
-        .padding(.bottom, wide ? Theme.Space.sm : Theme.Space.gutter)
+        .padding(.bottom, Theme.Space.gutter)
         .galleryPanel()
         .sheet(isPresented: $showingPoseStyles, onDismiss: applySubmittedStyles) {
             PoseStyleSheet(
@@ -109,6 +150,40 @@ struct EnhancementCard: View {
             Button("只改未設定") { apply(change, override: false) }
             Button("全部覆寫", role: .destructive) { apply(change, override: true) }
             Button("取消", role: .cancel) {}
+        }
+    }
+
+    private var startButton: some View {
+        let selection = EditorEnhancementSelection(library: library, allPhotos: allPhotos)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.button)
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Button {
+                let current = EditorEnhancementSelection(library: library, allPhotos: allPhotos)
+                if let scope = current.scope { enhance(scope) }
+            } label: {
+                Label(selection.title, systemImage: "wand.and.sparkles")
+                    .font(Theme.Typography.action)
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, Theme.Space.md)
+                    .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                    .foregroundStyle(selection.scope == nil ? Theme.Text.secondary : Theme.Accent.gold)
+                    .background(Theme.Surface.inset, in: shape)
+                    .overlay {
+                        shape.strokeBorder(selection.scope == nil ? Theme.Surface.border : Theme.Accent.gold)
+                    }
+                    .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .disabled(selection.scope == nil)
+            .accessibilityLabel(selection.title)
+            .accessibilityHint(selection.disabledReason ?? (allPhotos
+                ? "只會修圖已選效果的相片，不會傳送"
+                : "只會修圖這張相片，不會傳送"))
+            if let reason = selection.disabledReason {
+                Text(reason)
+                    .font(Theme.Typography.detail)
+                    .foregroundStyle(Theme.Text.secondary)
+            }
         }
     }
 
@@ -192,10 +267,12 @@ struct EnhancementCard: View {
     private func optionRow(_ kind: EnhancementOptionKind) -> some View {
         Toggle(isOn: binding(kind)) {
             HStack(spacing: Theme.Space.md) {
-                Image(systemName: kind.systemImageName)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.Surface.card, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
-                    .accessibilityHidden(true)
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: kind.systemImageName)
+                        .frame(width: 36, height: 36)
+                        .background(Theme.Surface.card, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
+                        .accessibilityHidden(true)
+                }
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text(kind.title).font(Theme.Typography.action)
                     Text(subtitle(kind))
@@ -205,6 +282,8 @@ struct EnhancementCard: View {
             }
         }
         .toggleStyle(GallerySwitch())
+        .accessibilityLabel(kind.title)
+        .accessibilityHint(subtitle(kind))
         .padding(.vertical, Theme.Space.gutter)
     }
 

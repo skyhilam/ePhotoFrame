@@ -1,7 +1,7 @@
 import CoreImage
 import SwiftUI
 
-/// Only local files are read here. The send flow owns consent and enhancement.
+/// Local previews never open a session, read a key or contact a service.
 struct EditorPreview {
     let photo: Photo
     let original: CGImage?
@@ -14,11 +14,11 @@ struct EditorPreview {
 
     static let unchanged = "AI 回圖與原相相同，沒有可見變化"
     var redo: String {
-        if !masterEnabled { return "要重修，請返回開啟 AI 修圖，再傳送並同意修圖。" }
-        if !skippedReasons.isEmpty && !canRequestEdit {
-            return "要重修，請返回選擇適用的修圖項目，再傳送並同意修圖。"
+        if !masterEnabled { return "請在「相片」開啟 AI 修圖，再按「開始修圖」重修。" }
+        if !canRequestEdit {
+            return "請在「相片」選擇適用的效果，再按「開始修圖」重修。"
         }
-        return "要按目前設定重修，請返回後重新傳送並同意修圖。"
+        return "要用目前設定重修，請在「相片」按「開始修圖」。"
     }
     var changeNotice: String? { identical ? Self.unchanged : nil }
 
@@ -34,8 +34,9 @@ struct EditorPreview {
 
     static func load(_ photo: Photo, masterEnabled: Bool, storage: any PhotoStoring) async -> EditorPreview {
         let original = storage.thumbnail(for: photo.originalFilename, isProcessed: false, maxPixelSize: 2048)
-        let processed = photo.processedFilename.flatMap {
-            storage.thumbnail(for: $0, isProcessed: true, maxPixelSize: 2048)
+        let processed = photo.processedFilename.flatMap { name -> CGImage? in
+            guard storage.processedFileExists(filename: name) else { return nil }
+            return storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 2048)
         }
         var matches = false
         var canRequestEdit = masterEnabled && photo.options.hasAnyEnabled
@@ -49,17 +50,10 @@ struct EditorPreview {
         if processed != nil, let name = photo.processedFilename,
            let data = try? storage.loadOriginalData(filename: photo.originalFilename) {
             if reasons.isEmpty {
-                let plan = await EnhancementPlanner().makePlan(
-                    for: photo.options, masterEnabled: masterEnabled, imageData: data, filename: photo.originalFilename
-                )
-                reasons = plan.skippedReasons
-                canRequestEdit = plan.shouldCallAPI
-                if plan.shouldCallAPI && !Task.isCancelled {
-                    let fingerprint = await EnhancementCoordinator.makeFingerprint(
-                        originalData: data, steps: plan.steps
-                    )
-                    matches = photo.hasMatchingProcessedVersion(for: fingerprint)
-                }
+                let check = await checkEdit(photo, original: data)
+                reasons = check.plan.skippedReasons
+                canRequestEdit = check.plan.shouldCallAPI
+                matches = check.matches
             }
             if !Task.isCancelled, let output = try? storage.loadProcessedData(filename: name) {
                 identical = sameImage(data, output)
@@ -68,6 +62,28 @@ struct EditorPreview {
         return EditorPreview(photo: photo, original: original, processed: processed, masterEnabled: masterEnabled,
                              matchesSettings: matches, identical: identical, skippedReasons: reasons,
                              canRequestEdit: canRequestEdit)
+    }
+
+    private static func checkEdit(_ photo: Photo, original: Data) async -> (plan: EnhancementPlan, matches: Bool) {
+        let plan = await EnhancementPlanner().makePlan(
+            for: photo.options, masterEnabled: true, imageData: original, filename: photo.originalFilename
+        )
+        guard plan.shouldCallAPI, !Task.isCancelled else { return (plan, false) }
+        let fingerprint = await EnhancementCoordinator.makeFingerprint(originalData: original, steps: plan.steps)
+        return (plan, photo.hasMatchingProcessedVersion(for: fingerprint))
+    }
+
+    // Use the same eligibility check as the canvas without decoding a large
+    // preview or comparing full-resolution pixels for every thumbnail.
+    static func thumbnail(_ photo: Photo, showCurrentEdit: Bool, storage: any PhotoStoring) async -> CGImage? {
+        if showCurrentEdit, photo.options.hasAnyEnabled, let name = photo.processedFilename,
+           storage.processedFileExists(filename: name),
+           let original = try? storage.loadOriginalData(filename: photo.originalFilename),
+           await checkEdit(photo, original: original).matches,
+           let edit = storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 320) {
+            return edit
+        }
+        return storage.thumbnail(for: photo.originalFilename, isProcessed: false, maxPixelSize: 320)
     }
 
     // Compare oriented pixels at full resolution. Two identical thumbnails
@@ -130,6 +146,13 @@ struct EditorThumbnail: View {
     @State private var image: CGImage?
     @State private var failed = false
     let photo: Photo
+    enum Source { case original, currentEdit, suspended }
+    var source: Source = .original
+
+    private struct Request: Equatable {
+        let photo: Photo
+        let source: Source
+    }
 
     var body: some View {
         Rectangle()
@@ -144,17 +167,16 @@ struct EditorThumbnail: View {
                 }
             }
             .clipped()
-            .task(id: photo) {
+            .task(id: Request(photo: photo, source: source)) {
+                guard source != .suspended else { return }
                 image = nil
                 failed = false
-                let result = await Self.load(photo.originalFilename, from: library.storage)
+                let result = await EditorPreview.thumbnail(
+                    photo, showCurrentEdit: source == .currentEdit, storage: library.storage
+                )
                 guard !Task.isCancelled else { return }
                 image = result
                 failed = result == nil
             }
-    }
-
-    nonisolated private static func load(_ name: String, from storage: any PhotoStoring) async -> CGImage? {
-        storage.thumbnail(for: name, isProcessed: false, maxPixelSize: 320)
     }
 }

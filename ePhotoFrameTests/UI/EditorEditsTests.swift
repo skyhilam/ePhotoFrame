@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import ePhotoFrame
 
@@ -14,6 +15,97 @@ final class EditorEditsTests: XCTestCase {
             TestFixtures.makeImageData(width: 64, height: 48, color: .red)
         ])
         edits.record()
+    }
+
+    func testImportSwitchAndEditStayLocalUntilStartAndConsent() async throws {
+        let library = try XCTUnwrap(library)
+        let edits = try XCTUnwrap(edits)
+        let keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
+        let routes = InMemoryGeminiEndpointStore()
+        let detector = RecordingPersonDetector(containsPerson: true)
+        let client = RecordingImageEnhancingClient(responses: [
+            EnhancedImageResult(imageData: TestFixtures.makeImageData(width: 80, height: 60), mimeType: "image/jpeg")
+        ])
+        let coordinator = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
+            planner: EnhancementPlanner(personDetector: detector), client: client
+        )
+        var opened: EnhanceSession?
+        let editor = EditorView(
+            preview: nil, enhancing: false, addPhotos: {}, showPhoto: {}, showRoom: {},
+            enhance: { scope in
+                opened = EnhanceSession(library: library, enhancer: coordinator, keys: keys, routes: routes, scope: scope)
+            },
+            send: { XCTFail("傳送不應自動開始") }, resumeTitle: nil, resume: {}
+        )
+        let host = UIHostingController(rootView: editor.environment(library).environment(edits).environment(coordinator))
+        host.view.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
+        host.view.layoutIfNeeded()
+        let added = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48)])[0]
+        library.select(id: added.id)
+        host.view.layoutIfNeeded()
+        edits.changePhoto(added, option: .quality, enabled: false, in: library)
+        edits.changePhotoPose(added, styles: [.posture, .arrange], in: library)
+        edits.changeBatch(option: .expand, enabled: false, override: false, in: library)
+        library.selectPrevious()
+        host.view.layoutIfNeeded()
+        library.selectNext()
+        host.view.layoutIfNeeded()
+        let selected = try XCTUnwrap(library.selectedPhoto)
+        let preview = await EditorPreview.load(selected, masterEnabled: true, storage: library.storage)
+        XCTAssertNotNil(preview.original)
+        XCTAssertNil(preview.processed)
+        XCTAssertNil(opened)
+        XCTAssertTrue(detector.recordedInputs.isEmpty)
+        XCTAssertTrue(coordinator.inFlightPhotoIDs.isEmpty)
+        let browsingCalls = await client.calls
+        XCTAssertTrue(browsingCalls.isEmpty)
+
+        let selection = EditorEnhancementSelection(library: library, allPhotos: false)
+        editor.enhance(try XCTUnwrap(selection.scope))
+        let session = try XCTUnwrap(opened)
+        library.selectPrevious()
+        XCTAssertEqual(session.photos, [selected])
+        XCTAssertEqual(selected.id, added.id)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.requestCount, 1)
+        let checkingCalls = await client.calls
+        XCTAssertTrue(checkingCalls.isEmpty)
+        session.consent(to: .direct)
+        await session.run()
+        let confirmedCalls = await client.calls
+        XCTAssertEqual(confirmedCalls.count, 1)
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertNotNil(library.photos.last?.processedFilename)
+        XCTAssertTrue(library.photos.dropLast().allSatisfy { $0.processedFilename == nil })
+    }
+
+    func testStartButtonCountsPerPhotoSettingsAndExplainsDisabledScopes() {
+        func selection(all: Bool) -> EditorEnhancementSelection {
+            EditorEnhancementSelection(library: library, allPhotos: all)
+        }
+        XCTAssertEqual(selection(all: true).title, "開始修圖 · 全部 2 張")
+        edits.changePhoto(library.photos[0], option: nil, enabled: false, in: library)
+        XCTAssertNil(selection(all: false).scope)
+        XCTAssertNotNil(selection(all: false).disabledReason)
+        XCTAssertEqual(selection(all: true).title, "開始修圖 · 其中 1 張")
+        guard case .all = selection(all: true).scope else { return XCTFail("應保留批次範圍") }
+
+        edits.changeBatch(option: nil, enabled: false, override: true, in: library)
+        XCTAssertNil(selection(all: true).scope)
+        XCTAssertNotNil(selection(all: true).disabledReason)
+        edits.undo(library)
+        edits.undo(library)
+        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
+        edits.changeBatch(option: nil, enabled: false, override: false, in: library)
+        XCTAssertFalse(library.aiSettings.batchOptions.hasAnyEnabled)
+        XCTAssertEqual(selection(all: true).title, "開始修圖 · 其中 1 張")
+        XCTAssertNotNil(selection(all: true).scope)
+        library.setMaster(false)
+        XCTAssertNil(selection(all: false).scope)
+        XCTAssertNil(selection(all: true).scope)
+        XCTAssertTrue(selection(all: true).disabledReason?.contains("已關閉") == true)
     }
 
     func testPhotoPoseCombinationIsOneUndoAndRedo() {
@@ -212,12 +304,30 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertTrue(current.matchesSettings)
         XCTAssertEqual(current.result, .reusedCached)
         XCTAssertTrue(try XCTUnwrap(current.display) === current.processed)
+        let edited = await EditorPreview.thumbnail(library.photos[0], showCurrentEdit: true, storage: storage)
+        XCTAssertEqual(edited?.width, 80)
+        let paused = await EditorPreview.thumbnail(library.photos[0], showCurrentEdit: false, storage: storage)
+        XCTAssertEqual(paused?.width, 64)
         edits.changePhoto(library.photos[0], option: .quality, enabled: false, in: library)
         let stale = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
         XCTAssertFalse(stale.matchesSettings)
         XCTAssertEqual(stale.result.title, "舊修圖，未套用")
         XCTAssertTrue(try XCTUnwrap(stale.display) === stale.original)
         XCTAssertNotNil(stale.processed)
+        XCTAssertTrue(stale.redo.contains("開始修圖"))
+        XCTAssertFalse(stale.redo.contains("傳送"))
+        let thumbnail = await EditorPreview.thumbnail(library.photos[0], showCurrentEdit: true, storage: storage)
+        XCTAssertEqual(thumbnail?.width, 64)
+
+        // A decoded thumbnail may still be in memory after the file disappears.
+        edits.undo(library)
+        try FileManager.default.removeItem(at: storage.processedURL(for: filename))
+        let missing = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
+        XCTAssertFalse(missing.matchesSettings)
+        XCTAssertNil(missing.processed)
+        XCTAssertTrue(try XCTUnwrap(missing.display) === missing.original)
+        let fallback = await EditorPreview.thumbnail(library.photos[0], showCurrentEdit: true, storage: storage)
+        XCTAssertEqual(fallback?.width, 64)
     }
 
     func testHistoryLimitNeverUndoesPartOfTruncatedMasterGesture() {
