@@ -21,7 +21,8 @@ final class Delivery {
     private(set) var total = 0
     private(set) var isSending = false
     private(set) var invalidReasons: [UUID: String] = [:]
-    private(set) var activeBatchID: UUID?
+    private(set) var pendingRecord: PendingSendRecord?
+    var activeBatchID: UUID? { pendingRecord?.batchID }
 
     @ObservationIgnored private weak var attachedSession: FrameSync?
 
@@ -43,6 +44,7 @@ final class Delivery {
     }
 
     var kind: SyncTransportKind {
+        if pendingRecord != nil { return .nearby }
         if case .nearbyPeer = destination { return .nearby }
         return .iCloudDrive
     }
@@ -55,8 +57,7 @@ final class Delivery {
     func select(_ destination: SyncDestination, photos: [Photo]) {
         guard !isSending else { return }
         if activeBatchID != nil {
-            self.destination = destination
-            self.error = nil
+            selectDestination(destination)
             return
         }
         self.destination = destination
@@ -70,6 +71,10 @@ final class Delivery {
 
     func selectDestination(_ destination: SyncDestination) {
         guard !isSending else { return }
+        if activeBatchID != nil, destination == .iCloudDrive {
+            self.destination = nil
+            return
+        }
         self.destination = destination
         self.error = nil
     }
@@ -81,7 +86,6 @@ final class Delivery {
         }
         // 恢復續傳時絕不自動沿用舊裝置，必須重新明確選擇目的地並取得接收端確認。
         destination = nil
-        activeBatchID = record.batchID
         queued = 0
         error = nil
         apply(record: record)
@@ -141,7 +145,20 @@ final class Delivery {
             return
         }
 
+        guard case .none = session.pendingSendStore.inspectCleanupProtection() else {
+            error = "請先關閉此畫面，處理未完成的附近傳送。"
+            return
+        }
         await sendViaICloud(plan: plan, session: session, destination: destination)
+    }
+
+    func useOriginals(for photoIDs: [UUID], session: FrameSync) async {
+        var failure: String?
+        for id in photoIDs {
+            await useOriginal(for: id, session: session)
+            if invalidReasons[id] != nil { failure = error }
+        }
+        if let failure { error = failure }
     }
 
     func useOriginal(for photoID: UUID, session: FrameSync? = nil) async {
@@ -152,24 +169,7 @@ final class Delivery {
         }
         attachedSession = targetSession
 
-        let record: PendingSendRecord
-        switch targetSession.pendingSendStore.load() {
-        case .none:
-            activeBatchID = nil
-            error = "找不到待續傳紀錄。"
-            return
-        case .corrupted(let message, _):
-            activeBatchID = nil
-            error = message
-            return
-        case .pending(let loaded):
-            record = loaded
-        }
-
-        guard activeBatchID == nil || record.batchID == activeBatchID else {
-            error = "續傳紀錄已更新，請重新載入。"
-            return
-        }
+        guard let record = pendingRecord, matchesPendingBatch(in: targetSession) else { return }
         guard let item = record.item(for: photoID) else {
             error = "續傳紀錄中找不到指定的相片。"
             return
@@ -187,28 +187,18 @@ final class Delivery {
             storage: targetSession.sync.libraryStore.storage
         )
 
-        if let issue = prepared.issues.first {
-            let updated = (try? targetSession.pendingSendStore.markInvalid(
-                photoID: photoID,
-                reason: issue.localizedReason
-            )) ?? record
-            apply(record: updated)
-            error = issue.localizedReason
-            return
-        }
-
+        guard !isSending, pendingRecord == record, matchesPendingBatch(in: targetSession) else { return }
         guard let byteCount = prepared.batch?.stagedPhotos.first?.item.byteCount else {
-            error = SyncError.missingLocalFile(item.originalFilename).localizedDescription
+            error = "原相也遺失或已變更，未能改用原相。請還原檔案後再試，或從續傳移除。"
             return
         }
 
         do {
             let updated = try targetSession.pendingSendStore.useOriginal(for: photoID, byteCount: byteCount)
-            activeBatchID = updated.batchID
             apply(record: updated)
             error = updated.invalidItems.first?.invalidReason
         } catch {
-            self.error = error.localizedDescription
+            self.error = Self.saveFailure
         }
     }
 
@@ -221,9 +211,10 @@ final class Delivery {
         attachedSession = targetSession
 
         do {
-            let updated = try targetSession.pendingSendStore.remove(photoIDs: photoIDs)
+            guard matchesPendingBatch(in: targetSession) else { return }
+            let updated = try targetSession.pendingSendStore.remove(photoIDs: Set(photoIDs).intersection(remaining))
             guard let updated else {
-                activeBatchID = nil
+                pendingRecord = nil
                 remaining = []
                 confirmed = 0
                 total = 0
@@ -233,21 +224,14 @@ final class Delivery {
                 return
             }
 
+            apply(record: updated)
+            error = updated.invalidItems.first?.invalidReason
             if updated.isAllConfirmed {
                 try targetSession.pendingSendStore.clear()
-                activeBatchID = nil
-                total = updated.totalCount
-                confirmed = updated.confirmedCount
-                remaining = []
-                invalidReasons = [:]
-                error = nil
-            } else {
-                activeBatchID = updated.batchID
-                apply(record: updated)
-                error = updated.invalidItems.first?.invalidReason
+                pendingRecord = nil
             }
         } catch {
-            self.error = error.localizedDescription
+            self.error = Self.saveFailure
         }
     }
 
@@ -260,8 +244,9 @@ final class Delivery {
         attachedSession = targetSession
 
         do {
+            if activeBatchID != nil, !matchesPendingBatch(in: targetSession) { return }
             try targetSession.pendingSendStore.clear()
-            activeBatchID = nil
+            pendingRecord = nil
             destination = nil
             remaining = []
             confirmed = 0
@@ -270,13 +255,30 @@ final class Delivery {
             invalidReasons = [:]
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            self.error = Self.saveFailure
         }
     }
 
     // MARK: - Private Helpers
 
+    private static let saveFailure = "未能儲存續傳進度。請檢查裝置的可用空間，關閉後再試。"
+
+    private func matchesPendingBatch(in session: FrameSync) -> Bool {
+        let result = session.loadPendingSend()
+        if case .corrupted = result {
+            error = "續傳紀錄已損壞，無法續傳。請關閉後重新選擇相片，或使用已有修圖。"
+            return false
+        }
+        guard case .pending(let current) = result, current.batchID == activeBatchID,
+              current.items == pendingRecord?.items else {
+            error = "續傳紀錄已更新，請關閉後重新開啟傳送畫面。"
+            return false
+        }
+        return true
+    }
+
     private func apply(record: PendingSendRecord) {
+        pendingRecord = record
         total = record.totalCount
         confirmed = record.confirmedCount
         remaining = record.unconfirmedItems.map(\.photoID)
@@ -302,7 +304,7 @@ final class Delivery {
             let isEdited = selected[id] != nil
             let photo: Photo
             if isEdited {
-                guard library.aiSettings.masterEnabled,
+                guard library.aiSettings.masterEnabled || plan.usingExistingEdits,
                       let editedPhoto = selected[id],
                       let processedFilename = editedPhoto.processedFilename,
                       library.photos.contains(editedPhoto),
@@ -359,17 +361,16 @@ final class Delivery {
                 try Self.buildPendingItemsOnBackground(from: inputs)
             }.value
         } catch {
-            self.error = error.localizedDescription
+            self.error = "未能讀取所選檔案，請關閉後重新確認相片。"
             return false
         }
 
         do {
             let record = try session.pendingSendStore.create(items: items, replacingExisting: false)
-            activeBatchID = record.batchID
             apply(record: record)
             return true
         } catch {
-            self.error = error.localizedDescription
+            self.error = Self.saveFailure
             return false
         }
     }
@@ -425,29 +426,7 @@ final class Delivery {
     }
 
     private func loadAndValidatePendingRecord(session: FrameSync) async -> PendingSendRecord? {
-        guard let activeBatchID else {
-            error = "目前沒有進行中的續傳批次。"
-            return nil
-        }
-
-        let loadedRecord: PendingSendRecord
-        switch session.pendingSendStore.load() {
-        case .none:
-            self.activeBatchID = nil
-            error = "找不到待續傳紀錄。"
-            return nil
-        case .corrupted(let message, _):
-            self.activeBatchID = nil
-            error = message
-            return nil
-        case .pending(let record):
-            loadedRecord = record
-        }
-
-        guard loadedRecord.batchID == activeBatchID else {
-            error = "續傳紀錄已更新，請重新載入。"
-            return nil
-        }
+        guard let loadedRecord = pendingRecord, matchesPendingBatch(in: session) else { return nil }
 
         var selectionsToValidate: [SyncPhotoSelection] = []
         var missingSelectionReasons: [UUID: String] = [:]
@@ -468,16 +447,35 @@ final class Delivery {
                 storage: session.sync.libraryStore.storage
             )
             for issue in prepared.issues {
-                missingSelectionReasons[issue.photoID] = issue.localizedReason
+                switch issue.kind {
+                case .missingFile: missingSelectionReasons[issue.photoID] = "找不到檔案"
+                case .fileChanged: missingSelectionReasons[issue.photoID] = "檔案已變更"
+                }
             }
         }
 
+        guard !Task.isCancelled, pendingRecord == loadedRecord, matchesPendingBatch(in: session) else { return nil }
         var currentRecord = loadedRecord
-        if !missingSelectionReasons.isEmpty {
+        // A previously unavailable file can become readable again. Only remove
+        // its warning after rechecking the saved SHA, never by changing variant.
+        if loadedRecord.invalidItems.contains(where: { missingSelectionReasons[$0.photoID] == nil }) {
+            var items = loadedRecord.items
+            for index in items.indices where !items[index].confirmed {
+                items[index].invalidReason = missingSelectionReasons[items[index].photoID]
+            }
+            do {
+                currentRecord = try session.pendingSendStore.create(
+                    items: items, batchID: loadedRecord.batchID, createdAt: loadedRecord.createdAt, replacingExisting: true
+                )
+            } catch {
+                self.error = Self.saveFailure
+                return nil
+            }
+        } else if !missingSelectionReasons.isEmpty {
             do {
                 currentRecord = try session.pendingSendStore.markInvalid(missingSelectionReasons)
             } catch {
-                self.error = error.localizedDescription
+                self.error = Self.saveFailure
                 return nil
             }
         }
@@ -500,6 +498,10 @@ final class Delivery {
             return
         }
 
+        guard session.receipt == nil, !session.sendingNearby else {
+            error = "附近傳送正在使用中，請先完成目前的傳送或接收。"
+            return
+        }
         let validSelections = currentRecord.validUnconfirmedItems.compactMap(\.syncSelection)
         guard !validSelections.isEmpty else {
             if let firstInvalid = currentRecord.invalidItems.first?.invalidReason {
@@ -507,13 +509,13 @@ final class Delivery {
             } else if currentRecord.isAllConfirmed {
                 do {
                     try session.pendingSendStore.clear()
-                    activeBatchID = nil
+                    pendingRecord = nil
                     confirmed = total
                     remaining = []
                     invalidReasons = [:]
                     error = nil
                 } catch {
-                    self.error = error.localizedDescription
+                    self.error = Self.saveFailure
                 }
             } else {
                 error = "沒有可傳送的有效相片。"
@@ -525,10 +527,11 @@ final class Delivery {
         session.beginNearbySend(count: validSelections.count)
         session.activePendingPhotoIDs = Set(validSelections.map(\.photoID))
         session.onPendingSendConfirmed = { [weak self] updatedRecord in
+            guard updatedRecord.batchID == currentRecord.batchID else { return }
             self?.apply(record: updatedRecord)
         }
-        session.onPendingSendPersistenceError = { message in
-            persistenceErrorDuringSend = message
+        session.onPendingSendPersistenceError = { _ in
+            persistenceErrorDuringSend = Self.saveFailure
         }
 
         defer {
@@ -569,7 +572,7 @@ final class Delivery {
                 }
                 if latestRecord.isAllConfirmed {
                     try session.pendingSendStore.clear()
-                    activeBatchID = nil
+                    pendingRecord = nil
                     total = latestRecord.totalCount
                     confirmed = latestRecord.confirmedCount
                     remaining = []
@@ -581,7 +584,7 @@ final class Delivery {
                         ?? "已確認 \(latestRecord.confirmedCount) 張，尚有 \(latestRecord.remainingCount) 張檔案遺失或已變更。"
                 }
             } catch {
-                self.error = error.localizedDescription
+                self.error = Self.saveFailure
             }
 
         case .failed(let reason, _, let successes):
@@ -591,7 +594,7 @@ final class Delivery {
                     do {
                         _ = try session.pendingSendStore.markConfirmed(photoID: photoID, sha256: sha)
                     } catch {
-                        persistenceErrorDuringSend = error.localizedDescription
+                        persistenceErrorDuringSend = Self.saveFailure
                         break
                     }
                 }
@@ -630,7 +633,7 @@ final class Delivery {
             let ids = Array(remaining.prefix { (selected[$0] != nil) == edited })
             if edited {
                 for id in ids {
-                    guard library.aiSettings.masterEnabled,
+                    guard library.aiSettings.masterEnabled || plan.usingExistingEdits,
                           let photo = selected[id], let filename = photo.processedFilename,
                           library.photos.contains(photo), library.storage.processedFileExists(filename: filename) else {
                         error = "修圖設定或版本已更改，或檔案已遺失。請關閉後重新確認相片。"

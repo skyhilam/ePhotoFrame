@@ -50,6 +50,147 @@ final class DeliveryTests: XCTestCase {
         return plan
     }
 
+    private func savedBatch() throws -> PendingSendRecord {
+        let items = try library.photos.enumerated().map { index, photo in
+            let original = try library.storage.loadOriginalData(filename: photo.originalFilename)
+            let edited = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+            let filename = try library.storage.saveProcessed(
+                data: edited, photoID: photo.id, fingerprint: "earlier", fileExtension: "jpg"
+            )
+            library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: "earlier")
+            return PendingSendItem(
+                photoID: photo.id, variant: index == 2 ? .processed : .original,
+                originalFilename: photo.originalFilename, originalSHA256: SyncPayload.sha256Hex(for: original),
+                processedFilename: filename, processedSHA256: SyncPayload.sha256Hex(for: edited),
+                processedFingerprint: "earlier", byteCount: index == 2 ? edited.count : original.count,
+                confirmed: index == 1
+            )
+        }
+        return try session.pendingSendStore.create(items: items)
+    }
+
+    func testPendingCardAndEditorResumeRequireNewDestinationAndProtectBatch() async throws {
+        let saved = try savedBatch()
+        library.setMaster(false)
+        let plan = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(plan.step, .pending)
+        plan.useExistingEdits()
+        plan.useOriginals()
+        plan.startSending()
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertFalse(plan.offersExistingEdits)
+        plan.continueNearby()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertNil(plan.delivery.destination)
+        XCTAssertEqual(plan.delivery.confirmed, 1)
+        XCTAssertEqual(plan.delivery.remaining, [saved.items[0].id, saved.items[2].id])
+        XCTAssertEqual(plan.delivery.pendingRecord?.unconfirmedItems.map(\.variant), [.original, .processed])
+        plan.delivery.selectDestination(.iCloudDrive)
+        XCTAssertNil(plan.delivery.destination)
+        plan.returnToPending()
+        XCTAssertEqual(plan.step, .pending)
+        delivery.select(.iCloudDrive, photos: library.photos)
+        await delivery.send(plan: plan, session: session)
+        XCTAssertTrue(cloud.sentBatches.isEmpty)
+
+        let direct = TestFixtures.localPlan(for: library, resumeImmediately: true)
+        XCTAssertEqual(direct.step, .destination)
+        XCTAssertNil(direct.delivery.destination)
+        XCTAssertEqual(direct.delivery.activeBatchID, saved.batchID)
+        let before = library.photos
+        direct.delivery.abandon(session: session)
+        XCTAssertEqual(session.loadPendingSend(), .none)
+        XCTAssertEqual(library.photos, before)
+        for photo in before {
+            XCTAssertTrue(library.storage.processedFileExists(filename: try XCTUnwrap(photo.processedFilename)))
+            XCTAssertNoThrow(try library.storage.loadOriginalData(filename: photo.originalFilename))
+        }
+    }
+
+    func testExistingEditsWithMasterOffAllowMixedVersionsWithoutKeyOrRequests() async throws {
+        MockURLProtocol.reset()
+        defer { MockURLProtocol.reset() }
+        let saved = try savedBatch()
+        try session.pendingSendStore.clear()
+        library.setMaster(false)
+        let missing = try XCTUnwrap(library.photos[0].processedFilename)
+        try FileManager.default.removeItem(at: library.storage.processedURL(for: missing))
+        let plan = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertTrue(plan.offersExistingEdits)
+        plan.useExistingEdits()
+        await plan.check()
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(plan.reviewPhotos.map(\.id), Array(library.photos.dropFirst()).map(\.id))
+        plan.originals.insert(saved.items[1].id)
+        plan.chooseDestination()
+        delivery.select(.iCloudDrive, photos: plan.photos)
+        await delivery.send(plan: plan, session: session)
+        XCTAssertTrue(delivery.fullyConfirmed)
+        XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).map(\.variant), [.original, .original, .processed])
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        XCTAssertEqual(plan.checked, 0)
+        XCTAssertFalse(library.aiSettings.masterEnabled)
+    }
+
+    func testExistingEditsBypassMissingKeyAndStopNewChecks() async throws {
+        MockURLProtocol.reset()
+        defer { MockURLProtocol.reset() }
+        _ = try savedBatch()
+        try session.pendingSendStore.clear()
+        let checking = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(checking.step, .checking)
+        XCTAssertTrue(checking.offersExistingEdits)
+        checking.useExistingEdits()
+        await checking.check()
+        XCTAssertEqual(checking.checked, 0)
+        XCTAssertEqual(checking.reviewPhotos, library.photos)
+
+        let missing = TestFixtures.localPlan(for: library)
+        await missing.check()
+        XCTAssertEqual(missing.step, .missingKey)
+        XCTAssertTrue(missing.offersExistingEdits)
+        missing.useExistingEdits()
+        XCTAssertEqual(missing.step, .review)
+        XCTAssertEqual(missing.reviewPhotos, library.photos)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testFinalAckLeftOnDiskIsCleanedUpWithoutOfferingZeroPhotos() throws {
+        let saved = try savedBatch()
+        for item in saved.unconfirmedItems {
+            try session.pendingSendStore.markConfirmed(photoID: item.id, sha256: try XCTUnwrap(item.selectedSHA256))
+        }
+        let plan = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(session.loadPendingSend(), .none)
+        XCTAssertNil(plan.delivery.pendingRecord)
+        XCTAssertEqual(plan.step, .checking)
+    }
+
+    func testRestoredEditIsVerifiedAndStaleSheetCannotAbandonAnotherBatch() async throws {
+        let saved = try savedBatch()
+        let edit = saved.items[2]
+        let url = library.storage.processedURL(for: try XCTUnwrap(edit.processedFilename))
+        let data = try Data(contentsOf: url)
+        try Data("changed".utf8).write(to: url)
+        delivery.resume(saved, session: session)
+        await delivery.validatePendingItems(session: session)
+        XCTAssertEqual(delivery.validRemaining, [saved.items[0].id])
+        try data.write(to: url)
+        await delivery.validatePendingItems(session: session)
+        XCTAssertEqual(delivery.validRemaining, [saved.items[0].id, edit.id])
+        XCTAssertEqual(delivery.pendingRecord?.items, saved.items)
+
+        try session.pendingSendStore.clear()
+        let next = try session.pendingSendStore.create(items: saved.items)
+        delivery.abandon(session: session)
+        XCTAssertNotNil(delivery.error)
+        guard case .pending(let record) = session.loadPendingSend() else { return XCTFail("Missing batch") }
+        XCTAssertEqual(record.batchID, next.batchID)
+    }
+
     func testPartialICloudFailureRetriesWholeUnpublishedBatch() async {
         XCTAssertFalse(delivery.fullyConfirmed)
         let plan = originalPlan()
@@ -220,10 +361,12 @@ final class DeliveryTests: XCTestCase {
 
         // 用預設 Fast plan：強制在選擇頁設定好 edits 與 originals（不使用真 Key / 真 AI）
         let emptyKeys = InMemoryAPIKeyStore()
+        let routes = InMemoryGeminiEndpointStore()
         let stubDetector = StubPersonDetector(containsPerson: false)
         let enhancer1 = EnhancementCoordinator(
             libraryStore: senderLibrary,
             apiKeyStore: emptyKeys,
+            routeStore: routes,
             planner: EnhancementPlanner(personDetector: stubDetector),
             client: GeminiImageClient(session: MockURLProtocol.makeSession())
         )
@@ -245,7 +388,7 @@ final class DeliveryTests: XCTestCase {
             )
             senderLibrary.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: fp)
         }
-        let plan1 = SendPlan(library: senderLibrary, enhancer: enhancer1, keys: emptyKeys)
+        let plan1 = SendPlan(library: senderLibrary, enhancer: enhancer1, keys: emptyKeys, routes: routes)
         await plan1.check()
         XCTAssertEqual(plan1.step, .review)
         plan1.originals.insert(photos[2].id)
