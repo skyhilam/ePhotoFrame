@@ -1068,6 +1068,327 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertTrue(matchedPreview.matchesSettings)
         XCTAssertEqual(matchedPreview.result, .reusedCached)
     }
+
+    func testExceedingCheckpointLimitEvictsOldestCheckpointOnPreflight() async throws {
+        let images = [
+            UIColor.systemRed,
+            UIColor.systemBlue,
+            UIColor.systemGreen,
+            UIColor.systemOrange,
+            UIColor.systemPurple
+        ].map { TestFixtures.makeImageData(width: 640, height: 360, color: $0) }
+        let photos = try libraryStore.add(imageDataList: images)
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let recordingClient = RecordingImageEnhancingClient { _, call in
+            if call.expandToFourByThree {
+                throw AIError.offline
+            }
+            return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+
+        for photo in photos {
+            do {
+                _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+                XCTFail("Expected AIError.offline at step 2")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .offline)
+            }
+        }
+
+        let oldestPreflight = try await coordinator.preflight(photoID: photos[0].id)
+        XCTAssertFalse(oldestPreflight.isResumingFromCheckpoint)
+        XCTAssertEqual(oldestPreflight.remainingSteps, [.quality, .expand, .pose([.posture])])
+
+        let newestPreflight = try await coordinator.preflight(photoID: photos[photos.count - 1].id)
+        XCTAssertTrue(newestPreflight.isResumingFromCheckpoint)
+        XCTAssertEqual(newestPreflight.remainingSteps, [.expand, .pose([.posture])])
+    }
+
+    func testCheckpointRetentionCapsAtMaxAndRefreshesOrderOnUpdate() async throws {
+        let totalPhotos = EnhancementCoordinator.maxRetainedCheckpoints + 2
+        let colors: [UIColor] = [.systemRed, .systemBlue, .systemGreen, .systemOrange, .systemPurple, .systemTeal]
+        let images = (0..<totalPhotos).map {
+            TestFixtures.makeImageData(width: 640, height: 360, color: colors[$0 % colors.count])
+        }
+        let photos = try libraryStore.add(imageDataList: images)
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let step2Output = TestFixtures.makeImageData(width: 640, height: 480, color: .cyan, format: .jpeg)
+
+        actor StepControl {
+            var failOnExpand = true
+            func setFailOnExpand(_ value: Bool) { failOnExpand = value }
+        }
+        let control = StepControl()
+
+        let recordingClient = RecordingImageEnhancingClient { _, call in
+            let shouldFailExpand = await control.failOnExpand
+            if call.expandToFourByThree {
+                if shouldFailExpand {
+                    throw AIError.offline
+                }
+                return EnhancedImageResult(imageData: step2Output, mimeType: "image/jpeg")
+            }
+            if call.imageData == step2Output {
+                throw AIError.offline
+            }
+            return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+
+        // 先對 (maxRetainedCheckpoints + 1) 張相做到第 1 步成功、第 2 步離線失敗
+        for index in 0..<(EnhancementCoordinator.maxRetainedCheckpoints + 1) {
+            do {
+                _ = try await coordinator.enhance(photoID: photos[index].id, approvedRoute: .direct)
+                XCTFail("Expected AIError.offline at step 2")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .offline)
+            }
+            XCTAssertLessThanOrEqual(
+                coordinator.retainedCheckpointPhotoIDs.count,
+                EnhancementCoordinator.maxRetainedCheckpoints
+            )
+        }
+
+        let expectedSurviving = Array(photos[1...EnhancementCoordinator.maxRetainedCheckpoints].map(\.id))
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, expectedSurviving)
+        XCTAssertFalse(coordinator.retainedCheckpointPhotoIDs.contains(photos[0].id))
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs.last, photos[EnhancementCoordinator.maxRetainedCheckpoints].id)
+
+        // 更新現時最舊（photos[1]）嘅 checkpoint（第 2 步成功、第 3 步失敗），次序應移到最後
+        await control.setFailOnExpand(false)
+        do {
+            _ = try await coordinator.enhance(photoID: photos[1].id, approvedRoute: .direct)
+            XCTFail("Expected AIError.offline at step 3")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .offline)
+        }
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs.last, photos[1].id)
+
+        // 再新增一張（photos[maxRetainedCheckpoints + 1]）寫入 checkpoint，應該清走 photos[2] 而唔係 photos[1]
+        await control.setFailOnExpand(true)
+        let lastIndex = photos.count - 1
+        do {
+            _ = try await coordinator.enhance(photoID: photos[lastIndex].id, approvedRoute: .direct)
+            XCTFail("Expected AIError.offline at step 2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .offline)
+        }
+
+        XCTAssertLessThanOrEqual(
+            coordinator.retainedCheckpointPhotoIDs.count,
+            EnhancementCoordinator.maxRetainedCheckpoints
+        )
+        XCTAssertFalse(coordinator.retainedCheckpointPhotoIDs.contains(photos[2].id))
+        XCTAssertTrue(coordinator.retainedCheckpointPhotoIDs.contains(photos[1].id))
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs.last, photos[lastIndex].id)
+    }
+
+    func testDeletedPhotoCheckpointIsPrunedOnPreflightEnhanceAndBeforeWrite() async throws {
+        let images = [UIColor.systemRed, UIColor.systemBlue, UIColor.systemGreen, UIColor.systemOrange].map {
+            TestFixtures.makeImageData(width: 640, height: 360, color: $0)
+        }
+        let photos = try libraryStore.add(imageDataList: images)
+        let photoA = photos[0]
+        let photoB = photos[1]
+        let photoC = photos[2]
+        let photoD = photos[3]
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let gate = StepGate()
+
+        let recordingClient = RecordingImageEnhancingClient { _, call in
+            if call.expandToFourByThree {
+                throw AIError.offline
+            }
+            await gate.waitIfArmed()
+            return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+
+        // 1. 刪相後對另一張相做 preflight，被刪相片嘅 checkpoint 應立即清走
+        do {
+            _ = try await coordinator.enhance(photoID: photoA.id, approvedRoute: .direct)
+            XCTFail("Expected AIError.offline")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .offline)
+        }
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, [photoA.id])
+
+        libraryStore.remove(id: photoA.id)
+        _ = try await coordinator.preflight(photoID: photoB.id)
+        XCTAssertFalse(coordinator.retainedCheckpointPhotoIDs.contains(photoA.id))
+        XCTAssertTrue(coordinator.retainedCheckpointPhotoIDs.isEmpty)
+
+        // 2. 刪相後對另一張相開始 enhance，被刪相片嘅 checkpoint 應於開始時清走
+        do {
+            _ = try await coordinator.enhance(photoID: photoB.id, approvedRoute: .direct)
+            XCTFail("Expected AIError.offline")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .offline)
+        }
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, [photoB.id])
+
+        libraryStore.remove(id: photoB.id)
+        do {
+            _ = try await coordinator.enhance(photoID: photoC.id, approvedRoute: nil)
+            XCTFail("Expected consentRequired")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertFalse(coordinator.retainedCheckpointPhotoIDs.contains(photoB.id))
+
+        // 3. 執行途中刪咗另一張有 checkpoint 嘅相，寫入新 checkpoint 之前應清走被刪嗰張
+        do {
+            _ = try await coordinator.enhance(photoID: photoC.id, approvedRoute: .direct)
+            XCTFail("Expected AIError.offline")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .offline)
+        }
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, [photoC.id])
+
+        await gate.arm()
+        let taskD = Task {
+            try await coordinator.enhance(photoID: photoD.id, approvedRoute: .direct)
+        }
+        await gate.waitUntilEntered()
+        libraryStore.remove(id: photoC.id)
+        await gate.release()
+
+        do {
+            _ = try await taskD.value
+            XCTFail("Expected AIError.offline at step 2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .offline)
+        }
+
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, [photoD.id])
+        XCTAssertFalse(coordinator.retainedCheckpointPhotoIDs.contains(photoC.id))
+    }
+
+    func testDiscardCheckpointAndDiscardAllCheckpointsPreserveFailuresAndInFlightTasks() async throws {
+        let images = [UIColor.systemRed, UIColor.systemBlue, UIColor.systemGreen].map {
+            TestFixtures.makeImageData(width: 640, height: 360, color: $0)
+        }
+        let photos = try libraryStore.add(imageDataList: images)
+        let photo1 = photos[0]
+        let photo2 = photos[1]
+        let photo3 = photos[2]
+
+        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
+        let step2Output = TestFixtures.makeImageData(width: 640, height: 480, color: .cyan, format: .jpeg)
+        let step3Output = TestFixtures.makeImageData(width: 640, height: 480, color: .white, format: .jpeg)
+
+        let gate = StepGate()
+        actor Mode {
+            var shouldSucceed = false
+            func setShouldSucceed(_ value: Bool) { shouldSucceed = value }
+        }
+        let mode = Mode()
+
+        let recordingClient = RecordingImageEnhancingClient { _, call in
+            let succeed = await mode.shouldSucceed
+            if !succeed {
+                if call.expandToFourByThree {
+                    throw AIError.offline
+                }
+                return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+            }
+            if call.expandToFourByThree {
+                return EnhancedImageResult(imageData: step2Output, mimeType: "image/jpeg")
+            }
+            if call.imageData == step2Output {
+                return EnhancedImageResult(imageData: step3Output, mimeType: "image/jpeg")
+            }
+            await gate.waitIfArmed()
+            return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+        }
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            client: recordingClient
+        )
+
+        for photo in [photo1, photo2] {
+            do {
+                _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+                XCTFail("Expected AIError.offline")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .offline)
+            }
+        }
+
+        let beforeDiscardPreflight = try await coordinator.preflight(photoID: photo1.id)
+        XCTAssertTrue(beforeDiscardPreflight.isResumingFromCheckpoint)
+        XCTAssertEqual(beforeDiscardPreflight.remainingSteps, [.expand, .pose([.posture])])
+
+        coordinator.discardCheckpoint(for: photo1.id)
+
+        let afterDiscardPreflight = try await coordinator.preflight(photoID: photo1.id)
+        XCTAssertFalse(afterDiscardPreflight.isResumingFromCheckpoint)
+        XCTAssertEqual(afterDiscardPreflight.remainingSteps, [.quality, .expand, .pose([.posture])])
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, [photo2.id])
+        XCTAssertEqual(coordinator.lastFailure(for: photo1.id)?.error, .offline)
+        XCTAssertEqual(coordinator.lastFailure(for: photo2.id)?.error, .offline)
+        XCTAssertEqual(coordinator.lastFailure?.photoID, photo2.id)
+
+        // discardAllCheckpoints() 應清晒所有 checkpoint，但唔會取消進行中嘅 task，亦唔會改 lastFailure
+        await mode.setShouldSucceed(true)
+        await gate.arm()
+        let inFlightTask = Task {
+            try await coordinator.enhance(photoID: photo3.id, approvedRoute: .direct)
+        }
+        await gate.waitUntilEntered()
+        XCTAssertTrue(coordinator.isProcessing(photoID: photo3.id))
+
+        coordinator.discardCheckpoint(for: photo3.id)
+        XCTAssertTrue(coordinator.isProcessing(photoID: photo3.id))
+        XCTAssertEqual(coordinator.retainedCheckpointPhotoIDs, [photo2.id])
+
+        coordinator.discardAllCheckpoints()
+
+        XCTAssertTrue(coordinator.retainedCheckpointPhotoIDs.isEmpty)
+        XCTAssertTrue(coordinator.isProcessing(photoID: photo3.id))
+        XCTAssertEqual(coordinator.lastFailure(for: photo1.id)?.error, .offline)
+        XCTAssertEqual(coordinator.lastFailure(for: photo2.id)?.error, .offline)
+        XCTAssertEqual(coordinator.lastFailure?.photoID, photo2.id)
+
+        let photo2PreflightAfterDiscardAll = try await coordinator.preflight(photoID: photo2.id)
+        XCTAssertFalse(photo2PreflightAfterDiscardAll.isResumingFromCheckpoint)
+        XCTAssertEqual(photo2PreflightAfterDiscardAll.remainingSteps, [.quality, .expand, .pose([.posture])])
+
+        await gate.release()
+        let outcome = try await inFlightTask.value
+        guard case .enhanced = outcome else {
+            return XCTFail("Expected in-flight task to finish with .enhanced after discardAllCheckpoints")
+        }
+    }
 }
 
 private actor GatedPersonDetector: PersonDetector {
@@ -1156,5 +1477,52 @@ private final class SaveProcessedHookStorage: PhotoStoring, @unchecked Sendable 
 
     func cleanupUnreferencedFiles(referencedOriginals: Set<String>, referencedProcessed: Set<String>) {
         wrapped.cleanupUnreferencedFiles(referencedOriginals: referencedOriginals, referencedProcessed: referencedProcessed)
+    }
+}
+
+private actor StepGate {
+    private var armed = false
+    private var entered = false
+    private var released = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func arm() {
+        armed = true
+        entered = false
+        released = false
+    }
+
+    func waitIfArmed() async {
+        guard armed else { return }
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+
+        if !released {
+            await withCheckedContinuation { continuation in
+                releaseWaiters.append(continuation)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            enteredWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        armed = false
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 }
