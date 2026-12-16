@@ -241,6 +241,26 @@ public final class LibraryStore {
         persistAndCleanup()
     }
 
+    /// 設定單張相片的「自然修姿」開關及多選組合，並標記為已個別設定。若 styles 為空集則視同關閉並保留上一次非空組合。
+    public func setPose(photo id: UUID, enabled: Bool, styles: Set<PoseStyle>) {
+        guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
+
+        var updated = photos[index]
+        let resolved = Self.resolvedPose(
+            enabled: enabled,
+            styles: styles,
+            fallback: updated.options.poseStyles
+        )
+        updated.options.pose = resolved.pose
+        updated.options.poseStyles = resolved.styles
+
+        guard updated.options != photos[index].options else { return }
+        updated.isCustomized = true
+        recordUndoSnapshot()
+        photos[index] = updated
+        persistAndCleanup()
+    }
+
     /// 批量套用單項修圖設定。預設只套用至未個別設定的相片，並回傳被略過的已個別設定相片數。
     @discardableResult
     public func applyToAll(
@@ -275,6 +295,68 @@ public final class LibraryStore {
         }
 
         return skippedCount
+    }
+
+    /// 批量套用「自然修姿」開關及多選組合。預設略過已個別設定的相片並更新 batchOptions；若 styles 為空集則視同關閉並保留上次非空組合。
+    @discardableResult
+    public func applyPoseToAll(
+        enabled: Bool,
+        styles: Set<PoseStyle>,
+        overrideCustomized: Bool = false
+    ) -> Int {
+        var skippedCount = 0
+        var updatedPhotos = photos
+        var anyPhotoChanged = false
+
+        for index in updatedPhotos.indices {
+            if updatedPhotos[index].isCustomized && !overrideCustomized {
+                skippedCount += 1
+                continue
+            }
+            let resolved = Self.resolvedPose(
+                enabled: enabled,
+                styles: styles,
+                fallback: updatedPhotos[index].options.poseStyles
+            )
+            if updatedPhotos[index].options.pose != resolved.pose ||
+                updatedPhotos[index].options.poseStyles != resolved.styles {
+                updatedPhotos[index].options.pose = resolved.pose
+                updatedPhotos[index].options.poseStyles = resolved.styles
+                anyPhotoChanged = true
+            }
+        }
+
+        var updatedSettings = aiSettings
+        let resolvedBatch = Self.resolvedPose(
+            enabled: enabled,
+            styles: styles,
+            fallback: updatedSettings.batchOptions.poseStyles
+        )
+        let batchChanged = updatedSettings.batchOptions.pose != resolvedBatch.pose ||
+            updatedSettings.batchOptions.poseStyles != resolvedBatch.styles
+        updatedSettings.batchOptions.pose = resolvedBatch.pose
+        updatedSettings.batchOptions.poseStyles = resolvedBatch.styles
+
+        if anyPhotoChanged || batchChanged {
+            recordUndoSnapshot()
+            photos = updatedPhotos
+            aiSettings = updatedSettings
+            persistAndCleanup()
+        }
+
+        return skippedCount
+    }
+
+    private static func resolvedPose(
+        enabled: Bool,
+        styles: Set<PoseStyle>,
+        fallback: Set<PoseStyle>
+    ) -> (pose: Bool, styles: Set<PoseStyle>) {
+        if styles.isEmpty {
+            let preserved = fallback.isEmpty ? Set([PoseStyle.posture]) : fallback
+            return (false, preserved)
+        }
+        return (enabled, styles)
     }
 
     public func setMaster(_ enabled: Bool) {

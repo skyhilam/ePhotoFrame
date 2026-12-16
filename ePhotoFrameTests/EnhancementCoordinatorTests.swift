@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import ePhotoFrame
 
@@ -361,6 +362,170 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertNil(storedPhoto.processedFilename)
         XCTAssertNil(storedPhoto.processedFingerprint)
         XCTAssertFalse(coordinator.isProcessing(photoID: photoID))
+    }
+
+    func testChangingPoseStyleCombinationInvalidatesCacheWhileOrderDifferencesReuseCache() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemIndigo)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+        libraryStore.setPose(photo: photoID, enabled: true, styles: [.posture, .slim])
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .systemMint)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let first = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        guard case .enhanced(let filename1, let fp1) = first else {
+            return XCTFail("Expected .enhanced for initial pose style set")
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        // 相同組合不同次序：應重用快取，不重送 API
+        libraryStore.setPose(photo: photoID, enabled: true, styles: [.slim, .posture])
+        let sameOrderless = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        XCTAssertEqual(sameOrderless, .reusedCached(processedFilename: filename1, fingerprint: fp1))
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        // 切換組合後不得誤重用快取，需發出新請求並更新 prompt
+        libraryStore.setPose(photo: photoID, enabled: true, styles: [.posture, .sculpt])
+        let second = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        guard case .enhanced(_, let fp2) = second else {
+            return XCTFail("Expected .enhanced when pose style combination changed")
+        }
+        XCTAssertNotEqual(fp1, fp2)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+
+        let lastBody = try XCTUnwrap(MockURLProtocol.requests().last?.bodyData)
+        let lastJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: lastBody) as? [String: Any])
+        let lastInput = try XCTUnwrap(lastJSON["input"] as? [[String: Any]])
+        let lastPrompt = try XCTUnwrap(lastInput.first?["text"] as? String)
+        XCTAssertTrue(lastPrompt.contains("矯正體姿"))
+        XCTAssertTrue(lastPrompt.contains("明顯修身"))
+        XCTAssertFalse(lastPrompt.contains("保持原有身形"))
+    }
+
+    func testSkippedPoseStillHitsNonPoseCacheWithZeroAPICalls() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemBrown)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+        libraryStore.setOption(photo: photoID, option: .pose, value: false)
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .white)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        // 先產生非修姿快取（q=1,e=1,p=0）
+        let first = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        guard case .enhanced(let cachedName, let cachedFP) = first else {
+            return XCTFail("Expected .enhanced")
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        // 開啟多種修姿效果，但無人像會略過修姿：指紋保持不變，仍應直接命中快取且零 API 呼叫
+        libraryStore.setPose(photo: photoID, enabled: true, styles: [.slim, .sculpt, .arrange])
+        let second = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        XCTAssertEqual(second, .reusedCached(processedFilename: cachedName, fingerprint: cachedFP))
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+    }
+
+    func testPoseStyleChangeWhileInFlightReplansWithNewStyles() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemPink)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .cyan)
+        MockURLProtocol.setHandler(delayNanoseconds: 300_000_000) { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let firstTask = Task {
+            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        libraryStore.setPose(photo: photoID, enabled: true, styles: [.sculpt, .arrange])
+        let secondTask = Task {
+            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        }
+
+        do {
+            _ = try await firstTask.value
+            XCTFail("Expected first in-flight request to cancel after pose style change")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        let secondOutcome = try await secondTask.value
+        let expectedFP = EnhancementCoordinator.makeFingerprint(
+            originalData: wide,
+            effectiveOptions: EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [.sculpt, .arrange])
+        )
+        guard case .enhanced(_, let fp2) = secondOutcome else {
+            return XCTFail("Expected .enhanced for replanned pose styles")
+        }
+        XCTAssertEqual(fp2, expectedFP)
+    }
+
+    func testLegacyShoulderOnlyCacheIsNotReusedForV2Posture() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemBlue)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        // 模擬舊版只有 p=1（無 ps/pv）嘅快取檔與指紋
+        let imageDigest = SHA256.hash(data: wide).map { String(format: "%02x", $0) }.joined()
+        let legacyRaw = "\(imageDigest)|q=1,e=1,p=1|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
+        let legacyFP = SHA256.hash(data: Data(legacyRaw.utf8)).map { String(format: "%02x", $0) }.joined()
+        let legacyData = TestFixtures.makeImageData(width: 640, height: 480, color: .gray)
+        let legacyFile = try storage.saveProcessed(
+            data: legacyData,
+            photoID: photoID,
+            fingerprint: legacyFP,
+            fileExtension: "jpg"
+        )
+        libraryStore.attachProcessedResult(photoID: photoID, processedFilename: legacyFile, fingerprint: legacyFP)
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .green)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let outcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        guard case .enhanced(let newFile, let newFP) = outcome else {
+            return XCTFail("Expected .enhanced rather than reusing legacy v1 shoulder-only cache")
+        }
+        XCTAssertNotEqual(newFP, legacyFP)
+        XCTAssertNotEqual(newFile, legacyFile)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
     }
 }
 
