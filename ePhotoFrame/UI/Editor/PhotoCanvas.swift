@@ -42,9 +42,19 @@ struct PhotoCanvas: View {
     @State private var showingStatus = false
 
     private func badge(_ preview: EditorPreview) -> String {
+        Self.badgeText(
+            result: preview.result, matchesSettings: preview.matchesSettings,
+            changeNotice: preview.changeNotice, holding: holding
+        )
+    }
+
+    nonisolated static func badgeText(
+        result: PhotoResult, matchesSettings: Bool, changeNotice: String?, holding: Bool
+    ) -> String {
         if holding { return "正查看原相" }
-        let version = preview.matchesSettings ? "用修圖" : "用原相"
-        let status = preview.result == .stale ? preview.result.title : preview.changeNotice ?? preview.result.title
+        if case .usedOriginal(let reasons) = result, reasons.isEmpty { return "原相 · 未修圖" }
+        let version = matchesSettings ? "用修圖" : "用原相"
+        let status = result == .stale ? result.title : changeNotice ?? result.title
         return "\(version) · \(status)"
     }
 
@@ -162,11 +172,12 @@ struct PhotoCanvas: View {
         VStack {
             HStack(spacing: Theme.Space.sm) {
                 if let preview, preview.original != nil {
+                    let text = badge(preview)
                     Button {
                         showingStatus = true
                     } label: {
                         let version = !holding && preview.matchesSettings ? "修圖" : "原相"
-                        Label(typeSize.isAccessibilitySize ? version : badge(preview), systemImage: preview.result.symbol)
+                        Label(typeSize.isAccessibilitySize ? version : text, systemImage: preview.result.symbol)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(preview.result.tint)
                             .lineLimit(2)
@@ -176,7 +187,7 @@ struct PhotoCanvas: View {
                             .frame(minHeight: Theme.Space.tap)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(badge(preview))
+                    .accessibilityLabel(text)
                     .accessibilityHint("查看修圖詳情")
                     .alert(preview.result.title, isPresented: $showingStatus) {
                         Button("知道了", role: .cancel) {}
