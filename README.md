@@ -62,8 +62,13 @@ xcodebuild test \
 - 使用者須自行於 App 的設定畫面輸入個人 Google Gemini API Key，且該 Key 須已列入既有的 Cloud Run Gemini 代理白名單。
 - App 預設將所有 AI 請求經固定 HTTPS 代理基址 `https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta` 原樣轉發至 Google（不重複 `/v1beta`、不自動切換直連、並阻止跨站 HTTP 重新導向以防洩漏相片與金鑰）：
   - 相片修圖：`POST /v1beta/interactions`（附 `x-goog-api-key`、`Api-Revision: 2026-05-20`、`X-Ios-Bundle-Identifier`）。
-  - 設定頁手動檢查連線（唯讀查詢模型資料，不附相片、無 prompt、不生成圖片）：`GET /v1beta/models/gemini-nano-banana-3`（附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`；僅在回傳有效的 `models/gemini-nano-banana-3` 模型 metadata 且無錯誤欄位時視為成功，且成功只表示可讀取模型資料，並非保證生成配額或帳單可用）。
-- 測試或開發階段若關閉 AI 總開關，可直接保留並傳送原相，無須 API Key。
+  - 手動檢查連線：`GET /v1beta/models/gemini-nano-banana-3`（附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`）。App 會驗證回應中的模型名稱，拒絕網頁、錯誤訊息或其他模型的資料。
+- 不使用 AI 修圖時，可直接傳送原相，無須 API Key。
+
+### 檢查已儲存的 Key
+1. 在「設定」的「Gemini API Key」一欄儲存 Key。開啟設定或儲存 Key 都不會自動發出請求。
+2. 確認第三方代理主機名後，按「檢查連線」。代理會將已儲存的 Key 轉交 Google，只查詢一次模型資料，不附相片或提示詞，也不生成圖片。「可讀取模型資料」並不保證可以生成或修圖。
+3. 如出現 `GEM-PROXY-FORBIDDEN`，請確認 Key 已列入代理白名單。如出現 `GEM-LOCATION`，可查看 [Google 支援地區](https://ai.google.dev/gemini-api/docs/available-regions)。更換或刪除 Key 會清除結果，舊請求即使稍後才完成也不會覆蓋新結果。
 
 ### 私隱與安全原則
 - **只存本機 Keychain 與停用 HTTP 快取**：API Key 僅寫入裝置本機 Keychain（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`、`kSecAttrSynchronizable = false`），**永遠不會**寫入 repo、程式碼日誌、錯誤訊息、`UserDefaults`、iCloud、附近裝置同步資料或 CI 環境變數，亦不會放入 URL 查詢參數；所有 `GET`／`POST` 預設使用無 `URLCache` 的 ephemeral session 並忽略及禁止寫入 `URLCache`，避免敏感資料落盤或換 Key 後沿用舊快取。
