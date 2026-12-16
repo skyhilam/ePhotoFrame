@@ -457,7 +457,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(unselectedMessage.contains("舊修圖，未套用"))
         XCTAssertTrue(unselectedMessage.contains("只有選「用舊修圖」才會傳送"))
         XCTAssertTrue(unselectedMessage.contains(stale.redo))
-        XCTAssertEqual(stale.redo, "要用目前設定重修，請在「相片」按「開始修圖」。")
+        XCTAssertEqual(stale.redo, "要用目前設定重修，請在「相片」按「開始修姿」。")
         XCTAssertFalse(stale.redo.contains("傳送"))
 
         let localMessage = ComparisonView.Local.staleMessage(for: stale)
@@ -485,18 +485,22 @@ final class SendPlanTests: XCTestCase {
 
         library.setMaster(false)
         let masterOff = await EditorPreview.load(library.photos[0], masterEnabled: false, storage: library.storage)
+        let enablePose = "請在「相片」為這張相片開啟「自然修姿」，再按「開始修姿」。"
+        XCTAssertEqual(masterOff.redo, enablePose)
         XCTAssertTrue(ComparisonView.staleMessage(selected: false, preview: masterOff)
-            .contains("請在「相片」開啟 AI 修圖，再按「開始修圖」重修。"))
+            .contains(enablePose))
         XCTAssertTrue(ComparisonView.Local.staleMessage(for: masterOff)
-            .contains("請在「相片」開啟 AI 修圖，再按「開始修圖」重修。"))
+            .contains(enablePose))
 
         library.setMaster(true)
         for kind in EnhancementOptionKind.allCases {
             library.setOption(photo: legacyPhoto.id, option: kind, value: false)
         }
         let noEffect = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: library.storage)
+        XCTAssertEqual(noEffect.redo, enablePose)
         XCTAssertTrue(ComparisonView.staleMessage(selected: false, preview: noEffect)
-            .contains("請在「相片」選擇適用的效果，再按「開始修圖」重修。"))
+            .contains(enablePose))
+        XCTAssertTrue(ComparisonView.Local.staleMessage(for: noEffect).contains(enablePose))
 
         _ = try createPendingBatch()
         let store = PendingSendStore(storage: library.storage)

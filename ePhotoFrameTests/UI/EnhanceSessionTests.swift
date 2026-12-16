@@ -292,6 +292,41 @@ final class EnhanceSessionTests: XCTestCase {
         XCTAssertEqual(calls.count, 2)
     }
 
+    func testStorageErrorWaitsForManualRetryAndKeepsRetryRestrictions() async throws {
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 48)
+        let photo = try library.add(imageDataList: [data])[0]
+        await client.setHandler { index, call in
+            if index == 0 { throw CocoaError(.fileWriteOutOfSpace) }
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
+        }
+        let session = makeSession()
+        try await start(session)
+        let issue = try XCTUnwrap(session.issue)
+        XCTAssertNil(issue.error)
+        XCTAssertEqual(issue.reason, "未能讀取或儲存相片。")
+        XCTAssertTrue(issue.suggestion.contains("可用空間"))
+        XCTAssertTrue(issue.allowsRetry)
+        XCTAssertFalse(issue.needsKey)
+        await session.run()
+        XCTAssertEqual(session.phase, .issue)
+        let before = await client.calls
+        XCTAssertEqual(before.count, 1)
+        XCTAssertNil(library.photos[0].processedFilename)
+
+        session.resume(skipping: false)
+        await session.run()
+        let after = await client.calls
+        XCTAssertEqual(after.count, 2)
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertNotNil(session.results[photo.id]?.edit)
+
+        for error in [AIError.settingsChanged, .missingKey, .unauthorized, .cancelled, .consentRequired] {
+            let blocked = EnhanceSession.Issue(photo: photo, photoPosition: issue.photoPosition,
+                                               error: error, duringCheck: false)
+            XCTAssertFalse(blocked.allowsRetry, "\(error)")
+        }
+    }
+
     func testManualRetryAfterPoseFailureRunsSinglePoseRequestAndCompletes() async throws {
         let data = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let photo = try library.add(imageDataList: [data])[0]

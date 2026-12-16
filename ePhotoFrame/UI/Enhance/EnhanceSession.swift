@@ -73,7 +73,7 @@ final class EnhanceSession {
             switch error {
             case .settingsChanged, .missingKey, .unauthorized, .cancelled, .consentRequired: false
             case .rejected(_, let category): category.allowsRetry
-            case .unsafeResult, .offline, .rateLimited, .server, .invalidResponse, .noImage, .routeUnavailable, nil: true
+            default: true
             }
         }
     }
