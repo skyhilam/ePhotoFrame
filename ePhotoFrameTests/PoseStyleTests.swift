@@ -12,9 +12,13 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertEqual(PoseStyle.arrange.title, "優化擺姿")
 
         XCTAssertEqual(PoseStyle.slim.subtitle, "自然挺身、適度收腰腹，修飾手臂及腿部線條。")
-        XCTAssertEqual(PoseStyle.posture.subtitle, "改善寒背、圓肩、頭前傾及站姿；未選修身時保持原有身形。")
+        XCTAssertEqual(PoseStyle.posture.subtitle, "改善寒背、圓肩及站姿，只調整肩膊以下；未選修身時保持原有身形。")
         XCTAssertEqual(PoseStyle.sculpt.subtitle, "腰線更俐落、腿部修長、時尚人像比例，仍要自然可信。")
         XCTAssertEqual(PoseStyle.arrange.subtitle, "改善手腳位置、重心及拍照角度，保留場景構圖和動作意圖。")
+
+        XCTAssertEqual(EnhancementOptionKind.allCases, [.quality, .expand, .pose])
+        XCTAssertEqual(EnhancementOptionKind.visibleCases, [.pose])
+        XCTAssertEqual(EnhancementOptionKind.pose.subtitle, "只調整肩膊以下姿勢，保留自然體態")
 
         for style in PoseStyle.allCases {
             XCTAssertEqual(style.id, style.rawValue)
@@ -25,14 +29,15 @@ final class PoseStyleTests: XCTestCase {
 
     func testDefaultsDoNotEnableSlimmingAndActivePoseStylesReflectToggle() {
         let def = EnhancementOptions.default
-        XCTAssertTrue(def.quality)
-        XCTAssertTrue(def.expand)
+        XCTAssertFalse(def.quality)
+        XCTAssertFalse(def.expand)
         XCTAssertTrue(def.pose)
         XCTAssertEqual(def.poseStyles, [.posture])
         XCTAssertEqual(def.activePoseStyles, [.posture])
         XCTAssertFalse(def.poseStyles.contains(.slim))
         XCTAssertFalse(def.poseStyles.contains(.sculpt))
         XCTAssertTrue(def.hasAnyEnabled)
+        XCTAssertEqual(def.orderedSteps, [.pose([.posture])])
 
         let allOff = EnhancementOptions.allOff
         XCTAssertFalse(allOff.quality)
@@ -137,6 +142,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertEqual(manifest.photos.count, 1)
         XCTAssertEqual(manifest.photos[0].options.pose, false)
         XCTAssertEqual(manifest.photos[0].options.poseStyles, [.posture])
+        XCTAssertNil(manifest.photos[0].processedOrigin)
     }
 
     func testPromptBuilderVersionAndSingleNonContradictoryPoseParagraphAcrossCombinations() {
@@ -299,17 +305,8 @@ final class PoseStyleTests: XCTestCase {
         ]
 
         for options in cases {
-            XCTAssertFalse(options.orderedSteps.contains { $0.kind == .pose })
-            let prompts = options.orderedSteps.map { step in
-                PromptBuilder.buildPrompt(for: step)
-            }
-            for prompt in prompts {
-                XCTAssertTrue(prompt.contains("原有光線"))
-                for word in forbiddenWords {
-                    XCTAssertFalse(prompt.contains(word), "Prompt 不應含修姿字眼「\(word)」: \(prompt)")
-                }
-            }
-            XCTAssertTrue(prompts.contains { $0.contains("畫質修復") })
+            XCTAssertTrue(options.orderedSteps.isEmpty)
+            XCTAssertFalse(options.hasAnyEnabled)
         }
     }
 
@@ -339,21 +336,21 @@ final class PoseStyleTests: XCTestCase {
     func testFingerprintOrderIndependenceCombinationSeparationAndLegacyCompatibility() {
         let sampleImage = TestFixtures.makeImageData(width: 200, height: 150, color: .cyan)
 
-        // 勾選次序無關，且反映有序步驟及版本
+        // 勾選次序無關，且僅反映自然修姿步驟及版本（忽略休眠的 quality/expand）
         let optA = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.slim, .posture])
-        let optB = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.posture, .slim])
-        XCTAssertEqual(optA.fingerprintComponent, "steps=quality>pose:posture+slim;pv=3")
+        let optB = EnhancementOptions(quality: false, expand: true, pose: true, poseStyles: [.posture, .slim])
+        XCTAssertEqual(optA.fingerprintComponent, "steps=pose:posture+slim;pv=3")
         XCTAssertEqual(optA.fingerprintComponent, optB.fingerprintComponent)
         XCTAssertEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optA),
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optB)
         )
         XCTAssertEqual(
-            EnhancementCoordinator.makeFingerprint(originalData: sampleImage, steps: [.quality, .pose([.slim, .posture])]),
+            EnhancementCoordinator.makeFingerprint(originalData: sampleImage, steps: [.pose([.slim, .posture])]),
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optA)
         )
 
-        // 不同組合應有不同指紋，且不可等於舊版 v1/v2 合併請求指紋
+        // 不同組合應有不同指紋，且不可等於舊版 v1/v2 合併請求或含 quality 的指紋
         let postureOnly = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.posture])
         let sculptOnly = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.sculpt])
         let allFour = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: Set(PoseStyle.allCases))
@@ -377,13 +374,14 @@ final class PoseStyleTests: XCTestCase {
             legacyPoseV2FP
         )
 
-        // 修姿關閉、空選或隱藏選項時，指紋仍彼此一致，且絕不等於舊合併請求格式
+        // 修姿關閉、空選或只有休眠 quality/expand 時，指紋均只反映 none，且不等於舊合併請求格式
         let poseOffDefault = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         let poseOffHidden = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.slim, .sculpt, .arrange])
         let poseEmpty = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [])
-        XCTAssertEqual(poseOffDefault.fingerprintComponent, "steps=quality>expand;pv=3")
-        XCTAssertEqual(poseOffHidden.fingerprintComponent, "steps=quality>expand;pv=3")
-        XCTAssertEqual(poseEmpty.fingerprintComponent, "steps=quality>expand;pv=3")
+        XCTAssertEqual(poseOffDefault.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(poseOffHidden.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(poseEmpty.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(poseOffDefault.fingerprintComponent, EnhancementOptions.allOff.fingerprintComponent)
 
         let legacyNonPoseRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let legacyNonPoseFP = SHA256.hash(data: Data(legacyNonPoseRaw.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -395,20 +393,22 @@ final class PoseStyleTests: XCTestCase {
 
     func testPlannerTreatsEmptyPoseStylesAsPoseOffAndSkipsPersonCheck() async {
         let wide = TestFixtures.makeImageData(width: 400, height: 225, color: .green)
+        let fourByThree = TestFixtures.makeImageData(width: 400, height: 300, color: .blue)
         let detector = StubPersonDetector(containsPerson: false)
         let planner = EnhancementPlanner(personDetector: detector)
 
-        // 空集 + 畫質開啟：當作修姿關閉，不需呼叫人像偵測
-        let withQuality = await planner.makePlan(
+        // 空集（即使 quality=true）：當作全部關閉，不需呼叫人像偵測
+        let withDormantQuality = await planner.makePlan(
             for: EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: []),
             masterEnabled: true,
             imageData: wide
         )
-        XCTAssertTrue(withQuality.shouldCallAPI)
-        XCTAssertFalse(withQuality.effectiveOptions.pose)
-        XCTAssertEqual(withQuality.steps, [.quality])
-        XCTAssertEqual(withQuality.effectiveOptions.fingerprintComponent, "steps=quality;pv=3")
-        XCTAssertTrue(withQuality.skippedReasons.isEmpty)
+        XCTAssertFalse(withDormantQuality.shouldCallAPI)
+        XCTAssertFalse(withDormantQuality.effectiveOptions.pose)
+        XCTAssertFalse(withDormantQuality.effectiveOptions.quality)
+        XCTAssertTrue(withDormantQuality.steps.isEmpty)
+        XCTAssertEqual(withDormantQuality.effectiveOptions.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(withDormantQuality.skippedReasons, [.allOptionsDisabled])
         XCTAssertEqual(detector.callCount, 0)
 
         // 僅有 pose=true 但 poseStyles 為空集：不呼叫 API 且視為全部關閉
@@ -423,17 +423,144 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertEqual(emptyOnly.skippedReasons, [.allOptionsDisabled])
         XCTAssertEqual(detector.callCount, 0)
 
-        // 有效 poseStyles 但無人像：沿用 .noPersonDetected 並將 effective.pose 設為 false
+        // 有效 poseStyles 但無人像：不呼叫 API，回傳 .noPersonDetected
         let noPerson = await planner.makePlan(
             for: EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.slim, .sculpt]),
             masterEnabled: true,
             imageData: wide
         )
-        XCTAssertTrue(noPerson.shouldCallAPI)
+        XCTAssertFalse(noPerson.shouldCallAPI)
         XCTAssertFalse(noPerson.effectiveOptions.pose)
-        XCTAssertEqual(noPerson.steps, [.quality])
-        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "steps=quality;pv=3")
+        XCTAssertTrue(noPerson.steps.isEmpty)
+        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "steps=none;pv=3")
         XCTAssertEqual(noPerson.skippedReasons, [.noPersonDetected])
         XCTAssertEqual(detector.callCount, 1)
+
+        // 4:3 相片加上舊擴圖選項：不再產生 .alreadyFourByThree，只規劃單步 .pose
+        detector.setResult(true)
+        let plan43 = await planner.makePlan(
+            for: EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [.posture]),
+            masterEnabled: true,
+            imageData: fourByThree
+        )
+        XCTAssertTrue(plan43.shouldCallAPI)
+        XCTAssertEqual(plan43.steps, [.pose([.posture])])
+        XCTAssertTrue(plan43.skippedReasons.isEmpty)
+    }
+
+    func testDefaultProcessedFilenameTruthTableAndProtectedPoseSignature() {
+        let sigA = ProtectedPoseSignature.make(styles: [.slim, .posture])
+        let sigB = ProtectedPoseSignature.make(styles: [.posture, .slim])
+        XCTAssertEqual(sigA, sigB)
+        XCTAssertTrue(sigA.contains("pipeline=v\(EnhancementCoordinator.pipelineVersion)"))
+        XCTAssertTrue(sigA.contains("pv=\(PromptBuilder.version)"))
+        XCTAssertTrue(sigA.contains(GeminiImageClient.modelName))
+        XCTAssertTrue(sigA.contains(GeminiImageClient.apiRevision))
+        XCTAssertNotEqual(sigA, ProtectedPoseSignature.make(styles: [.posture]))
+        XCTAssertNotEqual(sigA, ProtectedPoseSignature.make(styles: [.slim, .posture], pipelineVersion: 99))
+        XCTAssertNotEqual(sigA, ProtectedPoseSignature.make(styles: [.slim, .posture], promptVersion: 99))
+        XCTAssertNotEqual(sigA, ProtectedPoseSignature.make(styles: [.slim, .posture], model: "other-model"))
+        XCTAssertNotEqual(sigA, ProtectedPoseSignature.make(styles: [.slim, .posture], revision: "other-rev"))
+
+        let poseOptions = EnhancementOptions(pose: true, poseStyles: [.posture, .slim])
+        let poseOffOptions = EnhancementOptions(pose: false, poseStyles: [.posture, .slim])
+        let emptyPoseOptions = EnhancementOptions(pose: true, poseStyles: [])
+
+        // 1. origin == nil -> 永遠 nil
+        let nilOrigin = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: nil,
+            options: poseOptions
+        )
+        XCTAssertNil(nilOrigin.defaultProcessedFilename(masterEnabled: true))
+        XCTAssertNil(nilOrigin.defaultProcessedFilename(masterEnabled: false))
+
+        // 2. origin == .legacyLocal -> 永遠 nil
+        let legacyOrigin = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: .legacyLocal,
+            options: poseOptions
+        )
+        XCTAssertNil(legacyOrigin.defaultProcessedFilename(masterEnabled: true))
+        XCTAssertNil(legacyOrigin.defaultProcessedFilename(masterEnabled: false))
+
+        // 3. origin == .received -> masterEnabled 為 true 即回傳（即使本機 pose 關閉），false 回傳 nil
+        let received = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: .received,
+            options: poseOffOptions
+        )
+        XCTAssertEqual(received.defaultProcessedFilename(masterEnabled: true), "p.jpg")
+        XCTAssertNil(received.defaultProcessedFilename(masterEnabled: false))
+
+        // 4. origin == .protectedPose(sig) -> 須同時符合 masterEnabled、pose 有效且簽名一致
+        let protectedMatch = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: .protectedPose(signature: sigA),
+            options: poseOptions
+        )
+        XCTAssertEqual(protectedMatch.defaultProcessedFilename(masterEnabled: true), "p.jpg")
+        XCTAssertNil(protectedMatch.defaultProcessedFilename(masterEnabled: false))
+
+        let protectedPoseOff = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: .protectedPose(signature: sigA),
+            options: poseOffOptions
+        )
+        XCTAssertNil(protectedPoseOff.defaultProcessedFilename(masterEnabled: true))
+
+        let protectedEmptyStyles = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: .protectedPose(signature: ProtectedPoseSignature.make(styles: [])),
+            options: emptyPoseOptions
+        )
+        XCTAssertNil(protectedEmptyStyles.defaultProcessedFilename(masterEnabled: true))
+
+        let protectedMismatch = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: "p.jpg",
+            processedOrigin: .protectedPose(signature: ProtectedPoseSignature.make(styles: [.sculpt])),
+            options: poseOptions
+        )
+        XCTAssertNil(protectedMismatch.defaultProcessedFilename(masterEnabled: true))
+
+        // 5. processedFilename 為 nil -> 永遠 nil
+        let missingFilename = Photo(
+            originalFilename: "o.jpg",
+            processedFilename: nil,
+            processedOrigin: .received,
+            options: poseOptions
+        )
+        XCTAssertNil(missingFilename.defaultProcessedFilename(masterEnabled: true))
+    }
+
+    func testPoseOnlyConvergenceDefaultsCopyAndOrderedSteps() {
+        let def = EnhancementOptions.default
+        XCTAssertFalse(def.quality)
+        XCTAssertFalse(def.expand)
+        XCTAssertTrue(def.pose)
+        XCTAssertEqual(def.poseStyles, [.posture])
+
+        let legacyQEOnly = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
+        XCTAssertTrue(legacyQEOnly.orderedSteps.isEmpty)
+        XCTAssertFalse(legacyQEOnly.hasAnyEnabled)
+        XCTAssertEqual(legacyQEOnly.fingerprintComponent, "steps=none;pv=\(PromptBuilder.version)")
+
+        let legacyMixed = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [.slim, .posture])
+        XCTAssertEqual(legacyMixed.orderedSteps, [.pose([.slim, .posture])])
+        XCTAssertTrue(legacyMixed.hasAnyEnabled)
+        XCTAssertEqual(legacyMixed.fingerprintComponent, "steps=pose:posture+slim;pv=\(PromptBuilder.version)")
+
+        for copy in [PoseStyle.posture.subtitle, EnhancementOptionKind.pose.subtitle, PoseStyle.combinationNote] {
+            XCTAssertFalse(copy.contains("頭前傾"), "Should not mention 頭前傾: \(copy)")
+            XCTAssertFalse(copy.contains("肩頸"), "Should not mention 肩頸: \(copy)")
+            XCTAssertTrue(copy.contains("只調整肩膊以下"), "Should specify 只調整肩膊以下: \(copy)")
+        }
     }
 }

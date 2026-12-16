@@ -91,7 +91,7 @@ public struct EnhancementStepFailure: Equatable, Sendable {
 @MainActor
 @Observable
 public final class EnhancementCoordinator {
-    public static let pipelineVersion = 2
+    nonisolated public static let pipelineVersion = 2
     static let maxRetainedCheckpoints = 4
 
     public private(set) var inFlightPhotoIDs: Set<UUID> = []
@@ -272,9 +272,15 @@ public final class EnhancementCoordinator {
             model: modelName,
             revision: apiRevision
         )
+        let expectedSignature = ProtectedPoseSignature.make(
+            styles: Self.poseStyles(in: plan.steps),
+            model: modelName,
+            revision: apiRevision
+        )
 
         if let existingFilename = photo.processedFilename,
            photo.processedFingerprint == fingerprint,
+           photo.processedOrigin == .protectedPose(signature: expectedSignature),
            libraryStore.storage.processedFileExists(filename: existingFilename) {
             return .cached(processedFilename: existingFilename, fingerprint: fingerprint)
         }
@@ -382,10 +388,16 @@ public final class EnhancementCoordinator {
                 model: self.modelName,
                 revision: self.apiRevision
             )
+            let expectedSignature = ProtectedPoseSignature.make(
+                styles: Self.poseStyles(in: plan.steps),
+                model: self.modelName,
+                revision: self.apiRevision
+            )
 
             if let latestPhoto = self.libraryStore.photos.first(where: { $0.id == photoID }),
                let existingFilename = latestPhoto.processedFilename,
                latestPhoto.processedFingerprint == fingerprint,
+               latestPhoto.processedOrigin == .protectedPose(signature: expectedSignature),
                self.libraryStore.storage.processedFileExists(filename: existingFilename) {
                 self.removeCheckpoint(for: photoID)
                 self.clearLastFailure(for: photoID)
@@ -569,10 +581,11 @@ public final class EnhancementCoordinator {
                 throw error
             }
 
-            self.libraryStore.attachProcessedResult(
+            self.libraryStore.attachProtectedPoseResult(
                 photoID: photoID,
                 processedFilename: savedFilename,
-                fingerprint: fingerprint
+                fingerprint: fingerprint,
+                signature: expectedSignature
             )
             self.removeCheckpoint(for: photoID)
             self.clearLastFailure(for: photoID)
@@ -711,6 +724,14 @@ public final class EnhancementCoordinator {
         )
         lastFailure = failure
         lastFailureByPhotoID[photoID] = failure
+    }
+
+    private static func poseStyles(in steps: [EnhancementStep]) -> Set<PoseStyle> {
+        steps.reduce(into: Set<PoseStyle>()) { result, step in
+            if case .pose(let styles) = step {
+                result.formUnion(styles)
+            }
+        }
     }
 
     private static func fileExtension(for data: Data, mimeType: String) -> String {

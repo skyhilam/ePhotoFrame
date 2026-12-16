@@ -10,7 +10,6 @@ final class SendPlanTests: XCTestCase {
     override func setUp() async throws {
         library = try makeTestLibrary()
         try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
-        library.applyToAll(.pose, value: false)
         probe = SendIsolationProbe(library: library)
     }
 
@@ -27,11 +26,20 @@ final class SendPlanTests: XCTestCase {
         let digest = EnhancementCoordinator.sha256Hex(for: data)
         let merged = "\(digest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let fingerprint = legacy ? EnhancementCoordinator.sha256Hex(for: Data(merged.utf8))
-            : EnhancementCoordinator.makeFingerprint(originalData: data, steps: [.quality, .expand])
+            : EnhancementCoordinator.makeFingerprint(originalData: data, steps: [.pose([.posture])])
         let name = try library.storage.saveProcessed(
             data: data, photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
         )
-        library.attachProcessedResult(photoID: photo.id, processedFilename: name, fingerprint: fingerprint)
+        if legacy {
+            library.attachProcessedResult(photoID: photo.id, processedFilename: name, fingerprint: fingerprint)
+        } else {
+            library.attachProtectedPoseResult(
+                photoID: photo.id,
+                processedFilename: name,
+                fingerprint: fingerprint,
+                signature: ProtectedPoseSignature.make(styles: [.posture])
+            )
+        }
         return library.photos[index]
     }
 
@@ -113,7 +121,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(plan.usesEdit(photo.id))
         plan.chooseDestination()
         XCTAssertNil(plan.outdatedReviewIndex)
-        library.setOption(photo: photo.id, option: .quality, value: false)
+        library.setPose(photo: photo.id, enabled: true, styles: [.slim])
         XCTAssertEqual(plan.outdatedReviewIndex, 0)
         plan.startSending()
         XCTAssertEqual(plan.step, .destination)

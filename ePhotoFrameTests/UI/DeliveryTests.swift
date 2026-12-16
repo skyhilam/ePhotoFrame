@@ -37,17 +37,19 @@ final class DeliveryTests: XCTestCase {
     }
 
     private func installMatchingEdits() throws {
-        library.applyToAll(.pose, value: false)
         let edited = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
+        let signature = ProtectedPoseSignature.make(styles: [.posture])
         for photo in library.photos {
             let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
             let fingerprint = EnhancementCoordinator.makeFingerprint(
-                originalData: data, effectiveOptions: EnhancementOptions(quality: true, expand: false, pose: false)
+                originalData: data, effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
             )
             let name = try library.storage.saveProcessed(
                 data: edited, photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
             )
-            library.attachProcessedResult(photoID: photo.id, processedFilename: name, fingerprint: fingerprint)
+            library.attachProtectedPoseResult(
+                photoID: photo.id, processedFilename: name, fingerprint: fingerprint, signature: signature
+            )
         }
     }
 
@@ -199,7 +201,7 @@ final class DeliveryTests: XCTestCase {
     func testQuickChoiceOnlySendsMatchingVersionsAndMissingEditNeverFallsBack() async throws {
         try installMatchingEdits()
         let old = library.photos[1]
-        library.setOption(photo: old.id, option: .quality, value: false)
+        library.setOption(photo: old.id, option: .pose, value: false)
         let plan = SendPlan(library: library)
         await plan.loadVersions()
         XCTAssertEqual(plan.matchingCount, 2)
@@ -435,21 +437,22 @@ final class DeliveryTests: XCTestCase {
         let proc4Data = TestFixtures.makeImageData(width: 80, height: 60, color: .magenta)
 
         let senderProbe = SendIsolationProbe(library: senderLibrary)
-        senderLibrary.applyToAll(.expand, value: false)
-        senderLibrary.applyToAll(.pose, value: false)
-        senderLibrary.setOption(photo: photos[2].id, option: .quality, value: false)
+        senderLibrary.setOption(photo: photos[2].id, option: .pose, value: false)
+        let signature = ProtectedPoseSignature.make(styles: [.posture])
         for idx in [0, 1, 3] {
             let photo = senderLibrary.photos[idx]
             let origData = try senderStorage.loadOriginalData(filename: photo.originalFilename)
             let fp = EnhancementCoordinator.makeFingerprint(
                 originalData: origData,
-                effectiveOptions: EnhancementOptions(quality: true, expand: false, pose: false)
+                effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
             )
             let procData = idx == 0 ? proc1Data : (idx == 1 ? proc2Data : proc4Data)
             let procName = try senderStorage.saveProcessed(
                 data: procData, photoID: photo.id, fingerprint: fp, fileExtension: "jpg"
             )
-            senderLibrary.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: fp)
+            senderLibrary.attachProtectedPoseResult(
+                photoID: photo.id, processedFilename: procName, fingerprint: fp, signature: signature
+            )
         }
         let plan1 = SendPlan(library: senderLibrary)
         await plan1.loadVersions()

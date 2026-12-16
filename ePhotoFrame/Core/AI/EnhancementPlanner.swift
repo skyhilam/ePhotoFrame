@@ -62,18 +62,15 @@ public struct EnhancementPlanner: Sendable {
         }
 
         var effective = options
+        effective.quality = false
+        effective.expand = false
         var reasons: [EnhancementSkipReason] = []
-
-        if effective.expand, let dimensions, dimensions.isFourByThree {
-            effective.expand = false
-            reasons.append(.alreadyFourByThree)
-        }
 
         if effective.pose && effective.poseStyles.isEmpty {
             effective.pose = false
         }
 
-        // 只對原相做一次人物偵測；擴圖後不得重判而遺漏原相已確認的自然修姿。
+        // 只對原相做一次人物偵測。
         if effective.pose {
             let hasPerson = await personDetector.containsPerson(in: imageData)
             if !hasPerson {

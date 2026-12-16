@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// LibraryStore records one snapshot per option. A scoped master switch
-/// changes up to three options but must undo and redo as a single gesture.
+/// changes masterEnabled and pose, and must undo and redo as a single gesture.
 @MainActor @Observable
 final class EditorEdits {
     private var undoSizes: [Int] = []
@@ -69,12 +69,8 @@ final class EditorEdits {
             changePhotoPose(photo, styles: enabled ? photo.options.rememberedPoseStyles : [], in: store)
             return
         }
+        guard option == nil else { return }
         reconcile(store)
-        if let option {
-            store.setOption(photo: photo.id, option: option, value: enabled)
-            record()
-            return
-        }
 
         var steps = 0
         if !enabled {
@@ -92,10 +88,6 @@ final class EditorEdits {
         }
         let target = enabled ? restored : EnhancementOptions.allOff
         if let current = store.photos.first(where: { $0.id == photo.id }) {
-            for kind in [EnhancementOptionKind.quality, .expand] where current.options[kind] != target[kind] {
-                store.setOption(photo: photo.id, option: kind, value: target[kind])
-                steps += 1
-            }
             steps += applyPose(target.activePoseStyles, to: current, in: store)
         }
         record(steps)
@@ -107,11 +99,9 @@ final class EditorEdits {
             changeBatchPose(styles: enabled ? styles : [], override: override, in: store)
             return
         }
+        guard option == nil else { return }
         reconcile(store)
-        if let option {
-            store.applyToAll(option, value: enabled, overrideCustomized: override)
-            record()
-        } else if !store.aiSettings.masterEnabled || (!enabled && !store.photos.contains(where: \.isCustomized)) {
+        if !store.aiSettings.masterEnabled || (!enabled && !store.photos.contains(where: \.isCustomized)) {
             // With no exceptions the Core master preserves the batch preferences on disk.
             store.setMaster(enabled)
             record()
@@ -124,16 +114,7 @@ final class EditorEdits {
     }
 
     private func apply(_ target: EnhancementOptions, override: Bool, in store: LibraryStore) -> Int {
-        var steps = 0
-        for kind in [EnhancementOptionKind.quality, .expand] {
-            let value = target[kind]
-            if store.aiSettings.batchOptions[kind] != value ||
-                store.photos.contains(where: { (override || !$0.isCustomized) && $0.options[kind] != value }) {
-                store.applyToAll(kind, value: value, overrideCustomized: override)
-                steps += 1
-            }
-        }
-        return steps + applyPose(target.activePoseStyles, override: override, in: store)
+        applyPose(target.activePoseStyles, override: override, in: store)
     }
 
     private func applyPose(_ styles: Set<PoseStyle>, to photo: Photo, in store: LibraryStore) -> Int {
