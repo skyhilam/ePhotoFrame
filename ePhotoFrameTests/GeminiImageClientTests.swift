@@ -17,7 +17,7 @@ final class GeminiImageClientTests: XCTestCase {
         super.tearDown()
     }
 
-    func testRequestURLHeadersAndJSONBodyWithAndWithoutExpand() async throws {
+    func testRequestURLHeadersAndJSONBodyAcrossDirectAndCustomRoutes() async throws {
         let inputImage = Data("fake-jpeg-input".utf8)
         let outputImage = Data("fake-jpeg-output".utf8)
         let responseJSON: [String: Any] = [
@@ -42,35 +42,35 @@ final class GeminiImageClientTests: XCTestCase {
             return (http, responseData)
         }
 
-        // 1. 啟用擴圖：response_format 必須有 aspect_ratio: "4:3"
-        let resultWithExpand = try await client.enhanceImage(
-            imageData: inputImage,
-            mimeType: "image/png",
-            prompt: "test prompt expand",
-            expandToFourByThree: true,
-            apiKey: "AIza-TEST-KEY"
-        )
-        XCTAssertEqual(resultWithExpand.imageData, outputImage)
+        let customBare = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customPrefixed = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/gateway/v1beta/")
+        let cases: [(GeminiRoute, Bool, String)] = [
+            (.direct, true, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            (.direct, false, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            (.custom(customBare), false, "https://proxy.example.invalid/v1beta/interactions"),
+            (.custom(customPrefixed), true, "https://proxy.example.invalid/gateway/v1beta/interactions")
+        ]
 
-        // 2. 停用擴圖：response_format 唔可以有 aspect_ratio
-        let resultNoExpand = try await client.enhanceImage(
-            imageData: inputImage,
-            mimeType: "image/jpeg",
-            prompt: "test prompt no expand",
-            expandToFourByThree: false,
-            apiKey: "AIza-TEST-KEY"
-        )
-        XCTAssertEqual(resultNoExpand.imageData, outputImage)
+        for (index, item) in cases.enumerated() {
+            let result = try await client.enhanceImage(
+                imageData: inputImage,
+                mimeType: item.1 ? "image/png" : "image/jpeg",
+                prompt: "test prompt \(index)",
+                expandToFourByThree: item.1,
+                apiKey: "AIza-TEST-KEY",
+                route: item.0
+            )
+            XCTAssertEqual(result.imageData, outputImage)
+        }
 
         let recorded = MockURLProtocol.requests()
-        XCTAssertEqual(recorded.count, 2)
+        XCTAssertEqual(recorded.count, cases.count)
 
         for (index, item) in recorded.enumerated() {
+            let expectedExpand = cases[index].1
+            let expectedURL = cases[index].2
             XCTAssertEqual(item.request.httpMethod, "POST")
-            XCTAssertEqual(
-                item.request.url?.absoluteString,
-                "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/interactions"
-            )
+            XCTAssertEqual(item.request.url?.absoluteString, expectedURL)
             XCTAssertFalse(item.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
             XCTAssertNil(URLComponents(url: item.request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" }))
             XCTAssertEqual(item.request.value(forHTTPHeaderField: "x-goog-api-key"), "AIza-TEST-KEY")
@@ -91,12 +91,12 @@ final class GeminiImageClientTests: XCTestCase {
             XCTAssertEqual(input[0]["type"] as? String, "text")
             XCTAssertEqual(input[1]["type"] as? String, "image")
             XCTAssertEqual(input[1]["data"] as? String, inputImage.base64EncodedString())
-            XCTAssertEqual(input[1]["mime_type"] as? String, index == 0 ? "image/png" : "image/jpeg")
+            XCTAssertEqual(input[1]["mime_type"] as? String, expectedExpand ? "image/png" : "image/jpeg")
 
             let format = try XCTUnwrap(json["response_format"] as? [String: Any])
             XCTAssertEqual(format["type"] as? String, "image")
             XCTAssertEqual(format["mime_type"] as? String, "image/jpeg")
-            if index == 0 {
+            if expectedExpand {
                 XCTAssertEqual(format["aspect_ratio"] as? String, "4:3")
             } else {
                 XCTAssertNil(format["aspect_ratio"])
@@ -132,9 +132,10 @@ final class GeminiImageClientTests: XCTestCase {
             mimeType: "image/jpeg",
             prompt: "p",
             expandToFourByThree: false,
-            apiKey: "AIza-TEST"
+            apiKey: "AIza-TEST",
+            route: .direct
         )
-        try await nilBundleClient.checkModelAccess(apiKey: "AIza-TEST")
+        try await nilBundleClient.checkModelAccess(apiKey: "AIza-TEST", route: .direct)
 
         let requests = MockURLProtocol.requests()
         XCTAssertEqual(requests.count, 2)
@@ -143,36 +144,49 @@ final class GeminiImageClientTests: XCTestCase {
         }
     }
 
-    func testCheckModelAccessUsesReadOnlyGETWithoutBodyOrPhoto() async throws {
+    func testCheckModelAccessUsesReadOnlyGETForDirectAndCustomWithoutBodyOrPhoto() async throws {
         MockURLProtocol.setHandler { request, _ in
             let body = Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8)
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
         }
 
-        try await client.checkModelAccess(apiKey: "  AIza-CHECK-KEY  ")
+        let customWithVersion = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/v1beta/")
+        let customPrefixed = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/edge")
+        let routeCases: [(GeminiRoute, String)] = [
+            (.direct, "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3"),
+            (.custom(customWithVersion), "https://proxy.example.invalid/v1beta/models/gemini-nano-banana-3"),
+            (.custom(customPrefixed), "https://proxy.example.invalid/edge/v1beta/models/gemini-nano-banana-3")
+        ]
 
-        let requests = MockURLProtocol.requests()
-        XCTAssertEqual(requests.count, 1)
-        let recorded = try XCTUnwrap(requests.first)
-        XCTAssertEqual(recorded.request.httpMethod, "GET")
-        XCTAssertEqual(
-            recorded.request.url?.absoluteString,
-            "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/models/gemini-nano-banana-3"
-        )
-        XCTAssertFalse(recorded.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
-        XCTAssertFalse(recorded.request.url?.absoluteString.contains("key=") ?? true)
-        XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "x-goog-api-key"), "AIza-CHECK-KEY")
-        XCTAssertEqual(
-            recorded.request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"),
-            Bundle.main.bundleIdentifier
-        )
-        XCTAssertNil(recorded.request.value(forHTTPHeaderField: "Content-Type"))
-        XCTAssertTrue(recorded.bodyData?.isEmpty ?? true)
+        for (route, expectedURL) in routeCases {
+            MockURLProtocol.reset()
+            MockURLProtocol.setHandler { request, _ in
+                let body = Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8)
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+            }
+
+            try await client.checkModelAccess(apiKey: "  AIza-CHECK-KEY  ", route: route)
+
+            let requests = MockURLProtocol.requests()
+            XCTAssertEqual(requests.count, 1)
+            let recorded = try XCTUnwrap(requests.first)
+            XCTAssertEqual(recorded.request.httpMethod, "GET")
+            XCTAssertEqual(recorded.request.url?.absoluteString, expectedURL)
+            XCTAssertFalse(recorded.request.url?.absoluteString.contains("/v1beta/v1beta") ?? true)
+            XCTAssertFalse(recorded.request.url?.absoluteString.contains("key=") ?? true)
+            XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "x-goog-api-key"), "AIza-CHECK-KEY")
+            XCTAssertEqual(
+                recorded.request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"),
+                Bundle.main.bundleIdentifier
+            )
+            XCTAssertNil(recorded.request.value(forHTTPHeaderField: "Content-Type"))
+            XCTAssertTrue(recorded.bodyData?.isEmpty ?? true)
+        }
 
         // 空 Key 必須拋出 missingKey 且不得發送網絡請求
         MockURLProtocol.reset()
         do {
-            try await client.checkModelAccess(apiKey: "   \n")
+            try await client.checkModelAccess(apiKey: "   \n", route: .direct)
             XCTFail("Expected AIError.missingKey")
         } catch let error as AIError {
             XCTAssertEqual(error, .missingKey)
@@ -190,7 +204,7 @@ final class GeminiImageClientTests: XCTestCase {
             MockURLProtocol.setHandler { request, _ in
                 (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(valid.utf8))
             }
-            try await client.checkModelAccess(apiKey: "AIza-VALID-META")
+            try await client.checkModelAccess(apiKey: "AIza-VALID-META", route: .direct)
         }
 
         let sentinelKey = "AIza-SECRET-200-KEY"
@@ -215,7 +229,7 @@ final class GeminiImageClientTests: XCTestCase {
                 (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
             do {
-                try await client.checkModelAccess(apiKey: sentinelKey)
+                try await client.checkModelAccess(apiKey: sentinelKey, route: .direct)
                 XCTFail("Expected checkModelAccess to reject invalid 200 payload: \(body)")
             } catch let error as AIError {
                 if let expectedError {
@@ -246,6 +260,9 @@ final class GeminiImageClientTests: XCTestCase {
         CacheableMockURLProtocol.reset()
         defer { CacheableMockURLProtocol.reset() }
 
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+
         let urlCache = URLCache(memoryCapacity: 1_024_000, diskCapacity: 0)
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = urlCache
@@ -254,21 +271,25 @@ final class GeminiImageClientTests: XCTestCase {
         let cachedSession = URLSession(configuration: config)
         let cachedClient = GeminiImageClient(session: cachedSession)
 
-        let checkRequest = URLRequest(url: GeminiImageClient.modelCheckURL)
-        let cachedResponse = HTTPURLResponse(
-            url: GeminiImageClient.modelCheckURL,
-            statusCode: 200,
-            httpVersion: "HTTP/1.1",
-            headerFields: ["Cache-Control": "public, max-age=3600"]
-        )!
-        urlCache.storeCachedResponse(
-            CachedURLResponse(
-                response: cachedResponse,
-                data: Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8)
-            ),
-            for: checkRequest
-        )
-        XCTAssertNotNil(urlCache.cachedResponse(for: checkRequest))
+        let directCheckURL = GeminiRoute.direct.modelURL(GeminiImageClient.modelName)
+        let customCheckURL = customRoute.modelURL(GeminiImageClient.modelName)
+        for targetURL in [directCheckURL, customCheckURL] {
+            let checkRequest = URLRequest(url: targetURL)
+            let cachedResponse = HTTPURLResponse(
+                url: targetURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Cache-Control": "public, max-age=3600"]
+            )!
+            urlCache.storeCachedResponse(
+                CachedURLResponse(
+                    response: cachedResponse,
+                    data: Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8)
+                ),
+                for: checkRequest
+            )
+            XCTAssertNotNil(urlCache.cachedResponse(for: checkRequest))
+        }
 
         // 換用新 Key 時，GET 必須忽略舊快取並命中網絡取得 403 Forbidden
         CacheableMockURLProtocol.setHandler { request in
@@ -282,10 +303,17 @@ final class GeminiImageClientTests: XCTestCase {
         }
 
         do {
-            try await cachedClient.checkModelAccess(apiKey: "AIza-NEW-KEY")
-            XCTFail("Expected 403 proxyForbidden instead of reusing stale URLCache")
+            try await cachedClient.checkModelAccess(apiKey: "AIza-NEW-KEY", route: customRoute)
+            XCTFail("Expected 403 proxyForbidden on custom route instead of reusing stale URLCache")
         } catch let error as AIError {
             XCTAssertEqual(error, .rejected(status: 403, category: .proxyForbidden))
+        }
+
+        do {
+            try await cachedClient.checkModelAccess(apiKey: "AIza-NEW-KEY", route: .direct)
+            XCTFail("Expected 403 permissionDenied on direct route instead of reusing stale URLCache")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 403, category: .permissionDenied))
         }
 
         // 成功 GET 與 POST（即使伺服器回傳 Cache-Control max-age）都須設忽略快取與停用 cookies；
@@ -326,13 +354,14 @@ final class GeminiImageClientTests: XCTestCase {
             )
         )
 
-        try await noCacheClient.checkModelAccess(apiKey: "AIza-KEY-1")
+        try await noCacheClient.checkModelAccess(apiKey: "AIza-KEY-1", route: .direct)
         _ = try await noCacheClient.enhanceImage(
             imageData: Data([1, 2, 3]),
             mimeType: "image/jpeg",
             prompt: "p",
             expandToFourByThree: false,
-            apiKey: "AIza-KEY-1"
+            apiKey: "AIza-KEY-1",
+            route: .direct
         )
 
         let recorded = CacheableMockURLProtocol.requests()
@@ -369,13 +398,14 @@ final class GeminiImageClientTests: XCTestCase {
             return (response, postJSON)
         }
 
-        try await delegateProtectedClient.checkModelAccess(apiKey: "AIza-KEY-2")
+        try await delegateProtectedClient.checkModelAccess(apiKey: "AIza-KEY-2", route: customRoute)
         _ = try await delegateProtectedClient.enhanceImage(
             imageData: Data([4, 5, 6]),
             mimeType: "image/jpeg",
             prompt: "p",
             expandToFourByThree: false,
-            apiKey: "AIza-KEY-2"
+            apiKey: "AIza-KEY-2",
+            route: customRoute
         )
 
         for request in CacheableMockURLProtocol.requests() {
@@ -398,13 +428,14 @@ final class GeminiImageClientTests: XCTestCase {
             return (response, postJSON)
         }
 
-        try await cachedClient.checkModelAccess(apiKey: "AIza-KEY-3")
+        try await cachedClient.checkModelAccess(apiKey: "AIza-KEY-3", route: .direct)
         _ = try await cachedClient.enhanceImage(
             imageData: Data([7, 8, 9]),
             mimeType: "image/jpeg",
             prompt: "p",
             expandToFourByThree: false,
-            apiKey: "AIza-KEY-3"
+            apiKey: "AIza-KEY-3",
+            route: .direct
         )
 
         for request in CacheableMockURLProtocol.requests() {
@@ -426,7 +457,8 @@ final class GeminiImageClientTests: XCTestCase {
                 mimeType: "image/jpeg",
                 prompt: "p",
                 expandToFourByThree: false,
-                apiKey: "key"
+                apiKey: "key",
+                route: .direct
             )
             XCTFail("Expected AIError.noImage")
         } catch let error as AIError {
@@ -445,7 +477,8 @@ final class GeminiImageClientTests: XCTestCase {
                 mimeType: "image/jpeg",
                 prompt: "p",
                 expandToFourByThree: false,
-                apiKey: "key"
+                apiKey: "key",
+                route: .direct
             )
             XCTFail("Expected AIError.invalidResponse")
         } catch let error as AIError {
@@ -461,7 +494,7 @@ final class GeminiImageClientTests: XCTestCase {
             let body = Data("{\"error\":{\"message\":\"Bad key \(sentinelKey)\"}}".utf8)
             return (HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!, body)
         }
-        await assertError(apiKey: sentinelKey) { error in
+        await assertError(apiKey: sentinelKey, route: .direct) { error in
             XCTAssertEqual(error, .unauthorized)
             XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
             XCTAssertFalse(String(describing: error).contains(sentinelKey))
@@ -471,7 +504,7 @@ final class GeminiImageClientTests: XCTestCase {
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!, Data())
         }
-        await assertError(apiKey: sentinelKey) { error in
+        await assertError(apiKey: sentinelKey, route: .direct) { error in
             XCTAssertEqual(error, .rateLimited)
             XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
         }
@@ -481,7 +514,7 @@ final class GeminiImageClientTests: XCTestCase {
             let body = Data("{\"error\":{\"message\":\"Internal fail private-detail for \(sentinelKey)\"}}".utf8)
             return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, body)
         }
-        await assertError(apiKey: sentinelKey) { error in
+        await assertError(apiKey: sentinelKey, route: .direct) { error in
             guard case .server(let status, let message) = error else {
                 return XCTFail("Expected server error, got \(error)")
             }
@@ -499,20 +532,20 @@ final class GeminiImageClientTests: XCTestCase {
         MockURLProtocol.setHandler { _, _ in
             throw URLError(.notConnectedToInternet)
         }
-        await assertError(apiKey: sentinelKey) { error in
+        await assertError(apiKey: sentinelKey, route: .direct) { error in
             XCTAssertEqual(error, .offline)
             XCTAssertTrue(error.allowsOriginalFallback)
         }
 
         // Missing Key -> 0 network requests
         MockURLProtocol.reset()
-        await assertError(apiKey: "   ") { error in
+        await assertError(apiKey: "   ", route: .direct) { error in
             XCTAssertEqual(error, .missingKey)
         }
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
     }
 
-    func testDefaultProxyURLBundleHeaderAndHTTP400DoesNotLeakRawMessage() async throws {
+    func testDirectRouteURLBundleHeaderAndHTTP400DoesNotLeakRawMessage() async throws {
         let sentinelKey = "AIza-SECRET-SENTINEL-400"
         let rawDetail = "private-server-400-detail"
         let payload = #"[{"error":{"code":400,"message":"API key not valid. \#(rawDetail) \#(sentinelKey)","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#
@@ -522,7 +555,7 @@ final class GeminiImageClientTests: XCTestCase {
             return (http, Data(payload.utf8))
         }
 
-        await assertError(apiKey: sentinelKey) { error in
+        await assertError(apiKey: sentinelKey, route: .direct) { error in
             XCTAssertEqual(error, .rejected(status: 400, category: .invalidKey))
             XCTAssertFalse(error.localizedDescription.contains(rawDetail))
             XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
@@ -533,7 +566,7 @@ final class GeminiImageClientTests: XCTestCase {
         let recorded = try XCTUnwrap(MockURLProtocol.requests().first)
         XCTAssertEqual(
             recorded.request.url?.absoluteString,
-            "https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta/interactions"
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
         )
         XCTAssertEqual(
             recorded.request.value(forHTTPHeaderField: "X-Ios-Bundle-Identifier"),
@@ -551,7 +584,7 @@ final class GeminiImageClientTests: XCTestCase {
             MockURLProtocol.setHandler { request, _ in
                 (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
-            await assertError(apiKey: "mock-key") { error in
+            await assertError(apiKey: "mock-key", route: .direct) { error in
                 XCTAssertTrue(error.localizedDescription.contains(code), "Expected \(code)")
                 XCTAssertFalse(error.localizedDescription.contains("private prompt"))
                 XCTAssertFalse(error.localizedDescription.contains("重試"))
@@ -564,87 +597,148 @@ final class GeminiImageClientTests: XCTestCase {
     func testClassifiedErrorsForPOSTAndGETAndNoRawLeakage() async throws {
         let sentinelKey = "AIza-SECRET-CLASSIFY-123"
         let secretDetail = "private-detail-do-not-expose"
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
 
-        let cases: [(Int, String, GeminiErrorCategory)] = [
+        let cases: [(GeminiRoute, Int, String, GeminiErrorCategory)] = [
             (
+                .direct,
                 400,
                 #"[{"error":{"code":400,"message":"API key not valid. \#(secretDetail) \#(sentinelKey)","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#,
                 .invalidKey
             ),
             (
+                .direct,
                 400,
                 #"{"error":{"code":400,"message":"User location is not supported for the API use. \#(secretDetail)","status":"FAILED_PRECONDITION"}}"#,
                 .locationUnsupported
             ),
             (
+                .direct,
                 400,
                 #"{"error":{"code":"invalid_request","message":"\#(secretDetail) \#(sentinelKey)"}}"#,
                 .invalidRequest
             ),
             (
+                .direct,
                 400,
                 #"{"error":{"code":400,"message":"Unable to process input image. \#(secretDetail)"}}"#,
                 .imageRejected
             ),
             (
+                .direct,
                 400,
                 #"{"error":{"code":400,"message":"\#(secretDetail) \#(sentinelKey)"}}"#,
                 .unknown
             ),
             (
+                customRoute,
                 403,
                 #"{"error":"Forbidden"}"#,
                 .proxyForbidden
             ),
             (
+                .direct,
+                403,
+                #"{"error":"Forbidden"}"#,
+                .permissionDenied
+            ),
+            (
+                .direct,
                 403,
                 #"{"error":{"code":403,"message":"Requests from this iOS client application are blocked. \#(secretDetail)","status":"PERMISSION_DENIED","details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#,
                 .iosAppRestricted
             ),
             (
+                .direct,
                 403,
                 #"{"error":{"code":403,"message":"Caller does not have permission \#(secretDetail)","status":"PERMISSION_DENIED"}}"#,
                 .permissionDenied
             ),
             (
+                .direct,
                 404,
                 #"{"error":{"code":404,"message":"Model not found \#(secretDetail)","status":"NOT_FOUND"}}"#,
                 .modelUnavailable
             ),
             (
+                customRoute,
                 413,
                 #"{"error":"Payload too large \#(secretDetail)"}"#,
                 .payloadTooLarge
             )
         ]
 
-        for (status, body, expectedCategory) in cases {
+        for (route, status, body, expectedCategory) in cases {
             MockURLProtocol.setHandler { request, _ in
                 (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
 
-            await assertError(apiKey: sentinelKey) { error in
+            await assertError(apiKey: sentinelKey, route: route) { error in
                 XCTAssertEqual(error, .rejected(status: status, category: expectedCategory))
-                XCTAssertFalse(error.localizedDescription.contains(secretDetail))
-                XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
-                XCTAssertFalse((error.recoverySuggestion ?? "").contains(secretDetail))
-                XCTAssertFalse((error.recoverySuggestion ?? "").contains(sentinelKey))
-                XCTAssertFalse(String(describing: error).contains(secretDetail))
-                XCTAssertFalse(String(describing: error).contains(sentinelKey))
+                assertSafeErrorCopy(error, forbiddenTokens: [
+                    secretDetail, sentinelKey, "proxy.example.invalid", "generativelanguage.googleapis.com", "https://", "白名單"
+                ])
+                if !route.isCustom && status == 403 {
+                    XCTAssertFalse(error.localizedDescription.contains("代理"))
+                    XCTAssertFalse((error.recoverySuggestion ?? "").contains("代理"))
+                }
             }
 
             do {
-                try await client.checkModelAccess(apiKey: sentinelKey)
+                try await client.checkModelAccess(apiKey: sentinelKey, route: route)
                 XCTFail("Expected checkModelAccess error for status \(status)")
             } catch let error as AIError {
                 XCTAssertEqual(error, .rejected(status: status, category: expectedCategory))
-                XCTAssertFalse(error.localizedDescription.contains(secretDetail))
-                XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
-                XCTAssertFalse(String(describing: error).contains(secretDetail))
-                XCTAssertFalse(String(describing: error).contains(sentinelKey))
+                assertSafeErrorCopy(error, forbiddenTokens: [
+                    secretDetail, sentinelKey, "proxy.example.invalid", "generativelanguage.googleapis.com", "https://", "白名單"
+                ])
+                if !route.isCustom && status == 403 {
+                    XCTAssertFalse(error.localizedDescription.contains("代理"))
+                    XCTAssertFalse((error.recoverySuggestion ?? "").contains("代理"))
+                }
             } catch {
                 XCTFail("Unexpected error: \(error)")
             }
+        }
+    }
+
+    func testFailuresMakeSingleRequestWithoutCrossHostFallback() async throws {
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [GeminiRoute] = [.direct, .custom(customBase)]
+
+        for route in routes {
+            let expectedHost = route.displayHost
+
+            // 503 Server failure -> 1 request only
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            await assertError(apiKey: "AIza-TEST", route: route) { error in
+                XCTAssertEqual(error, .server(status: 503, message: "GEM-UNKNOWN"))
+            }
+            XCTAssertEqual(MockURLProtocol.requests().map { $0.request.url?.host }, [expectedHost])
+
+            // 403 Forbidden -> 1 request only
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!, Data(#"{"error":"Forbidden"}"#.utf8))
+            }
+            do {
+                try await client.checkModelAccess(apiKey: "AIza-TEST", route: route)
+                XCTFail("Expected 403 error")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .rejected(status: 403, category: route.isCustom ? .proxyForbidden : .permissionDenied))
+            }
+            XCTAssertEqual(MockURLProtocol.requests().map { $0.request.url?.host }, [expectedHost])
+
+            // Offline -> 1 request only
+            MockURLProtocol.setHandler { _, _ in
+                throw URLError(.notConnectedToInternet)
+            }
+            await assertError(apiKey: "AIza-TEST", route: route) { error in
+                XCTAssertEqual(error, .offline)
+            }
+            XCTAssertEqual(MockURLProtocol.requests().map { $0.request.url?.host }, [expectedHost])
         }
     }
 
@@ -659,10 +753,13 @@ final class GeminiImageClientTests: XCTestCase {
             return (response, Data())
         }
 
-        await assertError(apiKey: "AIza-REDIRECT-TEST") { error in
+        await assertError(apiKey: "AIza-REDIRECT-TEST", route: .direct) { error in
             XCTAssertEqual(error, .server(status: 302, message: "GEM-REDIRECT-BLOCKED"))
         }
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
 
         MockURLProtocol.reset()
         MockURLProtocol.setHandler { request, _ in
@@ -676,7 +773,7 @@ final class GeminiImageClientTests: XCTestCase {
         }
 
         do {
-            try await client.checkModelAccess(apiKey: "AIza-REDIRECT-TEST")
+            try await client.checkModelAccess(apiKey: "AIza-REDIRECT-TEST", route: customRoute)
             XCTFail("Expected redirect to be rejected")
         } catch let error as AIError {
             XCTAssertEqual(error, .server(status: 307, message: "GEM-REDIRECT-BLOCKED"))
@@ -684,9 +781,9 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
 
         let blocker = RedirectBlockingDelegate()
-        let task = session.dataTask(with: URLRequest(url: GeminiImageClient.endpointURL))
+        let task = session.dataTask(with: URLRequest(url: GeminiRoute.direct.interactionsURL))
         let redirectResponse = HTTPURLResponse(
-            url: GeminiImageClient.endpointURL,
+            url: GeminiRoute.direct.interactionsURL,
             statusCode: 307,
             httpVersion: nil,
             headerFields: ["Location": "https://attacker.example/steal"]
@@ -719,20 +816,29 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertFalse(qualityOnly.contains("自然修姿"))
     }
 
-    private func assertError(apiKey: String, verify: (AIError) -> Void) async {
+    private func assertError(apiKey: String, route: GeminiRoute, verify: (AIError) -> Void) async {
         do {
             _ = try await client.enhanceImage(
                 imageData: Data([1, 2, 3]),
                 mimeType: "image/jpeg",
                 prompt: "p",
                 expandToFourByThree: false,
-                apiKey: apiKey
+                apiKey: apiKey,
+                route: route
             )
             XCTFail("Expected AIError")
         } catch let error as AIError {
             verify(error)
         } catch {
             XCTFail("Unexpected error type: \(error)")
+        }
+    }
+
+    private func assertSafeErrorCopy(_ error: AIError, forbiddenTokens: [String]) {
+        for token in forbiddenTokens {
+            XCTAssertFalse(error.localizedDescription.contains(token), "Description leaked \(token)")
+            XCTAssertFalse((error.recoverySuggestion ?? "").contains(token), "Suggestion leaked \(token)")
+            XCTAssertFalse(String(describing: error).contains(token), "Debug string leaked \(token)")
         }
     }
 }

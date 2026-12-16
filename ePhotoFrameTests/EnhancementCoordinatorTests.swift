@@ -8,6 +8,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     private var storage: PhotoStorage!
     private var libraryStore: LibraryStore!
     private var keyStore: InMemoryAPIKeyStore!
+    private var routeStore: InMemoryGeminiEndpointStore!
     private var session: URLSession!
     private var client: GeminiImageClient!
 
@@ -17,6 +18,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         storage = PhotoStorage(baseDirectory: tempDir)
         libraryStore = LibraryStore(storage: storage)
         keyStore = InMemoryAPIKeyStore(initialKey: "AIza-TEST-KEY")
+        routeStore = InMemoryGeminiEndpointStore()
         session = MockURLProtocol.makeSession()
         client = GeminiImageClient(session: session)
     }
@@ -42,6 +44,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: planner,
             client: client
         )
@@ -51,7 +54,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             throw URLError(.badURL)
         }
 
-        let outcome = try await coordinator.enhance(photoID: photoID, consentGranted: false)
+        let outcome = try await coordinator.enhance(photoID: photoID, approvedRoute: nil)
         XCTAssertEqual(outcome, .usedOriginal(reasons: [.alreadyFourByThree, .noPersonDetected]))
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
         XCTAssertEqual(detector.callCount, 1)
@@ -65,11 +68,12 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
 
-        let outcome = try await coordinator.enhance(photoID: added[0].id, consentGranted: false)
+        let outcome = try await coordinator.enhance(photoID: added[0].id, approvedRoute: nil)
         XCTAssertEqual(outcome, .usedOriginal(reasons: [.masterDisabled]))
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
     }
@@ -83,6 +87,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: detector),
             client: client
         )
@@ -105,7 +110,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
         // 未同意上傳前不得呼叫 API
         do {
-            _ = try await coordinator.enhance(photoID: photoID, consentGranted: false)
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: nil)
             XCTFail("Expected consentRequired")
         } catch let error as AIError {
             XCTAssertEqual(error, .consentRequired)
@@ -113,7 +118,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
 
         // 同意後呼叫 1 次 API
-        let firstOutcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let firstOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let filename1, let fp1) = firstOutcome else {
             return XCTFail("Expected .enhanced")
         }
@@ -129,13 +134,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertFalse(prompt.contains("自然修姿"))
 
         // 再次觸發同一張相相同設定：應重用指紋快取，唔重複呼叫 API
-        let secondOutcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let secondOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         XCTAssertEqual(secondOutcome, .reusedCached(processedFilename: filename1, fingerprint: fp1))
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
 
         // 關閉擴圖後指紋改變，應再次呼叫 API
         libraryStore.setOption(photo: photoID, option: .expand, value: false)
-        let thirdOutcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let thirdOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let filename2, let fp2) = thirdOutcome else {
             return XCTFail("Expected .enhanced after option change")
         }
@@ -152,6 +157,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
@@ -173,8 +179,8 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         // 同時觸發兩個請求同一張相，實際只應發送 1 次網路請求
-        async let first = coordinator.enhance(photoID: photoID, consentGranted: true)
-        async let second = coordinator.enhance(photoID: photoID, consentGranted: true)
+        async let first = coordinator.enhance(photoID: photoID, approvedRoute: .direct)
+        async let second = coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         let (r1, r2) = try await (first, second)
         XCTAssertEqual(r1, r2)
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
@@ -186,7 +192,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         let cancelTask = Task {
-            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         }
         try await Task.sleep(nanoseconds: 50_000_000)
         coordinator.cancel(photoID: photoID)
@@ -222,6 +228,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
@@ -232,13 +239,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         let firstTask = Task {
-            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         }
         try await Task.sleep(nanoseconds: 50_000_000)
 
         libraryStore.setOption(photo: photoID, option: .quality, value: false)
         let secondTask = Task {
-            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         }
 
         do {
@@ -283,6 +290,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: detector),
             client: client
         )
@@ -293,7 +301,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         let firstTask = Task {
-            try await coordinator.enhance(photoID: photoID, consentGranted: false)
+            try await coordinator.enhance(photoID: photoID, approvedRoute: nil)
         }
         await detector.waitUntilFirstCallStarted()
 
@@ -303,7 +311,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             await detector.releaseFirstCall()
         }
 
-        let secondOutcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let secondOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         _ = await releaseTask.value
 
         let expectedFingerprint = EnhancementCoordinator.makeFingerprint(
@@ -336,6 +344,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: localStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
@@ -352,7 +361,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         do {
-            _ = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
             XCTFail("Expected AIError.cancelled when cancelled before MainActor attachProcessedResult")
         } catch let error as AIError {
             XCTAssertEqual(error, .cancelled)
@@ -373,6 +382,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
@@ -382,7 +392,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
 
-        let first = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let first = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let filename1, let fp1) = first else {
             return XCTFail("Expected .enhanced for initial pose style set")
         }
@@ -390,13 +400,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
         // 相同組合不同次序：應重用快取，不重送 API
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.slim, .posture])
-        let sameOrderless = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let sameOrderless = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         XCTAssertEqual(sameOrderless, .reusedCached(processedFilename: filename1, fingerprint: fp1))
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
 
         // 切換組合後不得誤重用快取，需發出新請求並更新 prompt
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.posture, .sculpt])
-        let second = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let second = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(_, let fp2) = second else {
             return XCTFail("Expected .enhanced when pose style combination changed")
         }
@@ -421,6 +431,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
             client: client
         )
@@ -431,7 +442,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         // 先產生非修姿快取（q=1,e=1,p=0）
-        let first = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let first = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let cachedName, let cachedFP) = first else {
             return XCTFail("Expected .enhanced")
         }
@@ -439,7 +450,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
         // 開啟多種修姿效果，但無人像會略過修姿：指紋保持不變，仍應直接命中快取且零 API 呼叫
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.slim, .sculpt, .arrange])
-        let second = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let second = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         XCTAssertEqual(second, .reusedCached(processedFilename: cachedName, fingerprint: cachedFP))
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
     }
@@ -452,6 +463,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
@@ -462,13 +474,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
 
         let firstTask = Task {
-            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         }
         try await Task.sleep(nanoseconds: 50_000_000)
 
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.sculpt, .arrange])
         let secondTask = Task {
-            try await coordinator.enhance(photoID: photoID, consentGranted: true)
+            try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         }
 
         do {
@@ -510,6 +522,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
+            routeStore: routeStore,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
             client: client
         )
@@ -519,13 +532,221 @@ final class EnhancementCoordinatorTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
 
-        let outcome = try await coordinator.enhance(photoID: photoID, consentGranted: true)
+        let outcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let newFile, let newFP) = outcome else {
             return XCTFail("Expected .enhanced rather than reusing legacy v1 shoulder-only cache")
         }
         XCTAssertNotEqual(newFP, legacyFP)
         XCTAssertNotEqual(newFile, legacyFile)
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
+    }
+
+    func testLongLivedCoordinatorSwitchesRouteDynamicallyBetweenRequests() async throws {
+        let img1 = TestFixtures.makeImageData(width: 640, height: 360, color: .orange)
+        let img2 = TestFixtures.makeImageData(width: 640, height: 360, color: .blue)
+        let img3 = TestFixtures.makeImageData(width: 640, height: 360, color: .purple)
+        let added = try libraryStore.add(imageDataList: [img1, img2, img3])
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: client
+        )
+
+        let responseData = try makeSuccessResponseData(color: .yellow)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        // 1. 預設直連
+        _ = try await coordinator.enhance(photoID: added[0].id, approvedRoute: .direct)
+        XCTAssertEqual(
+            MockURLProtocol.requests().last?.request.url?.absoluteString,
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        )
+
+        // 2. 不重建 coordinator，於 store 中途切換自訂代理，下次請求即時生效
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/gateway")
+        let customRoute = GeminiRoute.custom(customBase)
+        try routeStore.saveCustom(customBase)
+
+        _ = try await coordinator.enhance(photoID: added[1].id, approvedRoute: customRoute)
+        XCTAssertEqual(
+            MockURLProtocol.requests().last?.request.url?.absoluteString,
+            "https://proxy.example.invalid/gateway/v1beta/interactions"
+        )
+
+        // 3. 切回直連
+        try routeStore.selectDirect()
+        _ = try await coordinator.enhance(photoID: added[2].id, approvedRoute: .direct)
+        XCTAssertEqual(
+            MockURLProtocol.requests().last?.request.url?.absoluteString,
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        )
+        XCTAssertEqual(MockURLProtocol.requests().count, 3)
+    }
+
+    func testMismatchedApprovedRouteMakesZeroRequestsAndRequiresConsent() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .red)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: client
+        )
+
+        MockURLProtocol.setHandler { _, _ in
+            XCTFail("Mismatched route must not send network requests")
+            throw URLError(.badURL)
+        }
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+
+        // Store 為直連，傳入自訂同意 -> consentRequired 且 0 請求
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: customRoute)
+            XCTFail("Expected AIError.consentRequired")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 0)
+
+        // Store 改為自訂，傳入直連同意 -> consentRequired 且 0 請求
+        try routeStore.saveCustom(customBase)
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
+            XCTFail("Expected AIError.consentRequired")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 0)
+    }
+
+    func testRouteStoreFailureMakesZeroRequestsAndThrowsRouteUnavailable() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .cyan)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: client
+        )
+
+        MockURLProtocol.setHandler { _, _ in
+            XCTFail("Route store failure must not send network requests")
+            throw URLError(.badURL)
+        }
+
+        routeStore.setSimulatedReadError(.corruptedData)
+
+        // 本機檢查（approvedRoute == nil）仍只檢查是否需要同意，不發請求
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: nil)
+            XCTFail("Expected AIError.consentRequired")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .consentRequired)
+        }
+
+        // 真正需要送出時讀路線失敗 -> routeUnavailable 且 0 請求
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
+            XCTFail("Expected AIError.routeUnavailable")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .routeUnavailable)
+            XCTAssertTrue(error.allowsOriginalFallback)
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 0)
+    }
+
+    func testApprovedRouteChangeWhileInFlightCancelsStaleSignature() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .purple)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let detector = GatedPersonDetector()
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: detector),
+            client: client
+        )
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+        try routeStore.saveCustom(customBase)
+
+        let responseData = try makeSuccessResponseData(color: .magenta)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let firstTask = Task {
+            try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
+        }
+        await detector.waitUntilFirstCallStarted()
+
+        let releaseTask = Task {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            await detector.releaseFirstCall()
+        }
+
+        let secondOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: customRoute)
+        _ = await releaseTask.value
+
+        guard case .enhanced = secondOutcome else {
+            return XCTFail("Expected .enhanced for custom route request")
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().first?.request.url?.host, "proxy.example.invalid")
+
+        do {
+            _ = try await firstTask.value
+            XCTFail("Expected first in-flight request with old approvedRoute to cancel")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+    }
+
+    func testFailedEnhancementMakesSingleRequestWithoutCrossHostFallback() async throws {
+        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .gray)
+        let added = try libraryStore.add(imageDataList: [wide])
+        let photoID = added[0].id
+
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
+            client: client
+        )
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+        try routeStore.saveCustom(customBase)
+
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 502, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        do {
+            _ = try await coordinator.enhance(photoID: photoID, approvedRoute: customRoute)
+            XCTFail("Expected server error")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .server(status: 502, message: "GEM-UNKNOWN"))
+        }
+
+        XCTAssertEqual(MockURLProtocol.requests().map { $0.request.url?.host }, ["proxy.example.invalid"])
     }
 }
 

@@ -16,27 +16,24 @@ public protocol ImageEnhancingClient: Sendable {
         mimeType: String,
         prompt: String,
         expandToFourByThree: Bool,
-        apiKey: String
+        apiKey: String,
+        route: GeminiRoute
     ) async throws -> EnhancedImageResult
 }
 
 public protocol GeminiModelChecking: Sendable {
-    func checkModelAccess(apiKey: String) async throws
+    func checkModelAccess(apiKey: String, route: GeminiRoute) async throws
 }
 
-/// 經既有 Cloud Run HTTPS 代理轉交 Google Gemini Nano Banana 3 REST 請求，不自動直連、不跟隨重新導向。
+/// 依傳入的 GeminiRoute（預設直連官方 Google Gemini，或經使用者自訂的 HTTPS 代理）發送 Nano Banana 3 REST 請求，不跨主機退回、不跟隨重新導向。
 public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking, @unchecked Sendable {
-    public static let proxyHost = "gemini-proxy-7q2xnikoga-uc.a.run.app"
-    public static let baseURL = URL(string: "https://\(proxyHost)/v1beta")!
-    public static let endpointURL = URL(string: "https://\(proxyHost)/v1beta/interactions")!
+    // 暫時保留供尚未更新的介面檔案編譯，將於下一步介面更新時刪除。
+    public static var proxyHost: String { GeminiEndpoint.officialBaseURL.host! }
     public static let modelName = "gemini-nano-banana-3"
-    public static let modelCheckURL = URL(string: "https://\(proxyHost)/v1beta/models/\(modelName)")!
     public static let apiRevision = "2026-05-20"
     public static let outputMimeType = "image/jpeg"
 
     internal let session: URLSession
-    public let endpointURL: URL
-    public let modelCheckURL: URL
     public let bundleIdentifier: String?
 
     public static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
@@ -56,13 +53,9 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
 
     public init(
         session: URLSession = GeminiImageClient.defaultSession,
-        endpointURL: URL = GeminiImageClient.endpointURL,
-        modelCheckURL: URL? = nil,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier
     ) {
         self.session = session
-        self.endpointURL = endpointURL
-        self.modelCheckURL = modelCheckURL ?? Self.defaultModelCheckURL(for: endpointURL)
         let trimmedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.bundleIdentifier = (trimmedBundleID?.isEmpty == false) ? trimmedBundleID : nil
     }
@@ -72,7 +65,8 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         mimeType: String,
         prompt: String,
         expandToFourByThree: Bool,
-        apiKey: String
+        apiKey: String,
+        route: GeminiRoute
     ) async throws -> EnhancedImageResult {
         let trimmedKey = try validateAPIKey(apiKey)
         try checkCancelled()
@@ -98,7 +92,7 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
             throw AIError.invalidResponse
         }
 
-        var request = makeBaseRequest(url: endpointURL, method: "POST", apiKey: trimmedKey)
+        var request = makeBaseRequest(url: route.interactionsURL, method: "POST", apiKey: trimmedKey)
         request.setValue(Self.apiRevision, forHTTPHeaderField: "Api-Revision")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = bodyData
@@ -108,22 +102,22 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         if (200...299).contains(httpResponse.statusCode) {
             return try Self.parseImageResponse(data)
         }
-        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data)
+        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data, route: route)
     }
 
     /// 僅發送唯讀 GET 查詢模型資料（無相片、無 prompt、不建立 interaction），並驗證模型 metadata。
-    public func checkModelAccess(apiKey: String) async throws {
+    public func checkModelAccess(apiKey: String, route: GeminiRoute) async throws {
         let trimmedKey = try validateAPIKey(apiKey)
         try checkCancelled()
 
-        let request = makeBaseRequest(url: modelCheckURL, method: "GET", apiKey: trimmedKey)
+        let request = makeBaseRequest(url: route.modelURL(Self.modelName), method: "GET", apiKey: trimmedKey)
         let (data, httpResponse) = try await performRequest(request)
 
         if (200...299).contains(httpResponse.statusCode) {
-            try Self.validateModelMetadataResponse(data, statusCode: httpResponse.statusCode)
+            try Self.validateModelMetadataResponse(data, statusCode: httpResponse.statusCode, route: route)
             return
         }
-        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data)
+        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data, route: route)
     }
 
     private func validateAPIKey(_ apiKey: String) throws -> String {
@@ -204,39 +198,21 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         return .offline
     }
 
-    private static func mapHTTPFailure(statusCode: Int, data: Data) -> AIError {
+    private static func mapHTTPFailure(statusCode: Int, data: Data, route: GeminiRoute) -> AIError {
         switch statusCode {
         case 401:
             return .unauthorized
         case 429:
             return .rateLimited
         case 400, 403, 404, 413:
-            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data)
+            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
             return .rejected(status: statusCode, category: category)
         case 300...399:
             return .server(status: statusCode, message: "GEM-REDIRECT-BLOCKED")
         default:
-            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data)
+            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
             return .server(status: statusCode, message: category.code)
         }
-    }
-
-    private static func defaultModelCheckURL(for endpointURL: URL) -> URL {
-        if endpointURL == Self.endpointURL {
-            return Self.modelCheckURL
-        }
-        if endpointURL.lastPathComponent == "interactions" {
-            return endpointURL
-                .deletingLastPathComponent()
-                .appendingPathComponent("models")
-                .appendingPathComponent(Self.modelName)
-        }
-        if endpointURL.lastPathComponent == "v1beta" {
-            return endpointURL
-                .appendingPathComponent("models")
-                .appendingPathComponent(Self.modelName)
-        }
-        return Self.modelCheckURL
     }
 
     static func parseImageResponse(_ data: Data) throws -> EnhancedImageResult {
@@ -287,13 +263,13 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         throw AIError.noImage
     }
 
-    static func validateModelMetadataResponse(_ data: Data, statusCode: Int) throws {
+    static func validateModelMetadataResponse(_ data: Data, statusCode: Int, route: GeminiRoute) throws {
         guard !data.isEmpty,
               let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []) else {
             throw AIError.invalidResponse
         }
 
-        if let embeddedCategory = GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: jsonObject) {
+        if let embeddedCategory = GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: jsonObject, route: route) {
             if embeddedCategory != .unknown {
                 throw AIError.rejected(status: statusCode, category: embeddedCategory)
             }

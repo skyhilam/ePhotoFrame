@@ -5,6 +5,7 @@ import XCTest
 final class SendPlanTests: XCTestCase {
     private var library: LibraryStore!
     private var keys: InMemoryAPIKeyStore!
+    private var routes: InMemoryGeminiEndpointStore!
     private var enhancer: EnhancementCoordinator!
 
     override func setUp() async throws {
@@ -12,8 +13,9 @@ final class SendPlanTests: XCTestCase {
         library = try makeTestLibrary()
         try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
         keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
+        routes = InMemoryGeminiEndpointStore()
         enhancer = EnhancementCoordinator(
-            libraryStore: library, apiKeyStore: keys,
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
             client: GeminiImageClient(session: MockURLProtocol.makeSession())
         )
@@ -24,7 +26,7 @@ final class SendPlanTests: XCTestCase {
     }
 
     private func makePlan() -> SendPlan {
-        SendPlan(library: library, enhancer: enhancer, keys: keys)
+        SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes)
     }
 
     private func mockSuccess() throws {
@@ -197,7 +199,8 @@ final class SendPlanTests: XCTestCase {
         XCTAssertFalse(locationPlan.issueRecommendsRetry)
         XCTAssertTrue((locationPlan.issueSuggestion ?? "").contains("支援地區"))
 
-        // 3. 代理 403：需更換或白名單化 Key；儲存新 Key 後清除舊類別並允許主按鈕重試
+        // 3. 自訂代理 403：需向代理管理者確認此 Key 或改回直連；儲存新 Key 後清除舊類別並允許主按鈕重試
+        try routes.saveCustom(try XCTUnwrap(URL(string: "https://proxy.example.invalid")))
         MockURLProtocol.setHandler { request, _ in
             let url = try XCTUnwrap(request.url)
             let response = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)
@@ -210,8 +213,14 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(proxyPlan.step, .issue)
         XCTAssertEqual(proxyPlan.issueCategory, .proxyForbidden)
         XCTAssertTrue(proxyPlan.needsKey)
-        XCTAssertTrue((proxyPlan.issueSuggestion ?? "").contains(GeminiImageClient.proxyHost))
+        XCTAssertTrue(proxyPlan.issue.contains("自訂代理拒絕存取"))
+        XCTAssertFalse(proxyPlan.issue.contains("白名單"))
+        XCTAssertFalse(proxyPlan.issue.contains("proxy.example.invalid"))
+        XCTAssertTrue((proxyPlan.issueSuggestion ?? "").contains("直連 Google"))
+        XCTAssertFalse((proxyPlan.issueSuggestion ?? "").contains("白名單"))
+        XCTAssertFalse((proxyPlan.issueSuggestion ?? "").contains("proxy.example.invalid"))
         XCTAssertFalse(proxyPlan.issueRecommendsRetry)
+        try routes.selectDirect()
 
         try keys.saveAPIKey("AIza-NEW-WHITELISTED")
         proxyPlan.keySaved()
@@ -264,66 +273,97 @@ final class SendPlanTests: XCTestCase {
 
     func testHTTP400AndProxyIssuesOfferSpecificReasonsWithoutAutomaticRetry() async throws {
         struct ErrorCase {
+            let useCustomRoute: Bool
             let status: Int
             let body: String
             let expectedNeedsKey: Bool
             let expectedCode: String
             let expectedSubstring: String
+            let forbidProxyWords: Bool
             let forbidRetryText: Bool
         }
 
         let cases: [ErrorCase] = [
             ErrorCase(
+                useCustomRoute: false,
                 status: 400,
                 body: #"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#,
                 expectedNeedsKey: false,
                 expectedCode: "GEM-LOCATION",
                 expectedSubstring: "不支援此所在地",
+                forbidProxyWords: true,
                 forbidRetryText: true
             ),
             ErrorCase(
+                useCustomRoute: false,
                 status: 400,
                 body: #"{"error":{"code":403,"message":"Requests from this iOS client application are blocked.","details":[{"reason":"API_KEY_IOS_APP_BLOCKED"}]}}"#,
                 expectedNeedsKey: true,
                 expectedCode: "GEM-KEY-IOS",
                 expectedSubstring: "iOS 應用程式限制",
+                forbidProxyWords: true,
                 forbidRetryText: true
             ),
             ErrorCase(
+                useCustomRoute: true,
                 status: 403,
                 body: #"{"error":"Forbidden"}"#,
                 expectedNeedsKey: true,
                 expectedCode: "GEM-PROXY-FORBIDDEN",
-                expectedSubstring: "白名單",
+                expectedSubstring: "自訂代理拒絕存取",
+                forbidProxyWords: false,
                 forbidRetryText: true
             ),
             ErrorCase(
+                useCustomRoute: false,
+                status: 403,
+                body: #"{"error":"Forbidden"}"#,
+                expectedNeedsKey: false,
+                expectedCode: "GEM-PERMISSION",
+                expectedSubstring: "拒絕存取",
+                forbidProxyWords: true,
+                forbidRetryText: true
+            ),
+            ErrorCase(
+                useCustomRoute: false,
                 status: 403,
                 body: #"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#,
                 expectedNeedsKey: false,
                 expectedCode: "GEM-PERMISSION",
                 expectedSubstring: "拒絕存取",
+                forbidProxyWords: true,
                 forbidRetryText: true
             ),
             ErrorCase(
+                useCustomRoute: false,
                 status: 413,
                 body: #"{"error":"Request entity too large"}"#,
                 expectedNeedsKey: false,
                 expectedCode: "GEM-PAYLOAD-TOO-LARGE",
-                expectedSubstring: "過大",
+                expectedSubstring: "超出伺服器傳輸上限",
+                forbidProxyWords: true,
                 forbidRetryText: true
             ),
             ErrorCase(
+                useCustomRoute: false,
                 status: 400,
                 body: #"{"error":{"code":400,"message":"private-detail-secret-string prompt and image data"}}"#,
                 expectedNeedsKey: false,
                 expectedCode: "GEM-UNKNOWN",
                 expectedSubstring: "無法安全判斷",
+                forbidProxyWords: true,
                 forbidRetryText: true
             )
         ]
 
+        let customBase = try XCTUnwrap(URL(string: "https://proxy.example.invalid"))
         for testCase in cases {
+            if testCase.useCustomRoute {
+                try routes.saveCustom(customBase)
+            } else {
+                try routes.selectDirect()
+            }
+
             MockURLProtocol.setHandler { request, _ in
                 let url = try XCTUnwrap(request.url)
                 let response = HTTPURLResponse(url: url, statusCode: testCase.status, httpVersion: nil, headerFields: nil)
@@ -341,6 +381,14 @@ final class SendPlanTests: XCTestCase {
             XCTAssertTrue(plan.issue.contains(testCase.expectedSubstring))
             XCTAssertFalse(plan.issue.contains("private-detail-secret-string"))
             XCTAssertFalse(plan.issue.contains("Google 未能完成修圖"))
+            XCTAssertFalse(plan.issue.contains("白名單"))
+            XCTAssertFalse(plan.issue.contains("proxy.example.invalid"))
+            XCTAssertFalse(plan.issue.contains("generativelanguage.googleapis.com"))
+            XCTAssertFalse(plan.issue.contains("https://"))
+            if testCase.forbidProxyWords {
+                XCTAssertFalse(plan.issue.contains("代理"))
+                XCTAssertFalse((plan.issueSuggestion ?? "").contains("代理"))
+            }
             if testCase.forbidRetryText {
                 XCTAssertFalse(plan.issue.contains("請稍後再試"))
                 XCTAssertFalse(plan.issue.contains("重試"))
@@ -384,11 +432,11 @@ final class SendPlanTests: XCTestCase {
             library.setOption(photo: photo.id, option: .quality, value: false)
         }
         let coordinator = EnhancementCoordinator(
-            libraryStore: library, apiKeyStore: keys,
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
             planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: false)),
             client: client
         )
-        let plan = SendPlan(library: library, enhancer: coordinator, keys: keys)
+        let plan = SendPlan(library: library, enhancer: coordinator, keys: keys, routes: routes)
         await plan.check()
         plan.consent()
         await plan.process()
@@ -418,13 +466,121 @@ final class SendPlanTests: XCTestCase {
         next.useOriginals()
         XCTAssertTrue(next.selectedEdits.isEmpty)
     }
+
+    func testConsentSnapshotBindsApprovedRouteAndNeverSendsToChangedDestination() async throws {
+        try mockSuccess()
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.route, .direct)
+        XCTAssertTrue(plan.issue.isEmpty)
+
+        // 同意畫面上見到直連時，store 被改為自訂代理
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        try routes.saveCustom(customBase)
+
+        // 點擊同意只記錄當時展示的直連路線，不可用舊同意傳去新目的地
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(MockURLProtocol.requests().count, 0)
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.route, .custom(customBase))
+        XCTAssertEqual(plan.issue, "連線路線已更改，請重新確認")
+
+        // 重新確認後才會傳送到新目的地
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(
+            MockURLProtocol.requests().first?.request.url?.absoluteString,
+            "https://proxy.example.invalid/v1beta/interactions"
+        )
+    }
+
+    func testRouteChangeMidBatchStopsBeforeNextPhotoAndRequiresReconsent() async throws {
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36, color: .green)])
+        let editedImage = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
+        let responseData = try JSONSerialization.data(withJSONObject: [
+            "steps": [["type": "model_output", "content": [
+                ["type": "image", "mime_type": "image/jpeg", "data": editedImage.base64EncodedString()]
+            ]]]
+        ])
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/edge")
+        let routeStore = self.routes!
+        MockURLProtocol.setHandler { request, _ in
+            if request.url?.host == GeminiEndpoint.officialHost {
+                try routeStore.saveCustom(customBase)
+            }
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, responseData)
+        }
+
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.route, .direct)
+
+        plan.consent()
+        await plan.process()
+
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().first?.request.url?.host, GeminiEndpoint.officialHost)
+        XCTAssertEqual(plan.processed, 1)
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.route, .custom(customBase))
+        XCTAssertEqual(plan.issue, "連線路線已更改，請重新確認")
+
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(plan.processed, 2)
+        XCTAssertEqual(plan.reviewPhotos.count, 2)
+        XCTAssertEqual(
+            MockURLProtocol.requests().map { $0.request.url?.absoluteString },
+            [
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "https://proxy.example.invalid/edge/v1beta/interactions"
+            ]
+        )
+    }
+
+    func testRouteReadFailureBeforeConsentAndDuringProcessShowsNonRetryableIssue() async throws {
+        routes.setSimulatedReadError(.corruptedData)
+        let preCheckPlan = makePlan()
+        await preCheckPlan.check()
+        XCTAssertEqual(preCheckPlan.step, .issue)
+        XCTAssertNil(preCheckPlan.route)
+        XCTAssertFalse(preCheckPlan.needsKey)
+        XCTAssertFalse(preCheckPlan.issueAllowsRetry)
+        XCTAssertFalse(preCheckPlan.issueRecommendsRetry)
+        XCTAssertTrue((preCheckPlan.issueSuggestion ?? "").contains("設定"))
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+
+        routes.setSimulatedReadError(nil)
+        let midProcessPlan = makePlan()
+        await midProcessPlan.check()
+        XCTAssertEqual(midProcessPlan.step, .consent)
+        midProcessPlan.consent()
+        routes.setSimulatedReadError(.missingCustomBase)
+        await midProcessPlan.process()
+        XCTAssertEqual(midProcessPlan.step, .issue)
+        XCTAssertNil(midProcessPlan.route)
+        XCTAssertFalse(midProcessPlan.needsKey)
+        XCTAssertFalse(midProcessPlan.issueAllowsRetry)
+        XCTAssertFalse(midProcessPlan.issueRecommendsRetry)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        midProcessPlan.useOriginals()
+        XCTAssertEqual(midProcessPlan.step, .destination)
+    }
 }
 
 private struct EditingClient: ImageEnhancingClient {
     let duringRequest: @MainActor @Sendable () -> Void
 
     func enhanceImage(
-        imageData: Data, mimeType: String, prompt: String, expandToFourByThree: Bool, apiKey: String
+        imageData: Data, mimeType: String, prompt: String, expandToFourByThree: Bool, apiKey: String, route: GeminiRoute
     ) async throws -> EnhancedImageResult {
         await duringRequest()
         return EnhancedImageResult(imageData: imageData)
