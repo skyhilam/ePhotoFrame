@@ -46,7 +46,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertNotNil(plan.selectedEdits[cached.id])
         library.setMaster(false)
         XCTAssertNil(plan.selectedEdits[cached.id])
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
     }
 
     func testOldFileRequiresExplicitOptInBeforeDelivery() throws {
@@ -125,7 +125,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(plan.step, .review)
         XCTAssertEqual(plan.reviewPhotos.map(\.id), [cached.id, old.id])
         XCTAssertEqual(Set(plan.selectedEdits.keys), [cached.id])
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
     }
 
     func testOldEditIsComparableButNeverSelectedByDefault() async throws {
@@ -235,6 +235,15 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(MockURLProtocol.requests().isEmpty)
     }
 
+    private func requestPrompts() throws -> [String] {
+        try MockURLProtocol.requests().map { recorded in
+            let body = try XCTUnwrap(recorded.bodyData)
+            let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+            return try XCTUnwrap(input.first?["text"] as? String)
+        }
+    }
+
     private func mockSuccess() throws {
         let image = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
         let response = try JSONSerialization.data(withJSONObject: [
@@ -266,7 +275,12 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(plan.reviewPhotos, library.photos)
         XCTAssertEqual(plan.results[photo.id], .enhanced)
         XCTAssertNotNil(plan.selectedEdits[photo.id]?.processedFilename)
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        let prompts = try requestPrompts()
+        XCTAssertTrue(prompts[0].contains("畫質修復"))
+        XCTAssertFalse(prompts[0].contains("擴圖"))
+        XCTAssertTrue(prompts[1].contains("智能擴圖"))
+        XCTAssertFalse(prompts[1].contains("畫質"))
 
         try keys.deleteAPIKey()
         let cached = makePlan()
@@ -275,7 +289,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(cached.results[photo.id], .reusedCached)
         XCTAssertTrue(cached.uploads.isEmpty)
         XCTAssertEqual(cached.selectedEdits, plan.selectedEdits)
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
         cached.useOriginals()
         XCTAssertEqual(cached.step, .destination)
         XCTAssertTrue(cached.selectedEdits.isEmpty)
@@ -671,7 +685,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(next.photos.count, 2)
         XCTAssertEqual(next.uploads.map(\.id), [second.id])
         XCTAssertEqual(next.reviewPhotos, Array(firstPlan.reviewPhotos.prefix(1)))
-        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        XCTAssertEqual(MockURLProtocol.requests().count, 4)
         next.useOriginals()
         XCTAssertTrue(next.selectedEdits.isEmpty)
     }
@@ -696,14 +710,17 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(plan.route, .custom(customBase))
         XCTAssertEqual(plan.issue, "連線路線已更改，請重新確認")
 
-        // 重新確認後才會傳送到新目的地
+        // 重新確認後才會傳送到新目的地（64x36 無人物共執行畫質修復與智能擴圖 2 步）
         plan.consent()
         await plan.process()
         XCTAssertEqual(plan.step, .review)
-        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
         XCTAssertEqual(
-            MockURLProtocol.requests().first?.request.url?.absoluteString,
-            "https://proxy.example.invalid/v1beta/interactions"
+            MockURLProtocol.requests().map { $0.request.url?.absoluteString },
+            [
+                "https://proxy.example.invalid/v1beta/interactions",
+                "https://proxy.example.invalid/v1beta/interactions"
+            ]
         )
     }
 
@@ -736,7 +753,16 @@ final class SendPlanTests: XCTestCase {
 
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
         XCTAssertEqual(MockURLProtocol.requests().first?.request.url?.host, GeminiEndpoint.officialHost)
-        XCTAssertEqual(plan.processed, 1)
+        // 第 1 張第 1 步後即改路線，第 1 張未完成第 2 步不可計作完成
+        XCTAssertEqual(plan.processed, 0)
+        XCTAssertTrue(plan.edits.isEmpty)
+        XCTAssertTrue(plan.reviewPhotos.isEmpty)
+        XCTAssertNil(library.photos[0].processedFilename)
+        XCTAssertEqual(enhancer.lastFailure?.photoID, library.photos[0].id)
+        XCTAssertEqual(enhancer.lastFailure?.step, .expand)
+        XCTAssertEqual(enhancer.lastFailure?.stepIndex, 2)
+        XCTAssertEqual(enhancer.lastFailure?.totalSteps, 2)
+        XCTAssertEqual(enhancer.lastFailure?.error, .consentRequired)
         XCTAssertEqual(plan.step, .consent)
         XCTAssertEqual(plan.route, .custom(customBase))
         XCTAssertEqual(plan.issue, "連線路線已更改，請重新確認")
@@ -746,10 +772,85 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(plan.step, .review)
         XCTAssertEqual(plan.processed, 2)
         XCTAssertEqual(plan.reviewPhotos.count, 2)
+        XCTAssertNil(enhancer.lastFailure)
         XCTAssertEqual(
             MockURLProtocol.requests().map { $0.request.url?.absoluteString },
             [
                 "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "https://proxy.example.invalid/edge/v1beta/interactions",
+                "https://proxy.example.invalid/edge/v1beta/interactions",
+                "https://proxy.example.invalid/edge/v1beta/interactions",
+                "https://proxy.example.invalid/edge/v1beta/interactions"
+            ]
+        )
+        let prompts = try requestPrompts()
+        XCTAssertTrue(prompts[0].contains("畫質修復"))
+        XCTAssertTrue(prompts[1].contains("畫質修復"))
+        XCTAssertTrue(prompts[2].contains("智能擴圖"))
+        XCTAssertTrue(prompts[3].contains("畫質修復"))
+        XCTAssertTrue(prompts[4].contains("智能擴圖"))
+    }
+
+    func testRouteChangeAfterFirstPhotoCompletesStopsBeforeSecondPhotoAndRequiresReconsent() async throws {
+        try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36, color: .green)])
+        let editedImage = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
+        let responseData = try JSONSerialization.data(withJSONObject: [
+            "steps": [["type": "model_output", "content": [
+                ["type": "image", "mime_type": "image/jpeg", "data": editedImage.base64EncodedString()]
+            ]]]
+        ])
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/edge")
+        let routeStore = self.routes!
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int { lock.withLock { value += 1; return value } }
+        }
+        let directCounter = Counter()
+        MockURLProtocol.setHandler { request, _ in
+            if request.url?.host == GeminiEndpoint.officialHost, directCounter.next() == 2 {
+                try routeStore.saveCustom(customBase)
+            }
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, responseData)
+        }
+
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.route, .direct)
+
+        plan.consent()
+        await plan.process()
+
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        XCTAssertEqual(
+            MockURLProtocol.requests().map { $0.request.url?.host },
+            [GeminiEndpoint.officialHost, GeminiEndpoint.officialHost]
+        )
+        XCTAssertEqual(plan.processed, 1)
+        XCTAssertEqual(plan.edits.count, 1)
+        XCTAssertEqual(plan.step, .consent)
+        XCTAssertEqual(plan.route, .custom(customBase))
+        XCTAssertEqual(plan.issue, "連線路線已更改，請重新確認")
+        XCTAssertEqual(enhancer.lastFailure?.photoID, library.photos[1].id)
+        XCTAssertEqual(enhancer.lastFailure?.step, .quality)
+        XCTAssertEqual(enhancer.lastFailure?.stepIndex, 1)
+        XCTAssertEqual(enhancer.lastFailure?.error, .consentRequired)
+
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(plan.processed, 2)
+        XCTAssertEqual(plan.reviewPhotos.count, 2)
+        XCTAssertNil(enhancer.lastFailure)
+        XCTAssertEqual(
+            MockURLProtocol.requests().map { $0.request.url?.absoluteString },
+            [
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                "https://proxy.example.invalid/edge/v1beta/interactions",
                 "https://proxy.example.invalid/edge/v1beta/interactions"
             ]
         )
