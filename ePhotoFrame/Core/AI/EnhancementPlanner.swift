@@ -65,6 +65,10 @@ public struct EnhancementPlanner: Sendable {
             reasons.append(.alreadyFourByThree)
         }
 
+        if effective.pose && effective.poseStyles.isEmpty {
+            effective.pose = false
+        }
+
         if effective.pose {
             let hasPerson = await personDetector.containsPerson(in: imageData)
             if !hasPerson {
