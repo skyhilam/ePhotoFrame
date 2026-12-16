@@ -8,7 +8,7 @@ public enum EnhancementOutcome: Equatable, Sendable {
     case usedOriginal(reasons: [EnhancementSkipReason])
 }
 
-/// 不發送網絡請求的本機預檢結果，供 UI 顯示預計請求步驟與是否從中斷點續做。
+/// 不發送網絡請求的本機預檢結果，供 UI 顯示預計請求步驟。
 public enum EnhancementPreflight: Equatable, Sendable {
     case cached(processedFilename: String, fingerprint: String)
     case skipped(reasons: [EnhancementSkipReason])
@@ -37,16 +37,11 @@ public enum EnhancementPreflight: Equatable, Sendable {
     }
 
     public var isResumingFromCheckpoint: Bool {
-        switch self {
-        case .needsRequests(let remainingSteps, let totalSteps, _):
-            return remainingSteps.count < totalSteps
-        case .cached, .skipped:
-            return false
-        }
+        false
     }
 }
 
-/// 單張相片進行逐步修圖時的即時進度。
+/// 單張相片進行自然修姿時的即時進度。
 public struct EnhancementProgress: Equatable, Sendable {
     public let photoID: UUID
     public let step: EnhancementStep
@@ -87,12 +82,12 @@ public struct EnhancementStepFailure: Equatable, Sendable {
     }
 }
 
-/// 協調 AI 修圖：逐步串行執行有效功能、計算多步指紋去重、強制每次請求前驗證同意與路線，並於失敗重試時從斷點續做。
+/// 協調單步自然修姿：本機確認單人頭面與身體資格、上傳直立圖、驗證回圖安全後在 RGBA8 sRGB 無損合成並儲存 PNG。
 @MainActor
 @Observable
 public final class EnhancementCoordinator {
-    nonisolated public static let pipelineVersion = 2
-    static let maxRetainedCheckpoints = 4
+    nonisolated public static let pipelineVersion = 3
+    static let maxRetainedAnalyses = 32
 
     public private(set) var inFlightPhotoIDs: Set<UUID> = []
     public private(set) var currentProgress: EnhancementProgress?
@@ -119,16 +114,14 @@ public final class EnhancementCoordinator {
         var activeWaiters: Int
     }
 
-    private struct Checkpoint: Equatable, Sendable {
+    private struct AnalysisCacheKey: Hashable, Sendable {
         let photoID: UUID
         let originalDigest: String
-        let steps: [EnhancementStep]
-        let modelName: String
-        let apiRevision: String
-        let approvedRoute: GeminiRoute
-        let completedStepCount: Int
-        let lastOutputData: Data
-        let lastOutputMimeType: String
+    }
+
+    private struct CachedPoseAnalysis: Sendable {
+        let dimensions: ImageDimensions
+        let detection: PoseSubjectDetection
     }
 
     private let libraryStore: LibraryStore
@@ -140,12 +133,10 @@ public final class EnhancementCoordinator {
     private let apiRevision: String
 
     private var inFlightEntries: [UUID: InFlightEntry] = [:]
-    private var checkpoints: [UUID: Checkpoint] = [:]
-    private var checkpointOrder: [UUID] = []
+    private var analysisCache: [AnalysisCacheKey: CachedPoseAnalysis] = [:]
+    private var analysisCacheOrder: [AnalysisCacheKey] = []
 
-    var retainedCheckpointPhotoIDs: [UUID] {
-        checkpointOrder
-    }
+    var retainedCheckpointPhotoIDs: [UUID] { [] }
 
     public init(
         libraryStore: LibraryStore,
@@ -199,40 +190,49 @@ public final class EnhancementCoordinator {
         }
     }
 
-    /// 清除指定相片於記憶體保留的續做 checkpoint 與次序紀錄，但不會取消進行中的任務，亦不會清除失敗紀錄。
-    public func discardCheckpoint(for photoID: UUID) {
-        removeCheckpoint(for: photoID)
-    }
+    /// 單一步驟管線已不再保留多步續做 checkpoint；保留方法供舊呼叫做安全空操作。
+    public func discardCheckpoint(for photoID: UUID) {}
 
-    /// 清除所有於記憶體保留的續做 checkpoint 與次序紀錄，但不會取消進行中的任務，亦不會清除失敗紀錄。
-    public func discardAllCheckpoints() {
-        checkpoints.removeAll()
-        checkpointOrder.removeAll()
-    }
+    /// 單一步驟管線已不再保留多步續做 checkpoint；保留方法供舊呼叫做安全空操作。
+    public func discardAllCheckpoints() {}
 
-    public static func sha256Hex(for data: Data) -> String {
+    nonisolated public static func sha256Hex(for data: Data) -> String {
         SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }
             .joined()
     }
 
-    /// 計算多步處理版本指紋：sha256(原相)|流程版本|有序步驟|prompt 版本|model|revision。
-    public static func makeFingerprint(
+    /// 計算處理版本指紋：sha256(原相)|流程版本|有序步驟|prompt 版本|model|revision。
+    nonisolated public static func makeFingerprint(
         originalData: Data,
         steps: [EnhancementStep],
         model: String = GeminiImageClient.modelName,
         revision: String = GeminiImageClient.apiRevision
     ) -> String {
         let imageDigest = sha256Hex(for: originalData)
+        return makeFingerprint(
+            originalDigest: imageDigest,
+            steps: steps,
+            model: model,
+            revision: revision
+        )
+    }
+
+    nonisolated static func makeFingerprint(
+        originalDigest: String,
+        steps: [EnhancementStep],
+        model: String = GeminiImageClient.modelName,
+        revision: String = GeminiImageClient.apiRevision
+    ) -> String {
         let stepsComponent = steps.isEmpty
             ? "none"
             : steps.map(\.fingerprintComponent).joined(separator: ">")
-        let rawSignature = "\(imageDigest)|pipeline=v\(pipelineVersion)|\(stepsComponent)|pv=\(PromptBuilder.version)|\(model)|\(revision)"
+        let rawSignature = "\(originalDigest)|pipeline=v\(pipelineVersion)|\(stepsComponent)|pv=\(PromptBuilder.version)|\(model)|\(revision)"
         return sha256Hex(for: Data(rawSignature.utf8))
     }
 
-    /// 相容介面：依有效修圖設定展開有序步驟後計算多步指紋。
-    public static func makeFingerprint(
+    /// 相容介面：依有效修圖設定展開有序步驟後計算指紋。
+    nonisolated public static func makeFingerprint(
         originalData: Data,
         effectiveOptions: EnhancementOptions,
         model: String = GeminiImageClient.modelName,
@@ -246,59 +246,77 @@ public final class EnhancementCoordinator {
         )
     }
 
-    /// 只讀本機預檢：判斷相片會重用快取、全數略過，抑或需要發送哪些剩餘步驟（已計入記憶體 checkpoint）。
+    /// 只讀本機預檢：判斷相片會重用快取、因頭面保護資格不足略過，抑或需要發送 1 次自然修姿請求。
     public func preflight(photoID: UUID) async throws -> EnhancementPreflight {
-        pruneDeletedPhotoCheckpoints()
+        pruneDeletedPhotoAnalyses()
         guard let photo = libraryStore.photos.first(where: { $0.id == photoID }) else {
             throw LibraryStoreError.photoNotFound(photoID)
         }
 
         let masterEnabled = libraryStore.aiSettings.masterEnabled
-        let originalData = try libraryStore.storage.loadOriginalData(filename: photo.originalFilename)
-        let plan = await planner.makePlan(
+        guard masterEnabled else {
+            return .skipped(reasons: [.masterDisabled])
+        }
+        guard !photo.options.activePoseStyles.isEmpty else {
+            return .skipped(reasons: [.allOptionsDisabled])
+        }
+
+        let storage = libraryStore.storage
+        let originalFilename = photo.originalFilename
+        let activeStyles = photo.options.activePoseStyles
+        let steps: [EnhancementStep] = [.pose(activeStyles)]
+        let model = modelName
+        let revision = apiRevision
+
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            let originalData = try storage.loadOriginalData(filename: originalFilename)
+            let originalDigest = Self.sha256Hex(for: originalData)
+            let fingerprint = Self.makeFingerprint(
+                originalDigest: originalDigest,
+                steps: steps,
+                model: model,
+                revision: revision
+            )
+            return (originalData: originalData, originalDigest: originalDigest, fingerprint: fingerprint)
+        }.value
+
+        let expectedSignature = ProtectedPoseSignature.make(
+            styles: activeStyles,
+            model: modelName,
+            revision: apiRevision
+        )
+
+        if let latestPhoto = libraryStore.photos.first(where: { $0.id == photoID }),
+           let existingFilename = latestPhoto.processedFilename,
+           latestPhoto.processedFingerprint == prepared.fingerprint,
+           latestPhoto.processedOrigin == .protectedPose(signature: expectedSignature),
+           storage.processedFileExists(filename: existingFilename) {
+            return .cached(processedFilename: existingFilename, fingerprint: prepared.fingerprint)
+        }
+
+        let cacheKey = AnalysisCacheKey(photoID: photoID, originalDigest: prepared.originalDigest)
+        let cached = analysisCache[cacheKey]
+        let analysis = await planner.analyze(
             for: photo.options,
             masterEnabled: masterEnabled,
-            imageData: originalData,
-            filename: photo.originalFilename
+            imageData: prepared.originalData,
+            filename: originalFilename,
+            cachedDetection: cached?.detection,
+            cachedDimensions: cached?.dimensions
         )
 
+        if let detection = analysis.detection,
+           let dimensions = analysis.plan.dimensions,
+           cached == nil {
+            storeAnalysis(
+                CachedPoseAnalysis(dimensions: dimensions, detection: detection),
+                for: cacheKey
+            )
+        }
+
+        let plan = analysis.plan
         guard plan.shouldCallAPI, !plan.steps.isEmpty else {
             return .skipped(reasons: plan.skippedReasons)
-        }
-
-        let fingerprint = Self.makeFingerprint(
-            originalData: originalData,
-            steps: plan.steps,
-            model: modelName,
-            revision: apiRevision
-        )
-        let expectedSignature = ProtectedPoseSignature.make(
-            styles: Self.poseStyles(in: plan.steps),
-            model: modelName,
-            revision: apiRevision
-        )
-
-        if let existingFilename = photo.processedFilename,
-           photo.processedFingerprint == fingerprint,
-           photo.processedOrigin == .protectedPose(signature: expectedSignature),
-           libraryStore.storage.processedFileExists(filename: existingFilename) {
-            return .cached(processedFilename: existingFilename, fingerprint: fingerprint)
-        }
-
-        let originalDigest = Self.sha256Hex(for: originalData)
-        let currentRoute = try? routeStore.loadRoute()
-        if let checkpoint = validCheckpoint(
-            for: photoID,
-            originalDigest: originalDigest,
-            steps: plan.steps,
-            route: currentRoute
-        ) {
-            let remaining = Array(plan.steps.dropFirst(checkpoint.completedStepCount))
-            return .needsRequests(
-                remainingSteps: remaining,
-                totalSteps: plan.steps.count,
-                skippedReasons: plan.skippedReasons
-            )
         }
 
         return .needsRequests(
@@ -308,14 +326,14 @@ public final class EnhancementCoordinator {
         )
     }
 
-    /// 執行單張相片逐步串行修圖；若已存在相同多步指紋的處理檔則直接重用，避免重複扣費。
+    /// 執行單張相片受頭面保護的自然修姿；失敗或驗證不安全時絕不存檔或修改已有版本。
     /// - Parameter approvedRoute: 使用者明確確認的連線路線；傳入 `nil` 時只作本機檢查而不發送網絡請求。
     @discardableResult
     public func enhance(
         photoID: UUID,
         approvedRoute: GeminiRoute?
     ) async throws -> EnhancementOutcome {
-        pruneDeletedPhotoCheckpoints()
+        pruneDeletedPhotoAnalyses()
         guard let photo = libraryStore.photos.first(where: { $0.id == photoID }) else {
             throw LibraryStoreError.photoNotFound(photoID)
         }
@@ -339,9 +357,7 @@ public final class EnhancementCoordinator {
             existing.task.cancel()
         }
 
-        let originalData = try libraryStore.storage.loadOriginalData(filename: startOriginalFilename)
-        let originalDigest = Self.sha256Hex(for: originalData)
-
+        let storage = libraryStore.storage
         let entryToken = UUID()
         inFlightPhotoIDs.insert(photoID)
 
@@ -360,11 +376,32 @@ public final class EnhancementCoordinator {
                 startMasterEnabled: startMasterEnabled
             )
 
-            let plan = await self.planner.makePlan(
+            let loaded = try await Task.detached(priority: .userInitiated) {
+                let data = try storage.loadOriginalData(filename: startOriginalFilename)
+                let digest = Self.sha256Hex(for: data)
+                return (data: data, digest: digest)
+            }.value
+            let originalData = loaded.data
+            let originalDigest = loaded.digest
+
+            try Task.checkCancellation()
+            try self.validateActiveExecution(
+                photoID: photoID,
+                token: entryToken,
+                startOptions: startOptions,
+                startOriginalFilename: startOriginalFilename,
+                startMasterEnabled: startMasterEnabled
+            )
+
+            let cacheKey = AnalysisCacheKey(photoID: photoID, originalDigest: originalDigest)
+            let cached = self.analysisCache[cacheKey]
+            let analysis = await self.planner.analyze(
                 for: startOptions,
                 masterEnabled: startMasterEnabled,
                 imageData: originalData,
-                filename: startOriginalFilename
+                filename: startOriginalFilename,
+                cachedDetection: cached?.detection,
+                cachedDimensions: cached?.dimensions
             )
 
             try Task.checkCancellation()
@@ -376,14 +413,25 @@ public final class EnhancementCoordinator {
                 startMasterEnabled: startMasterEnabled
             )
 
-            guard plan.shouldCallAPI, !plan.steps.isEmpty else {
-                self.removeCheckpoint(for: photoID)
+            if let detection = analysis.detection,
+               let dimensions = analysis.plan.dimensions,
+               cached == nil {
+                self.storeAnalysis(
+                    CachedPoseAnalysis(dimensions: dimensions, detection: detection),
+                    for: cacheKey
+                )
+            }
+
+            let plan = analysis.plan
+            guard plan.shouldCallAPI,
+                  let step = plan.steps.first,
+                  let originalRegions = plan.poseRegions else {
                 self.clearLastFailure(for: photoID)
                 return .usedOriginal(reasons: plan.skippedReasons)
             }
 
             let fingerprint = Self.makeFingerprint(
-                originalData: originalData,
+                originalDigest: originalDigest,
                 steps: plan.steps,
                 model: self.modelName,
                 revision: self.apiRevision
@@ -399,7 +447,6 @@ public final class EnhancementCoordinator {
                latestPhoto.processedFingerprint == fingerprint,
                latestPhoto.processedOrigin == .protectedPose(signature: expectedSignature),
                self.libraryStore.storage.processedFileExists(filename: existingFilename) {
-                self.removeCheckpoint(for: photoID)
                 self.clearLastFailure(for: photoID)
                 return .reusedCached(processedFilename: existingFilename, fingerprint: fingerprint)
             }
@@ -410,134 +457,6 @@ public final class EnhancementCoordinator {
 
             self.clearLastFailure(for: photoID)
 
-            var startIndex = 0
-            var currentData = originalData
-            var currentMimeType = plan.mimeType
-
-            if let checkpoint = self.checkpoints[photoID] {
-                let routeMatchesCheckpoint: Bool
-                do {
-                    let routeNow = try self.routeStore.loadRoute()
-                    routeMatchesCheckpoint = (checkpoint.approvedRoute == approvedRoute && routeNow == approvedRoute)
-                } catch {
-                    routeMatchesCheckpoint = (checkpoint.approvedRoute == approvedRoute)
-                }
-
-                if routeMatchesCheckpoint,
-                   checkpoint.originalDigest == originalDigest,
-                   checkpoint.steps == plan.steps,
-                   checkpoint.modelName == self.modelName,
-                   checkpoint.apiRevision == self.apiRevision,
-                   checkpoint.completedStepCount > 0,
-                   checkpoint.completedStepCount < plan.steps.count {
-                    startIndex = checkpoint.completedStepCount
-                    currentData = checkpoint.lastOutputData
-                    currentMimeType = checkpoint.lastOutputMimeType
-                } else {
-                    self.removeCheckpoint(for: photoID)
-                }
-            }
-
-            for stepIndex in startIndex..<plan.steps.count {
-                let step = plan.steps[stepIndex]
-
-                do {
-                    try Task.checkCancellation()
-                    try self.validateActiveExecution(
-                        photoID: photoID,
-                        token: entryToken,
-                        startOptions: startOptions,
-                        startOriginalFilename: startOriginalFilename,
-                        startMasterEnabled: startMasterEnabled
-                    )
-
-                    let currentRoute: GeminiRoute
-                    do {
-                        currentRoute = try self.routeStore.loadRoute()
-                    } catch {
-                        throw AIError.routeUnavailable
-                    }
-
-                    guard currentRoute == approvedRoute else {
-                        self.removeCheckpoint(for: photoID)
-                        throw AIError.consentRequired
-                    }
-
-                    let apiKey: String?
-                    do {
-                        apiKey = try self.apiKeyStore.loadAPIKey()
-                    } catch {
-                        throw AIError.missingKey
-                    }
-
-                    guard let validKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !validKey.isEmpty else {
-                        throw AIError.missingKey
-                    }
-
-                    self.updateProgress(
-                        photoID: photoID,
-                        token: entryToken,
-                        step: step,
-                        stepIndex: stepIndex + 1,
-                        totalSteps: plan.steps.count
-                    )
-
-                    let prompt = PromptBuilder.buildPrompt(for: step)
-                    let result = try await self.client.enhanceImage(
-                        imageData: currentData,
-                        mimeType: currentMimeType,
-                        prompt: prompt,
-                        expandToFourByThree: step.expandToFourByThree,
-                        apiKey: validKey,
-                        route: currentRoute
-                    )
-
-                    try Task.checkCancellation()
-                    try self.validateActiveExecution(
-                        photoID: photoID,
-                        token: entryToken,
-                        startOptions: startOptions,
-                        startOriginalFilename: startOriginalFilename,
-                        startMasterEnabled: startMasterEnabled
-                    )
-
-                    currentData = result.imageData
-                    currentMimeType = result.mimeType
-
-                    if stepIndex + 1 < plan.steps.count {
-                        self.storeCheckpoint(
-                            Checkpoint(
-                                photoID: photoID,
-                                originalDigest: originalDigest,
-                                steps: plan.steps,
-                                modelName: self.modelName,
-                                apiRevision: self.apiRevision,
-                                approvedRoute: approvedRoute,
-                                completedStepCount: stepIndex + 1,
-                                lastOutputData: currentData,
-                                lastOutputMimeType: currentMimeType
-                            )
-                        )
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let aiError as AIError where aiError == .cancelled {
-                    throw AIError.cancelled
-                } catch {
-                    self.recordFailure(
-                        photoID: photoID,
-                        token: entryToken,
-                        step: step,
-                        stepIndex: stepIndex + 1,
-                        totalSteps: plan.steps.count,
-                        error: error
-                    )
-                    throw error
-                }
-            }
-
-            let lastStep = plan.steps[plan.steps.count - 1]
             let savedFilename: String
             do {
                 try Task.checkCancellation()
@@ -549,12 +468,101 @@ public final class EnhancementCoordinator {
                     startMasterEnabled: startMasterEnabled
                 )
 
-                let fileExtension = Self.fileExtension(for: currentData, mimeType: currentMimeType)
+                let currentRoute: GeminiRoute
+                do {
+                    currentRoute = try self.routeStore.loadRoute()
+                } catch {
+                    throw AIError.routeUnavailable
+                }
+
+                guard currentRoute == approvedRoute else {
+                    throw AIError.consentRequired
+                }
+
+                let apiKey: String?
+                do {
+                    apiKey = try self.apiKeyStore.loadAPIKey()
+                } catch {
+                    throw AIError.missingKey
+                }
+
+                guard let validKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !validKey.isEmpty else {
+                    throw AIError.missingKey
+                }
+
+                self.updateProgress(
+                    photoID: photoID,
+                    token: entryToken,
+                    step: step,
+                    stepIndex: 1,
+                    totalSteps: 1
+                )
+
+                let preparedUpload = try await Task.detached(priority: .userInitiated) {
+                    let upright: UprightRGBAImage
+                    if let cachedUpright = analysis.uprightImage {
+                        upright = cachedUpright
+                    } else {
+                        do {
+                            upright = try OrientedImageCodec.decodeUpright(from: originalData)
+                        } catch {
+                            throw AIError.invalidResponse
+                        }
+                    }
+                    let uploadPayload = try OrientedImageCodec.encodeUprightUploadImage(upright)
+                    return (upright: upright, uploadData: uploadPayload.data, uploadMimeType: uploadPayload.mimeType)
+                }.value
+
+                try Task.checkCancellation()
+                try self.validateActiveExecution(
+                    photoID: photoID,
+                    token: entryToken,
+                    startOptions: startOptions,
+                    startOriginalFilename: startOriginalFilename,
+                    startMasterEnabled: startMasterEnabled
+                )
+
+                let prompt = PromptBuilder.buildPrompt(for: step)
+                let result = try await self.client.enhanceImage(
+                    imageData: preparedUpload.uploadData,
+                    mimeType: preparedUpload.uploadMimeType,
+                    prompt: prompt,
+                    expandToFourByThree: false,
+                    apiKey: validKey,
+                    route: currentRoute
+                )
+
+                try Task.checkCancellation()
+                try self.validateActiveExecution(
+                    photoID: photoID,
+                    token: entryToken,
+                    startOptions: startOptions,
+                    startOriginalFilename: startOriginalFilename,
+                    startMasterEnabled: startMasterEnabled
+                )
+
+                let compositedPNG = try await ProtectedPoseCompositor.verifyAndComposite(
+                    originalUpright: preparedUpload.upright,
+                    originalRegions: originalRegions,
+                    returnedImageData: result.imageData,
+                    subjectDetector: self.planner.subjectDetector
+                )
+
+                try Task.checkCancellation()
+                try self.validateActiveExecution(
+                    photoID: photoID,
+                    token: entryToken,
+                    startOptions: startOptions,
+                    startOriginalFilename: startOriginalFilename,
+                    startMasterEnabled: startMasterEnabled
+                )
+
                 savedFilename = try self.libraryStore.storage.saveProcessed(
-                    data: currentData,
+                    data: compositedPNG,
                     photoID: photoID,
                     fingerprint: fingerprint,
-                    fileExtension: fileExtension
+                    fileExtension: "png"
                 )
 
                 try Task.checkCancellation()
@@ -573,9 +581,9 @@ public final class EnhancementCoordinator {
                 self.recordFailure(
                     photoID: photoID,
                     token: entryToken,
-                    step: lastStep,
-                    stepIndex: plan.steps.count,
-                    totalSteps: plan.steps.count,
+                    step: step,
+                    stepIndex: 1,
+                    totalSteps: 1,
                     error: error
                 )
                 throw error
@@ -587,7 +595,6 @@ public final class EnhancementCoordinator {
                 fingerprint: fingerprint,
                 signature: expectedSignature
             )
-            self.removeCheckpoint(for: photoID)
             self.clearLastFailure(for: photoID)
 
             return .enhanced(processedFilename: savedFilename, fingerprint: fingerprint)
@@ -603,61 +610,27 @@ public final class EnhancementCoordinator {
         return try await awaitEntry(entry, photoID: photoID)
     }
 
-    /// 寫入或更新 checkpoint 並將該相片移至次序末端；寫入前先清除已刪除相片的殘留項目，並於超出上限時逐一淘汰最舊項。
-    private func storeCheckpoint(_ checkpoint: Checkpoint) {
-        pruneDeletedPhotoCheckpoints()
-        guard libraryStore.photos.contains(where: { $0.id == checkpoint.photoID }) else {
-            removeCheckpoint(for: checkpoint.photoID)
-            return
-        }
+    private func storeAnalysis(_ analysis: CachedPoseAnalysis, for key: AnalysisCacheKey) {
+        pruneDeletedPhotoAnalyses()
+        guard libraryStore.photos.contains(where: { $0.id == key.photoID }) else { return }
 
-        checkpointOrder.removeAll { $0 == checkpoint.photoID }
-        checkpointOrder.append(checkpoint.photoID)
-        checkpoints[checkpoint.photoID] = checkpoint
+        analysisCacheOrder.removeAll { $0 == key }
+        analysisCacheOrder.append(key)
+        analysisCache[key] = analysis
 
-        while checkpoints.count > Self.maxRetainedCheckpoints, !checkpointOrder.isEmpty {
-            let oldestPhotoID = checkpointOrder.removeFirst()
-            checkpoints.removeValue(forKey: oldestPhotoID)
-        }
-        if checkpoints.count > Self.maxRetainedCheckpoints {
-            for photoID in Array(checkpoints.keys) where checkpoints.count > Self.maxRetainedCheckpoints {
-                checkpoints.removeValue(forKey: photoID)
-            }
+        while analysisCache.count > Self.maxRetainedAnalyses, !analysisCacheOrder.isEmpty {
+            let oldest = analysisCacheOrder.removeFirst()
+            analysisCache.removeValue(forKey: oldest)
         }
     }
 
-    private func removeCheckpoint(for photoID: UUID) {
-        checkpoints.removeValue(forKey: photoID)
-        checkpointOrder.removeAll { $0 == photoID }
-    }
-
-    private func pruneDeletedPhotoCheckpoints() {
-        guard !checkpoints.isEmpty || !checkpointOrder.isEmpty else { return }
+    private func pruneDeletedPhotoAnalyses() {
+        guard !analysisCache.isEmpty || !analysisCacheOrder.isEmpty else { return }
         let existingPhotoIDs = Set(libraryStore.photos.map(\.id))
-        checkpointOrder.removeAll { !existingPhotoIDs.contains($0) }
-        for photoID in Array(checkpoints.keys) where !existingPhotoIDs.contains(photoID) {
-            checkpoints.removeValue(forKey: photoID)
+        analysisCacheOrder.removeAll { !existingPhotoIDs.contains($0.photoID) }
+        for key in Array(analysisCache.keys) where !existingPhotoIDs.contains(key.photoID) {
+            analysisCache.removeValue(forKey: key)
         }
-    }
-
-    private func validCheckpoint(
-        for photoID: UUID,
-        originalDigest: String,
-        steps: [EnhancementStep],
-        route: GeminiRoute?
-    ) -> Checkpoint? {
-        guard let checkpoint = checkpoints[photoID],
-              let route,
-              checkpoint.originalDigest == originalDigest,
-              checkpoint.steps == steps,
-              checkpoint.modelName == modelName,
-              checkpoint.apiRevision == apiRevision,
-              checkpoint.approvedRoute == route,
-              checkpoint.completedStepCount > 0,
-              checkpoint.completedStepCount < steps.count else {
-            return nil
-        }
-        return checkpoint
     }
 
     private func validateActiveExecution(
@@ -674,7 +647,6 @@ public final class EnhancementCoordinator {
               currentPhoto.options == startOptions,
               currentPhoto.originalFilename == startOriginalFilename,
               libraryStore.aiSettings.masterEnabled == startMasterEnabled else {
-            removeCheckpoint(for: photoID)
             throw AIError.settingsChanged
         }
     }
@@ -732,21 +704,6 @@ public final class EnhancementCoordinator {
                 result.formUnion(styles)
             }
         }
-    }
-
-    private static func fileExtension(for data: Data, mimeType: String) -> String {
-        let fallback: String
-        switch mimeType.lowercased() {
-        case "image/png":
-            fallback = "png"
-        case "image/webp":
-            fallback = "webp"
-        case "image/heic":
-            fallback = "heic"
-        default:
-            fallback = "jpg"
-        }
-        return ImageMetadata.preferredExtension(for: data, fallback: fallback)
     }
 
     private func awaitEntry(_ entry: InFlightEntry, photoID: UUID) async throws -> EnhancementOutcome {

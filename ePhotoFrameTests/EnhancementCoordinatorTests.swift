@@ -30,16 +30,68 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
     }
 
+    private func makeSuccessResponseData(for originalData: Data, bodyColor: UIColor = .systemGreen) throws -> Data {
+        let painted = try PosePaintingImageClient.paintResponse(
+            for: originalData,
+            headColor: .magenta,
+            bodyColor: bodyColor,
+            format: .png
+        )
+        let responseJSON: [String: Any] = [
+            "steps": [[
+                "type": "model_output",
+                "content": [[
+                    "type": "image",
+                    "mime_type": painted.mimeType,
+                    "data": painted.imageData.base64EncodedString()
+                ]]
+            ]]
+        ]
+        return try JSONSerialization.data(withJSONObject: responseJSON)
+    }
+
+    private func makePaintingHandler(
+        delayNanoseconds: UInt64 = 0,
+        bodyColor: UIColor = .systemGreen
+    ) {
+        MockURLProtocol.setHandler(delayNanoseconds: delayNanoseconds) { request, bodyData in
+            guard let bodyData,
+                  let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+                  let input = json["input"] as? [[String: Any]],
+                  let b64 = input.last?["data"] as? String,
+                  let uploaded = Data(base64Encoded: b64) else {
+                throw URLError(.cannotDecodeRawData)
+            }
+            let painted = try PosePaintingImageClient.paintResponse(
+                for: uploaded,
+                headColor: .magenta,
+                bodyColor: bodyColor,
+                format: .png
+            )
+            let responseJSON: [String: Any] = [
+                "steps": [[
+                    "type": "model_output",
+                    "content": [[
+                        "type": "image",
+                        "mime_type": painted.mimeType,
+                        "data": painted.imageData.base64EncodedString()
+                    ]]
+                ]]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: responseJSON)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+    }
+
     func testSkipPoseWhenNoPersonAndAllDisabledMakeZeroAPICalls() async throws {
-        // 4:3 相片，無人像；加上舊擴圖/畫質設定但 pose=false 時同樣略過
-        let fourByThree = TestFixtures.makeImageData(width: 400, height: 300, color: .blue)
+        let fourByThree = TestFixtures.makePortraitSceneData(width: 240, height: 180)
         let added = try libraryStore.add(imageDataList: [fourByThree, fourByThree])
         let noPersonID = added[0].id
         let disabledID = added[1].id
         libraryStore.setOption(photo: disabledID, option: .pose, value: false)
 
-        let detector = StubPersonDetector(containsPerson: false)
-        let planner = EnhancementPlanner(personDetector: detector)
+        let detector = ControllablePoseSubjectDetector.noPerson
+        let planner = EnhancementPlanner(subjectDetector: detector)
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
@@ -64,7 +116,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testMasterDisabledUsesOriginalDirectly() async throws {
-        let wide = TestFixtures.makeImageData(width: 400, height: 225, color: .green)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         libraryStore.setMaster(false)
 
@@ -72,7 +124,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
@@ -82,31 +134,20 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testConsentRequiredBeforeUploadAndFingerprintDeduplicationPreventsDoubleBilling() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .orange)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
-        let detector = StubPersonDetector(containsPerson: true)
+        let detector = ControllablePoseSubjectDetector.singlePerson
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: detector),
+            planner: EnhancementPlanner(subjectDetector: detector),
             client: client
         )
 
-        let processedImage = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow)
-        let responseJSON: [String: Any] = [
-            "steps": [[
-                "type": "model_output",
-                "content": [[
-                    "type": "image",
-                    "mime_type": "image/jpeg",
-                    "data": processedImage.base64EncodedString()
-                ]]
-            ]]
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -120,11 +161,12 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
 
-        // 同意後只發出單次自然修姿請求（不帶 4:3 aspect_ratio）
+        // 同意後只發出單次自然修姿請求（不帶 4:3 aspect_ratio），且輸出為 PNG
         let firstOutcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let filename1, let fp1) = firstOutcome else {
             return XCTFail("Expected .enhanced")
         }
+        XCTAssertTrue(filename1.hasSuffix(".png"))
         let initialRequests = MockURLProtocol.requests()
         XCTAssertEqual(initialRequests.count, 1)
 
@@ -133,6 +175,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertTrue(step1Prompt.contains("自然修姿"))
         XCTAssertFalse(step1Prompt.contains("畫質修復"))
         XCTAssertFalse(step1Prompt.contains("智能擴圖"))
+        XCTAssertFalse(step1Prompt.contains("頭前傾"))
         XCTAssertNil((step1JSON["response_format"] as? [String: Any])?["aspect_ratio"])
 
         // 再次觸發同一張相相同設定：應重用指紋與來源快取，唔重複呼叫 API
@@ -158,7 +201,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testSingleInFlightRequestPerPhotoAndCancellation() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemTeal)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
@@ -166,22 +209,11 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let processedImage = TestFixtures.makeImageData(width: 640, height: 360, color: .cyan)
-        let responseJSON: [String: Any] = [
-            "steps": [[
-                "type": "model_output",
-                "content": [[
-                    "type": "image",
-                    "mime_type": "image/jpeg",
-                    "data": processedImage.base64EncodedString()
-                ]]
-            ]]
-        ]
-        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler(delayNanoseconds: 150_000_000) { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -213,23 +245,8 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
     }
 
-    private func makeSuccessResponseData(color: UIColor) throws -> Data {
-        let processedImage = TestFixtures.makeImageData(width: 640, height: 480, color: color)
-        let responseJSON: [String: Any] = [
-            "steps": [[
-                "type": "model_output",
-                "content": [[
-                    "type": "image",
-                    "mime_type": "image/jpeg",
-                    "data": processedImage.base64EncodedString()
-                ]]
-            ]]
-        ]
-        return try JSONSerialization.data(withJSONObject: responseJSON)
-    }
-
-    func testOptionChangeWhileInFlightReplansWithNewOptions() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .orange)
+    func testOptionChangeWhileInFlightReplansWithNewStyles() async throws {
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
@@ -237,11 +254,11 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .yellow)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler(delayNanoseconds: 300_000_000) { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -293,20 +310,20 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testConsentChangeWhileInFlightStartsNewRequest() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .purple)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
-        let detector = GatedPersonDetector()
+        let detector = GatedPoseSubjectDetector()
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: detector),
+            planner: EnhancementPlanner(subjectDetector: detector),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .magenta)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -346,7 +363,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testCancelledTaskAfterSaveProcessedDoesNotAttachResult() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .brown)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let hookStorage = SaveProcessedHookStorage(wrapping: storage)
         let localStore = LibraryStore(storage: hookStorage)
         let added = try localStore.add(imageDataList: [wide])
@@ -356,11 +373,11 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: localStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .gray)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -373,7 +390,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
         do {
             _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
-            XCTFail("Expected AIError.cancelled when cancelled before MainActor attachProcessedResult")
+            XCTFail("Expected AIError.cancelled when cancelled before MainActor attachProtectedPoseResult")
         } catch let error as AIError {
             XCTAssertEqual(error, .cancelled)
         }
@@ -385,7 +402,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testChangingPoseStyleCombinationInvalidatesCacheWhileOrderDifferencesReuseCache() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemIndigo)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
         libraryStore.setPose(photo: photoID, enabled: true, styles: [.posture, .slim])
@@ -394,11 +411,11 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .systemMint)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -428,22 +445,22 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let lastJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: lastBody) as? [String: Any])
         let lastInput = try XCTUnwrap(lastJSON["input"] as? [[String: Any]])
         let lastPrompt = try XCTUnwrap(lastInput.first?["text"] as? String)
-        XCTAssertTrue(lastPrompt.contains("矯正體姿"))
+        XCTAssertTrue(lastPrompt.contains("矯正肩膊以下體姿"))
         XCTAssertTrue(lastPrompt.contains("明顯修身"))
         XCTAssertTrue(lastPrompt.contains("保留現有畫幅"))
+        XCTAssertFalse(lastPrompt.contains("頭前傾"))
         XCTAssertFalse(lastPrompt.contains("保持原有身形"))
         XCTAssertFalse(lastPrompt.contains("畫質修復"))
         XCTAssertFalse(lastPrompt.contains("智能擴圖"))
     }
 
     func testUnprotectedLocalOriginIsNotReusedEvenWithMatchingFingerprint() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemBrown)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
-        // 即使磁碟上有與新指紋相同的檔案，若來源並非 .protectedPose（例如同步收件或未分類舊檔），不得直接當成受保護修姿快取重用
         let matchingFP = EnhancementCoordinator.makeFingerprint(originalData: wide, steps: [.pose([.posture])])
-        let unprotectedData = TestFixtures.makeImageData(width: 640, height: 360, color: .white)
+        let unprotectedData = TestFixtures.makeImageData(width: 320, height: 180, color: .white)
         let unprotectedName = try storage.saveProcessed(
             data: unprotectedData, photoID: photoID, fingerprint: matchingFP, fileExtension: "jpg"
         )
@@ -454,7 +471,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
@@ -464,7 +481,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             .needsRequests(remainingSteps: [.pose([.posture])], totalSteps: 1, skippedReasons: [])
         )
 
-        let responseData = try makeSuccessResponseData(color: .green)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -482,7 +499,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testPoseStyleChangeWhileInFlightReplansWithNewStyles() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemPink)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
@@ -490,11 +507,11 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .cyan)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler(delayNanoseconds: 300_000_000) { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -527,40 +544,44 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertEqual(fp2, expectedFP)
     }
 
-    func testLegacyShoulderOnlyCacheIsNotReusedForV2Posture() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemBlue)
+    func testLegacyV2CacheIsNotReusedForV3ProtectedPose() async throws {
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
-        // 模擬舊版只有 p=1（無 ps/pv）嘅快取檔與指紋
         let imageDigest = SHA256.hash(data: wide).map { String(format: "%02x", $0) }.joined()
-        let legacyRaw = "\(imageDigest)|q=1,e=1,p=1|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
+        let legacyRaw = "\(imageDigest)|pipeline=v2|pose:posture|pv=3|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let legacyFP = SHA256.hash(data: Data(legacyRaw.utf8)).map { String(format: "%02x", $0) }.joined()
-        let legacyData = TestFixtures.makeImageData(width: 640, height: 480, color: .gray)
+        let legacyData = TestFixtures.makeImageData(width: 320, height: 240, color: .gray)
         let legacyFile = try storage.saveProcessed(
             data: legacyData,
             photoID: photoID,
             fingerprint: legacyFP,
             fileExtension: "jpg"
         )
-        libraryStore.attachProcessedResult(photoID: photoID, processedFilename: legacyFile, fingerprint: legacyFP)
+        libraryStore.attachProtectedPoseResult(
+            photoID: photoID,
+            processedFilename: legacyFile,
+            fingerprint: legacyFP,
+            signature: ProtectedPoseSignature.make(styles: [.posture], pipelineVersion: 2, promptVersion: 3)
+        )
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .green)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
 
         let outcome = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
         guard case .enhanced(let newFile, let newFP) = outcome else {
-            return XCTFail("Expected .enhanced rather than reusing legacy v1 shoulder-only cache")
+            return XCTFail("Expected .enhanced rather than reusing v2 cache")
         }
         XCTAssertNotEqual(newFP, legacyFP)
         XCTAssertNotEqual(newFile, legacyFile)
@@ -568,23 +589,20 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testLongLivedCoordinatorSwitchesRouteDynamicallyBetweenRequests() async throws {
-        let img1 = TestFixtures.makeImageData(width: 640, height: 360, color: .orange)
-        let img2 = TestFixtures.makeImageData(width: 640, height: 360, color: .blue)
-        let img3 = TestFixtures.makeImageData(width: 640, height: 360, color: .purple)
+        let img1 = TestFixtures.makePortraitSceneData(width: 320, height: 180, backgroundColor: .orange)
+        let img2 = TestFixtures.makePortraitSceneData(width: 320, height: 180, backgroundColor: .blue)
+        let img3 = TestFixtures.makePortraitSceneData(width: 320, height: 180, backgroundColor: .purple)
         let added = try libraryStore.add(imageDataList: [img1, img2, img3])
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
-        let responseData = try makeSuccessResponseData(color: .yellow)
-        MockURLProtocol.setHandler { request, _ in
-            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
-        }
+        makePaintingHandler()
 
         // 1. 預設直連
         _ = try await coordinator.enhance(photoID: added[0].id, approvedRoute: .direct)
@@ -615,13 +633,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testChangedProxyRequiresFreshConsentBeforeCallingClient() async throws {
-        let photo = try libraryStore.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        let photo = try libraryStore.add(imageDataList: [TestFixtures.makePortraitSceneData(width: 64, height: 36)])[0]
         let approved = try GeminiEndpoint.normalizeCustomBase("https://first.invalid")
         try routeStore.saveCustom(approved)
         let spy = UnapprovedClient()
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore, apiKeyStore: keyStore, routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)), client: spy
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson), client: spy
         )
         try routeStore.saveCustom(try GeminiEndpoint.normalizeCustomBase("https://second.invalid"))
         do {
@@ -647,7 +665,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testMismatchedApprovedRouteMakesZeroRequestsAndRequiresConsent() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .red)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
@@ -655,7 +673,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
@@ -667,7 +685,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
         let customRoute = GeminiRoute.custom(customBase)
 
-        // Store 為直連，傳入自訂同意 -> consentRequired 且 0 請求
         do {
             _ = try await coordinator.enhance(photoID: photoID, approvedRoute: customRoute)
             XCTFail("Expected AIError.consentRequired")
@@ -676,7 +693,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
 
-        // Store 改為自訂，傳入直連同意 -> consentRequired 且 0 請求
         try routeStore.saveCustom(customBase)
         do {
             _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
@@ -688,7 +704,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testRouteStoreFailureMakesZeroRequestsAndThrowsRouteUnavailable() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .cyan)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
@@ -696,7 +712,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
@@ -707,7 +723,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
         routeStore.setSimulatedReadError(.corruptedData)
 
-        // 本機檢查（approvedRoute == nil）仍只檢查是否需要同意，不發請求
         do {
             _ = try await coordinator.enhance(photoID: photoID, approvedRoute: nil)
             XCTFail("Expected AIError.consentRequired")
@@ -715,7 +730,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
             XCTAssertEqual(error, .consentRequired)
         }
 
-        // 真正需要送出時讀路線失敗 -> routeUnavailable 且 0 請求
         do {
             _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
             XCTFail("Expected AIError.routeUnavailable")
@@ -727,16 +741,16 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testApprovedRouteChangeWhileInFlightCancelsStaleSignature() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .purple)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
-        let detector = GatedPersonDetector()
+        let detector = GatedPoseSubjectDetector()
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: detector),
+            planner: EnhancementPlanner(subjectDetector: detector),
             client: client
         )
 
@@ -744,7 +758,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let customRoute = GeminiRoute.custom(customBase)
         try routeStore.saveCustom(customBase)
 
-        let responseData = try makeSuccessResponseData(color: .magenta)
+        let responseData = try makeSuccessResponseData(for: wide)
         MockURLProtocol.setHandler { request, _ in
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
         }
@@ -780,7 +794,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testFailedEnhancementMakesSingleRequestWithoutCrossHostFallback() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .gray)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let added = try libraryStore.add(imageDataList: [wide])
         let photoID = added[0].id
 
@@ -788,7 +802,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: StubPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: client
         )
 
@@ -811,8 +825,8 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testPreflightReportsSkippedNeedsRequestsAndCachedWithoutNetworkCalls() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemTeal)
-        let fourByThree = TestFixtures.makeImageData(width: 400, height: 300, color: .systemGreen)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
+        let fourByThree = TestFixtures.makePortraitSceneData(width: 240, height: 180)
         let photos = try libraryStore.add(imageDataList: [wide, fourByThree, wide])
         let photoID = photos[0].id
         let fourByThreeID = photos[1].id
@@ -820,23 +834,22 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
         libraryStore.setOption(photo: disabledID, option: .pose, value: false)
 
-        let poseOutput = TestFixtures.makeImageData(width: 640, height: 360, color: .blue, format: .jpeg)
-        let recordingClient = RecordingImageEnhancingClient { index, _ in
+        let recordingClient = RecordingImageEnhancingClient { index, call in
             if index == 0 {
                 throw AIError.rateLimited
             }
-            return EnhancedImageResult(imageData: poseOutput, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
 
+        let detector = ControllablePoseSubjectDetector.singlePerson
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: detector),
             client: recordingClient
         )
 
-        // 1. 4:3 相片不再略過，只餘 1 步自然修姿
         let fourByThreePreflight = try await coordinator.preflight(photoID: fourByThreeID)
         XCTAssertEqual(
             fourByThreePreflight,
@@ -848,19 +861,16 @@ final class EnhancementCoordinatorTests: XCTestCase {
         )
         XCTAssertEqual(fourByThreePreflight.requestCount, 1)
 
-        // 2. pose 關閉 -> 全部略過
         let disabledPreflight = try await coordinator.preflight(photoID: disabledID)
         XCTAssertEqual(disabledPreflight, .skipped(reasons: [.allOptionsDisabled]))
         XCTAssertEqual(disabledPreflight.requestCount, 0)
 
-        // 3. 關閉總開關 -> 全部略過
         libraryStore.setMaster(false)
         let masterOffPreflight = try await coordinator.preflight(photoID: photoID)
         XCTAssertEqual(masterOffPreflight, .skipped(reasons: [.masterDisabled]))
         XCTAssertEqual(masterOffPreflight.requestCount, 0)
         libraryStore.setMaster(true)
 
-        // 4. 完整單步預檢（無網絡請求）
         let initialPreflight = try await coordinator.preflight(photoID: photoID)
         XCTAssertEqual(
             initialPreflight,
@@ -874,7 +884,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let initialCallCount = await recordingClient.calls.count
         XCTAssertEqual(initialCallCount, 0)
 
-        // 5. 限流失敗後切換路線，用舊路線同意會被拒；切回並完成後，preflight 回傳 cached
+        // preflight 已暫存 (photoID, 原相摘要) 分析結果，retry 時不會重複跑原相偵測
         do {
             _ = try await coordinator.enhance(photoID: photoID, approvedRoute: .direct)
             XCTFail("Expected rateLimited")
@@ -904,7 +914,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testObservableProgressAndLastFailureAcrossRetryAndRecovery() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemOrange)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let photo = try libraryStore.add(imageDataList: [wide])[0]
 
         @MainActor final class Recorder: Sendable {
@@ -913,22 +923,21 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         let recorder = Recorder()
 
-        let poseOutput = TestFixtures.makeImageData(width: 640, height: 360, color: .blue, format: .jpeg)
-        let recordingClient = RecordingImageEnhancingClient { index, _ in
+        let recordingClient = RecordingImageEnhancingClient { index, call in
             await MainActor.run {
                 recorder.observedProgress.append(recorder.coordinator?.currentProgress)
             }
             if index == 0 {
                 throw AIError.server(status: 503, message: "busy")
             }
-            return EnhancedImageResult(imageData: poseOutput, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: recordingClient
         )
         recorder.coordinator = coordinator
@@ -936,7 +945,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.currentProgress)
         XCTAssertNil(coordinator.lastFailure)
 
-        // 1. 首次執行失敗
         do {
             _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
             XCTFail("Expected step failure")
@@ -959,7 +967,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertEqual(failure.error, .server(status: 503, message: "busy"))
         XCTAssertEqual(coordinator.lastFailure(for: photo.id), failure)
 
-        // 2. 重試成功後清除進度與最近失敗
         _ = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
 
         XCTAssertNil(coordinator.currentProgress)
@@ -975,23 +982,22 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testMidFlightSettingsMutationStopsSavingWithSettingsChanged() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemBrown)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let photo = try libraryStore.add(imageDataList: [wide])[0]
 
-        let step1Output = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .png)
         let localStore = libraryStore!
-        let recordingClient = RecordingImageEnhancingClient { _, _ in
+        let recordingClient = RecordingImageEnhancingClient { _, call in
             await MainActor.run {
                 localStore.setOption(photo: photo.id, option: .pose, value: false)
             }
-            return EnhancedImageResult(imageData: step1Output, mimeType: "image/png")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: recordingClient
         )
 
@@ -1012,13 +1018,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testEditorPreviewMarksLegacyMergedEditStaleAndCoordinatorReusesProtectedPose() async throws {
-        let wide = TestFixtures.makeImageData(width: 640, height: 360, color: .systemTeal)
+        let wide = TestFixtures.makePortraitSceneData(width: 320, height: 180)
         let photo = try libraryStore.add(imageDataList: [wide])[0]
 
         let imageDigest = EnhancementCoordinator.sha256Hex(for: wide)
         let legacyMergedRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let legacyMergedFP = EnhancementCoordinator.sha256Hex(for: Data(legacyMergedRaw.utf8))
-        let legacyData = TestFixtures.makeImageData(width: 640, height: 480, color: .gray)
+        let legacyData = TestFixtures.makeImageData(width: 320, height: 240, color: .gray)
         let legacyFile = try storage.saveProcessed(
             data: legacyData, photoID: photo.id, fingerprint: legacyMergedFP, fileExtension: "jpg"
         )
@@ -1043,9 +1049,9 @@ final class EnhancementCoordinatorTests: XCTestCase {
             steps: [.pose([.posture])]
         )
         let sig = ProtectedPoseSignature.make(styles: [.posture])
-        let newData = TestFixtures.makeImageData(width: 640, height: 360, color: .green)
+        let newData = try PosePaintingImageClient.paintResponse(for: wide).imageData
         let newFile = try storage.saveProcessed(
-            data: newData, photoID: photo.id, fingerprint: poseFP, fileExtension: "jpg"
+            data: newData, photoID: photo.id, fingerprint: poseFP, fileExtension: "png"
         )
         libraryStore.attachProtectedPoseResult(
             photoID: photo.id,
@@ -1061,7 +1067,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: RecordingImageEnhancingClient()
         )
         let cachedOutcome = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
@@ -1075,7 +1081,7 @@ final class EnhancementCoordinatorTests: XCTestCase {
             UIColor.systemGreen,
             UIColor.systemOrange,
             UIColor.systemPurple
-        ].map { TestFixtures.makeImageData(width: 640, height: 360, color: $0) }
+        ].map { TestFixtures.makePortraitSceneData(width: 320, height: 180, backgroundColor: $0) }
         let photos = try libraryStore.add(imageDataList: images)
 
         actor Mode {
@@ -1083,19 +1089,18 @@ final class EnhancementCoordinatorTests: XCTestCase {
             func setShouldFail(_ value: Bool) { shouldFail = value }
         }
         let mode = Mode()
-        let poseOutput = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .jpeg)
-        let recordingClient = RecordingImageEnhancingClient { _, _ in
+        let recordingClient = RecordingImageEnhancingClient { _, call in
             if await mode.shouldFail {
                 throw AIError.offline
             }
-            return EnhancedImageResult(imageData: poseOutput, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: recordingClient
         )
 
@@ -1131,24 +1136,23 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
     func testDeletedPhotoThrowsNotFoundOnPreflightAndSettingsChangedMidFlight() async throws {
         let images = [UIColor.systemRed, UIColor.systemBlue].map {
-            TestFixtures.makeImageData(width: 640, height: 360, color: $0)
+            TestFixtures.makePortraitSceneData(width: 320, height: 180, backgroundColor: $0)
         }
         let photos = try libraryStore.add(imageDataList: images)
         let photoA = photos[0]
         let photoB = photos[1]
 
         let gate = StepGate()
-        let poseOutput = TestFixtures.makeImageData(width: 640, height: 360, color: .yellow, format: .jpeg)
-        let recordingClient = RecordingImageEnhancingClient { _, _ in
+        let recordingClient = RecordingImageEnhancingClient { _, call in
             await gate.waitIfArmed()
-            return EnhancedImageResult(imageData: poseOutput, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: recordingClient
         )
 
@@ -1179,14 +1183,13 @@ final class EnhancementCoordinatorTests: XCTestCase {
 
     func testDiscardCheckpointAndDiscardAllCheckpointsPreserveFailuresAndInFlightTasks() async throws {
         let images = [UIColor.systemRed, UIColor.systemBlue, UIColor.systemGreen].map {
-            TestFixtures.makeImageData(width: 640, height: 360, color: $0)
+            TestFixtures.makePortraitSceneData(width: 320, height: 180, backgroundColor: $0)
         }
         let photos = try libraryStore.add(imageDataList: images)
         let photo1 = photos[0]
         let photo2 = photos[1]
         let photo3 = photos[2]
 
-        let poseOutput = TestFixtures.makeImageData(width: 640, height: 360, color: .white, format: .jpeg)
         let gate = StepGate()
         actor Mode {
             var shouldSucceed = false
@@ -1194,19 +1197,19 @@ final class EnhancementCoordinatorTests: XCTestCase {
         }
         let mode = Mode()
 
-        let recordingClient = RecordingImageEnhancingClient { _, _ in
+        let recordingClient = RecordingImageEnhancingClient { _, call in
             if !(await mode.shouldSucceed) {
                 throw AIError.offline
             }
             await gate.waitIfArmed()
-            return EnhancedImageResult(imageData: poseOutput, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
 
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(personDetector: RecordingPersonDetector(containsPerson: true)),
+            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
             client: recordingClient
         )
 
@@ -1224,7 +1227,6 @@ final class EnhancementCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.lastFailure(for: photo2.id)?.error, .offline)
         XCTAssertEqual(coordinator.lastFailure?.photoID, photo2.id)
 
-        // discardAllCheckpoints() 不會取消進行中嘅 task，亦唔會改 lastFailure
         await mode.setShouldSucceed(true)
         await gate.arm()
         let inFlightTask = Task {
@@ -1250,14 +1252,14 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 }
 
-private actor GatedPersonDetector: PersonDetector {
+private actor GatedPoseSubjectDetector: PoseSubjectDetecting {
     private var callIndex = 0
     private var firstCallStarted = false
     private var firstCallReleased = false
     private var startedWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
-    func containsPerson(in imageData: Data) async -> Bool {
+    func detectSubjects(in uprightImage: CGImage) async throws -> PoseSubjectDetection {
         callIndex += 1
         if callIndex == 1 {
             firstCallStarted = true
@@ -1273,7 +1275,7 @@ private actor GatedPersonDetector: PersonDetector {
                 }
             }
         }
-        return true
+        return .defaultSingleSubject
     }
 
     func waitUntilFirstCallStarted() async {

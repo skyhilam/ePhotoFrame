@@ -7,21 +7,20 @@ final class EnhanceSessionTests: XCTestCase {
     private var keys: InMemoryAPIKeyStore!
     private var routes: InMemoryGeminiEndpointStore!
     private var client: RecordingImageEnhancingClient!
-    private var detector: RecordingPersonDetector!
+    private var detector: ControllablePoseSubjectDetector!
     private var enhancer: EnhancementCoordinator!
 
     override func setUp() async throws {
         library = try makeTestLibrary()
         keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
         routes = InMemoryGeminiEndpointStore()
-        detector = RecordingPersonDetector(containsPerson: true)
-        client = RecordingImageEnhancingClient(responses: [
-            EnhancedImageResult(imageData: TestFixtures.makeImageData(width: 64, height: 48, color: .blue),
-                                mimeType: "image/jpeg")
-        ])
+        detector = ControllablePoseSubjectDetector.singlePerson
+        client = RecordingImageEnhancingClient { _, call in
+            try PosePaintingImageClient.paintResponse(for: call.imageData)
+        }
         enhancer = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: keys, routeStore: routes,
-            planner: EnhancementPlanner(personDetector: detector), client: client
+            planner: EnhancementPlanner(subjectDetector: detector), client: client
         )
     }
 
@@ -37,14 +36,16 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testSingleOnlyChecksSelectedOriginalAndFinishesLocallyWithoutCreatingSend() async throws {
-        let selected = TestFixtures.makeImageData(width: 64, height: 36)
-        let photos = try library.add(imageDataList: [TestFixtures.makeImageData(width: 48, height: 48), selected])
+        let other = TestFixtures.makePortraitSceneData(width: 48, height: 48, backgroundColor: .systemBlue)
+        let selected = TestFixtures.makePortraitSceneData(width: 64, height: 36, backgroundColor: .systemOrange)
+        let photos = try library.add(imageDataList: [other, selected])
         let session = makeSession(.single(photos[1].id))
         try await start(session)
 
         XCTAssertEqual(session.phase, .completed)
         XCTAssertEqual(session.photos, [photos[1]])
-        XCTAssertTrue(detector.recordedInputs.allSatisfy { $0 == selected })
+        XCTAssertEqual(detector.recordedImages.map(\.width), [64, 64])
+        XCTAssertEqual(detector.recordedImages.map(\.height), [36, 36])
         XCTAssertEqual(library.photos[0], photos[0])
         let edit = try XCTUnwrap(session.results[photos[1].id]?.edit)
         XCTAssertEqual(edit.id, library.photos[1].id)
@@ -53,7 +54,7 @@ final class EnhanceSessionTests: XCTestCase {
         XCTAssertEqual(try library.storage.loadOriginalData(filename: photos[1].originalFilename), selected)
         let calls = await client.calls
         XCTAssertEqual(calls.count, 1)
-        XCTAssertEqual(calls.first?.imageData, selected)
+        XCTAssertEqual(ImageMetadata.dimensions(of: try XCTUnwrap(calls.first?.imageData)), ImageDimensions(width: 64, height: 36))
         XCTAssertTrue(calls.last?.prompt.contains("自然修姿") == true)
         XCTAssertEqual(PendingSendStore(storage: library.storage).load(), .none)
         let reopened = LibraryStore(storage: library.storage)
@@ -66,8 +67,8 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testBatchCountsOnlyEffectiveStepsAndKeepsPerPhotoSettingsAndSelection() async throws {
-        let wide = TestFixtures.makeImageData(width: 64, height: 36)
-        let standard = TestFixtures.makeImageData(width: 64, height: 48)
+        let wide = TestFixtures.makePortraitSceneData(width: 64, height: 36)
+        let standard = TestFixtures.makePortraitSceneData(width: 64, height: 48)
         let photos = try library.add(imageDataList: [wide, standard, standard])
         library.setPose(photo: photos[0].id, enabled: true, styles: [.posture, .slim])
         library.setPose(photo: photos[1].id, enabled: true, styles: [.slim])
@@ -88,13 +89,13 @@ final class EnhanceSessionTests: XCTestCase {
         let calls = await client.calls
         XCTAssertEqual(calls.count, 2)
         XCTAssertEqual(calls.map(\.expandToFourByThree), [false, false])
-        XCTAssertEqual(calls.last?.imageData, standard)
+        XCTAssertEqual(ImageMetadata.dimensions(of: try XCTUnwrap(calls.last?.imageData)), ImageDimensions(width: 64, height: 48))
         XCTAssertNil(library.photos.last?.processedFilename)
         XCTAssertEqual(session.phase, .completed)
     }
 
     func testNoApplicableStepsExplainsSkipsWithoutKeyRouteOrConsent() async throws {
-        detector.setResult(false)
+        detector.setDetection(PoseSubjectDetection(faces: [], humans: []))
         let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48)])[0]
         try keys.deleteAPIKey()
         routes.setSimulatedReadError(.readFailed)
@@ -112,7 +113,7 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testCacheHitNeedsNeitherKeyNorConsent() async throws {
-        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        let photo = try library.add(imageDataList: [TestFixtures.makePortraitSceneData(width: 64, height: 36)])[0]
         try await start(makeSession())
         try keys.deleteAPIKey()
         routes.setSimulatedReadError(.readFailed)
@@ -125,7 +126,7 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testSavingKeyStillRequiresConsentAndChangedOptionsCannotUpload() async throws {
-        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        let photo = try library.add(imageDataList: [TestFixtures.makePortraitSceneData(width: 64, height: 36)])[0]
         try keys.deleteAPIKey()
         let session = makeSession()
         await session.run()
@@ -144,13 +145,13 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testRouteChangeBetweenPhotosRecountsOnlyOutstandingPhotosAndRequiresConsent() async throws {
-        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let photos = try library.add(imageDataList: [data, data])
         let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
         let store = try XCTUnwrap(routes)
-        await client.setHandler { index, _ in
+        await client.setHandler { index, call in
             if index == 0 { try store.saveCustom(base) }
-            return EnhancedImageResult(imageData: data, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
         let session = makeSession()
         try await start(session)
@@ -172,7 +173,7 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testUnreadableRouteCannotFallBackToDirect() async throws {
-        try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
+        try library.add(imageDataList: [TestFixtures.makePortraitSceneData(width: 64, height: 36)])
         let session = makeSession()
         routes.setSimulatedReadError(.readFailed)
         await session.run()
@@ -187,10 +188,10 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testStopDuringSecondPhotoKeepsFirstAndCancelsRemaining() async throws {
-        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let photos = try library.add(imageDataList: [data, data])
         let session = makeSession()
-        await client.setHandler { [weak session] index, _ in
+        await client.setHandler { [weak session] index, call in
             if index == 1, let session {
                 await MainActor.run {
                     XCTAssertEqual(session.progress?.photoID, photos[1].id)
@@ -199,7 +200,7 @@ final class EnhanceSessionTests: XCTestCase {
                 }
                 try await Task.sleep(for: .seconds(2))
             }
-            return EnhancedImageResult(imageData: data, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
         try await start(session)
         XCTAssertEqual(session.phase, .completed)
@@ -212,12 +213,11 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testManualRetryAfterPoseFailureRunsSinglePoseRequestAndCompletes() async throws {
-        let data = TestFixtures.makeImageData(width: 64, height: 36)
-        let posed = TestFixtures.makeImageData(width: 64, height: 36, color: .blue)
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let photo = try library.add(imageDataList: [data])[0]
-        await client.setHandler { index, _ in
+        await client.setHandler { index, call in
             if index == 0 { throw AIError.offline }
-            return EnhancedImageResult(imageData: posed, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
         let session = makeSession()
         try await start(session)
@@ -235,14 +235,14 @@ final class EnhanceSessionTests: XCTestCase {
         let calls = await client.calls
         XCTAssertEqual(calls.map(\.expandToFourByThree), [false, false])
         guard calls.count == 2 else { return }
-        XCTAssertEqual(calls[1].imageData, data)
+        XCTAssertEqual(ImageMetadata.dimensions(of: calls[1].imageData), ImageDimensions(width: 64, height: 36))
         XCTAssertTrue(calls[1].prompt.contains("自然修姿"))
         XCTAssertNotNil(session.results[photo.id]?.edit)
         XCTAssertEqual(session.phase, .completed)
     }
 
     func testSkippingOnlyFailureCanFinishWithoutEditOrResubmission() async throws {
-        let photo = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])[0]
+        let photo = try library.add(imageDataList: [TestFixtures.makePortraitSceneData(width: 64, height: 36)])[0]
         await client.setHandler { _, _ in throw AIError.server(status: 503, message: "private detail") }
         let session = makeSession()
         try await start(session)
@@ -257,11 +257,11 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testRouteSwitchAfterFailureRequiresFreshConsentWithoutRepeatingCompletedPhotos() async throws {
-        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let photos = try library.add(imageDataList: [data, data])
-        await client.setHandler { index, _ in
+        await client.setHandler { index, call in
             if index == 1 { throw AIError.offline }
-            return EnhancedImageResult(imageData: data, mimeType: "image/jpeg")
+            return try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
         let session = makeSession()
         try await start(session)
@@ -269,7 +269,6 @@ final class EnhanceSessionTests: XCTestCase {
         XCTAssertNotNil(library.photos[0].processedFilename)
         XCTAssertNil(library.photos[1].processedFilename)
 
-        // 切換路線後再按繼續重試：不得沿用舊路線同意，且不會重做已完成的第一張
         let other = try GeminiEndpoint.normalizeCustomBase("https://other.example.invalid")
         try routes.saveCustom(other)
         session.resume(skipping: false)
@@ -285,7 +284,7 @@ final class EnhanceSessionTests: XCTestCase {
     }
 
     func testEnhancingPreservesPendingBytesAndPreviouslySelectedEdit() async throws {
-        let data = TestFixtures.makeImageData(width: 64, height: 36)
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let photos = try library.add(imageDataList: [data, data])
         let old = TestFixtures.makeImageData(width: 64, height: 48, color: .green)
         let oldName = try library.storage.saveProcessed(data: old, photoID: photos[1].id,

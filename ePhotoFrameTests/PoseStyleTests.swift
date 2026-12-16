@@ -146,7 +146,7 @@ final class PoseStyleTests: XCTestCase {
     }
 
     func testPromptBuilderVersionAndSingleNonContradictoryPoseParagraphAcrossCombinations() {
-        XCTAssertEqual(PromptBuilder.version, 3)
+        XCTAssertEqual(PromptBuilder.version, 4)
 
         func poseLine(for styles: Set<PoseStyle>, pose: Bool = true) -> String {
             if !pose || styles.isEmpty {
@@ -155,9 +155,12 @@ final class PoseStyleTests: XCTestCase {
                 return ""
             }
             let prompt = PromptBuilder.buildPrompt(for: .pose(styles))
-            XCTAssertTrue(prompt.contains("原有光線"))
+            XCTAssertTrue(prompt.contains("原有光線") || prompt.contains("光線"))
+            XCTAssertTrue(prompt.contains("構圖"))
+            XCTAssertTrue(prompt.contains("視角"))
             XCTAssertTrue(prompt.contains("保留現有畫幅"))
-            XCTAssertTrue(prompt.contains("前面步驟"))
+            XCTAssertFalse(prompt.contains("前面步驟"))
+            XCTAssertFalse(prompt.contains("頭前傾"))
             XCTAssertFalse(prompt.contains("畫質修復"))
             XCTAssertFalse(prompt.contains("智能擴圖"))
             XCTAssertFalse(prompt.contains("擴圖"))
@@ -170,10 +173,19 @@ final class PoseStyleTests: XCTestCase {
         }
 
         func assertCommonConstraints(_ text: String) {
-            XCTAssertTrue(text.contains("畫面可見部位"))
-            XCTAssertTrue(text.contains("身份"))
+            XCTAssertTrue(text.contains("肩膊以下"))
+            XCTAssertTrue(text.contains("構圖"))
+            XCTAssertTrue(text.contains("視角"))
+            XCTAssertTrue(text.contains("畫幅"))
+            XCTAssertTrue(text.contains("頭"))
+            XCTAssertTrue(text.contains("臉"))
+            XCTAssertTrue(text.contains("頸"))
             XCTAssertTrue(text.contains("五官"))
-            XCTAssertTrue(text.contains("衣物"))
+            XCTAssertTrue(text.contains("髮型"))
+            XCTAssertTrue(text.contains("表情"))
+            XCTAssertTrue(text.contains("人物身份"))
+            XCTAssertTrue(text.contains("背景"))
+            XCTAssertTrue(text.contains("衣著"))
             XCTAssertTrue(text.contains("手指"))
             XCTAssertTrue(text.contains("背景不得扭曲"))
         }
@@ -190,13 +202,13 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertFalse(slimOnly.contains("優化擺姿"))
         XCTAssertFalse(slimOnly.contains("保持原有身形"))
 
-        // 2 單獨選：要求保持原有身形
+        // 2 單獨選：要求保持原有身形，不可包含「頭前傾」
         let postureOnly = poseLine(for: [.posture])
         assertCommonConstraints(postureOnly)
-        XCTAssertTrue(postureOnly.contains("矯正體姿"))
+        XCTAssertTrue(postureOnly.contains("矯正肩膊以下體姿"))
         XCTAssertTrue(postureOnly.contains("寒背"))
         XCTAssertTrue(postureOnly.contains("圓肩"))
-        XCTAssertTrue(postureOnly.contains("頭前傾"))
+        XCTAssertFalse(postureOnly.contains("頭前傾"))
         XCTAssertTrue(postureOnly.contains("站姿"))
         XCTAssertTrue(postureOnly.contains("保持原有身形"))
         XCTAssertFalse(postureOnly.contains("明顯修身"))
@@ -220,7 +232,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertTrue(arrangeOnly.contains("優化擺姿"))
         XCTAssertTrue(arrangeOnly.contains("手腳位置"))
         XCTAssertTrue(arrangeOnly.contains("重心"))
-        XCTAssertTrue(arrangeOnly.contains("拍照角度"))
+        XCTAssertTrue(arrangeOnly.contains("原有視角"))
         XCTAssertTrue(arrangeOnly.contains("場景構圖"))
         XCTAssertTrue(arrangeOnly.contains("動作意圖"))
         XCTAssertFalse(arrangeOnly.contains("保持原有身形"))
@@ -242,7 +254,7 @@ final class PoseStyleTests: XCTestCase {
         // 2 + 1：仍然矯正姿勢，不要求保持原體型
         let postureAndSlim = poseLine(for: [.posture, .slim])
         assertCommonConstraints(postureAndSlim)
-        XCTAssertTrue(postureAndSlim.contains("矯正體姿"))
+        XCTAssertTrue(postureAndSlim.contains("矯正肩膊以下體姿"))
         XCTAssertTrue(postureAndSlim.contains("寒背"))
         XCTAssertTrue(postureAndSlim.contains("自然顯瘦"))
         XCTAssertFalse(postureAndSlim.contains("保持原有身形"))
@@ -251,7 +263,7 @@ final class PoseStyleTests: XCTestCase {
         // 2 + 3：仍然矯正姿勢，不要求保持原體型
         let postureAndSculpt = poseLine(for: [.posture, .sculpt])
         assertCommonConstraints(postureAndSculpt)
-        XCTAssertTrue(postureAndSculpt.contains("矯正體姿"))
+        XCTAssertTrue(postureAndSculpt.contains("矯正肩膊以下體姿"))
         XCTAssertTrue(postureAndSculpt.contains("明顯修身"))
         XCTAssertFalse(postureAndSculpt.contains("保持原有身形"))
         XCTAssertFalse(postureAndSculpt.contains("保持原體型"))
@@ -259,14 +271,14 @@ final class PoseStyleTests: XCTestCase {
         // 2 + 4：未選修身，仍要求保持原有身形並加上擺姿
         let postureAndArrange = poseLine(for: [.posture, .arrange])
         assertCommonConstraints(postureAndArrange)
-        XCTAssertTrue(postureAndArrange.contains("矯正體姿"))
+        XCTAssertTrue(postureAndArrange.contains("矯正肩膊以下體姿"))
         XCTAssertTrue(postureAndArrange.contains("保持原有身形"))
         XCTAssertTrue(postureAndArrange.contains("優化擺姿"))
 
         // 全選 1 + 2 + 3 + 4
         let allFour = poseLine(for: Set(PoseStyle.allCases))
         assertCommonConstraints(allFour)
-        XCTAssertTrue(allFour.contains("矯正體姿"))
+        XCTAssertTrue(allFour.contains("矯正肩膊以下體姿"))
         XCTAssertTrue(allFour.contains("明顯修身"))
         XCTAssertTrue(allFour.contains("疊加過度"))
         XCTAssertTrue(allFour.contains("手臂"))
@@ -339,7 +351,7 @@ final class PoseStyleTests: XCTestCase {
         // 勾選次序無關，且僅反映自然修姿步驟及版本（忽略休眠的 quality/expand）
         let optA = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.slim, .posture])
         let optB = EnhancementOptions(quality: false, expand: true, pose: true, poseStyles: [.posture, .slim])
-        XCTAssertEqual(optA.fingerprintComponent, "steps=pose:posture+slim;pv=3")
+        XCTAssertEqual(optA.fingerprintComponent, "steps=pose:posture+slim;pv=4")
         XCTAssertEqual(optA.fingerprintComponent, optB.fingerprintComponent)
         XCTAssertEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optA),
@@ -367,7 +379,7 @@ final class PoseStyleTests: XCTestCase {
             legacyPoseV1FP
         )
 
-        let legacyPoseV2Raw = "\(imageDigest)|q=1,e=0,p=1;ps=posture;pv=2|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
+        let legacyPoseV2Raw = "\(imageDigest)|pipeline=v2|pose:posture|pv=3|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let legacyPoseV2FP = SHA256.hash(data: Data(legacyPoseV2Raw.utf8)).map { String(format: "%02x", $0) }.joined()
         XCTAssertNotEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: postureOnly),
@@ -378,9 +390,9 @@ final class PoseStyleTests: XCTestCase {
         let poseOffDefault = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         let poseOffHidden = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.slim, .sculpt, .arrange])
         let poseEmpty = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [])
-        XCTAssertEqual(poseOffDefault.fingerprintComponent, "steps=none;pv=3")
-        XCTAssertEqual(poseOffHidden.fingerprintComponent, "steps=none;pv=3")
-        XCTAssertEqual(poseEmpty.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(poseOffDefault.fingerprintComponent, "steps=none;pv=4")
+        XCTAssertEqual(poseOffHidden.fingerprintComponent, "steps=none;pv=4")
+        XCTAssertEqual(poseEmpty.fingerprintComponent, "steps=none;pv=4")
         XCTAssertEqual(poseOffDefault.fingerprintComponent, EnhancementOptions.allOff.fingerprintComponent)
 
         let legacyNonPoseRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
@@ -394,8 +406,8 @@ final class PoseStyleTests: XCTestCase {
     func testPlannerTreatsEmptyPoseStylesAsPoseOffAndSkipsPersonCheck() async {
         let wide = TestFixtures.makeImageData(width: 400, height: 225, color: .green)
         let fourByThree = TestFixtures.makeImageData(width: 400, height: 300, color: .blue)
-        let detector = StubPersonDetector(containsPerson: false)
-        let planner = EnhancementPlanner(personDetector: detector)
+        let detector = ControllablePoseSubjectDetector.noPerson
+        let planner = EnhancementPlanner(subjectDetector: detector)
 
         // 空集（即使 quality=true）：當作全部關閉，不需呼叫人像偵測
         let withDormantQuality = await planner.makePlan(
@@ -407,7 +419,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertFalse(withDormantQuality.effectiveOptions.pose)
         XCTAssertFalse(withDormantQuality.effectiveOptions.quality)
         XCTAssertTrue(withDormantQuality.steps.isEmpty)
-        XCTAssertEqual(withDormantQuality.effectiveOptions.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(withDormantQuality.effectiveOptions.fingerprintComponent, "steps=none;pv=4")
         XCTAssertEqual(withDormantQuality.skippedReasons, [.allOptionsDisabled])
         XCTAssertEqual(detector.callCount, 0)
 
@@ -432,12 +444,12 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertFalse(noPerson.shouldCallAPI)
         XCTAssertFalse(noPerson.effectiveOptions.pose)
         XCTAssertTrue(noPerson.steps.isEmpty)
-        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "steps=none;pv=3")
+        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "steps=none;pv=4")
         XCTAssertEqual(noPerson.skippedReasons, [.noPersonDetected])
         XCTAssertEqual(detector.callCount, 1)
 
         // 4:3 相片加上舊擴圖選項：不再產生 .alreadyFourByThree，只規劃單步 .pose
-        detector.setResult(true)
+        detector.setDetection(.defaultSingleSubject)
         let plan43 = await planner.makePlan(
             for: EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [.posture]),
             masterEnabled: true,
@@ -446,6 +458,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertTrue(plan43.shouldCallAPI)
         XCTAssertEqual(plan43.steps, [.pose([.posture])])
         XCTAssertTrue(plan43.skippedReasons.isEmpty)
+        XCTAssertNotNil(plan43.poseRegions)
     }
 
     func testDefaultProcessedFilenameTruthTableAndProtectedPoseSignature() {
@@ -561,6 +574,29 @@ final class PoseStyleTests: XCTestCase {
             XCTAssertFalse(copy.contains("頭前傾"), "Should not mention 頭前傾: \(copy)")
             XCTAssertFalse(copy.contains("肩頸"), "Should not mention 肩頸: \(copy)")
             XCTAssertTrue(copy.contains("只調整肩膊以下"), "Should specify 只調整肩膊以下: \(copy)")
+        }
+    }
+
+    func testPosePromptExcludesHeadForwardAndRestrictsEditsBelowShoulders() {
+        XCTAssertGreaterThanOrEqual(PromptBuilder.version, 4)
+
+        let combinations: [Set<PoseStyle>] = [
+            [.posture],
+            [.slim],
+            [.sculpt],
+            [.arrange],
+            [.posture, .slim],
+            Set(PoseStyle.allCases)
+        ]
+
+        for styles in combinations {
+            let prompt = PromptBuilder.buildPrompt(for: .pose(styles))
+            XCTAssertFalse(prompt.contains("頭前傾"), "Should not contain 頭前傾: \(prompt)")
+            XCTAssertFalse(prompt.contains("4:3"), "Should not contain 4:3: \(prompt)")
+            XCTAssertTrue(prompt.contains("肩膊以下"), "Should restrict to below shoulders: \(prompt)")
+            for preserved in ["構圖", "視角", "畫幅", "頭", "臉", "頸", "髮型", "表情", "背景", "衣著"] {
+                XCTAssertTrue(prompt.contains(preserved), "Prompt should preserve \(preserved): \(prompt)")
+            }
         }
     }
 }

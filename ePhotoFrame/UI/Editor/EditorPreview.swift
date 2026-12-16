@@ -58,7 +58,7 @@ struct EditorPreview {
                 case .protectedPose:
                     let steps = photo.options.orderedSteps
                     if !steps.isEmpty {
-                        let fingerprint = await EnhancementCoordinator.makeFingerprint(originalData: data, steps: steps)
+                        let fingerprint = EnhancementCoordinator.makeFingerprint(originalData: data, steps: steps)
                         matches = photo.hasMatchingProcessedVersion(for: fingerprint)
                     }
                 case .legacyLocal, .none:

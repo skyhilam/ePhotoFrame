@@ -32,13 +32,13 @@ extension TestFixtures {
 @MainActor
 final class SendIsolationProbe {
     private let client = RecordingImageEnhancingClient()
-    private let detector = StubPersonDetector(containsPerson: false)
+    private let detector = ControllablePoseSubjectDetector.noPerson
     private let coordinator: EnhancementCoordinator
 
     init(library: LibraryStore) {
         coordinator = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: UnexpectedKeyStore(), routeStore: UnexpectedEndpointStore(),
-            planner: EnhancementPlanner(personDetector: detector), client: client
+            planner: EnhancementPlanner(subjectDetector: detector), client: client
         )
     }
 
