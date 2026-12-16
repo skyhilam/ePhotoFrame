@@ -99,38 +99,13 @@ struct EnhancementCard: View {
                     .accessibilityHint("按每張相片的設定批量修圖")
             }
 
-            Group {
-                if wide || typeSize > .large {
-                    VStack(spacing: 0) {
-                        ForEach(EnhancementOptionKind.allCases) { kind in
-                            if kind != .quality { Divider() }
-                            optionRow(kind)
-                        }
-                    }
-                } else {
-                    HStack(spacing: Theme.Space.sm) {
-                        ForEach(EnhancementOptionKind.allCases) { kind in
-                            optionTile(kind)
-                        }
-                    }
-                    .padding(.top, Theme.Space.xs)
-                }
+            if Self.leadsWithStart(wide: wide, typeSize: typeSize) {
+                startButton
+                effectControls(tiles: true)
+            } else {
+                effectControls(tiles: false)
+                startButton
             }
-            .disabled(!enabled)
-            .opacity(enabled ? 1 : 0.55)
-            .saturation(enabled ? 1 : 0)
-
-            poseOptions
-                .disabled(!library.aiSettings.masterEnabled)
-
-            if allPhotos && library.photos.contains(where: \.isCustomized) {
-                Text(enabled
-                    ? "更改批量設定時可保留個別設定。修圖時會按每張相片的設定處理。"
-                    : "批量設定已關閉，個別設定會保留。")
-                    .font(Theme.Typography.detail)
-                    .foregroundStyle(Theme.Text.secondary)
-            }
-            startButton
         }
         .padding(.horizontal, wide ? 28 : Theme.Space.lg)
         .padding(.top, wide ? Theme.Space.lg : Theme.Space.sm)
@@ -150,6 +125,45 @@ struct EnhancementCard: View {
             Button("只改未設定") { apply(change, override: false) }
             Button("全部覆寫", role: .destructive) { apply(change, override: true) }
             Button("取消", role: .cancel) {}
+        }
+    }
+
+    static func leadsWithStart(wide: Bool, typeSize: DynamicTypeSize) -> Bool {
+        !wide && typeSize <= .large
+    }
+
+    @ViewBuilder
+    private func effectControls(tiles: Bool) -> some View {
+        Group {
+            if !tiles {
+                VStack(spacing: 0) {
+                    ForEach(EnhancementOptionKind.allCases) { kind in
+                        if kind != .quality { Divider() }
+                        optionRow(kind)
+                    }
+                }
+            } else {
+                HStack(spacing: Theme.Space.sm) {
+                    ForEach(EnhancementOptionKind.allCases) { kind in
+                        optionTile(kind)
+                    }
+                }
+                .padding(.top, Theme.Space.xs)
+            }
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.55)
+        .saturation(enabled ? 1 : 0)
+
+        poseOptions
+            .disabled(!library.aiSettings.masterEnabled)
+
+        if allPhotos && library.photos.contains(where: \.isCustomized) {
+            Text(enabled
+                ? "更改批量設定時可保留個別設定。修圖時會按每張相片的設定處理。"
+                : "批量設定已關閉，個別設定會保留。")
+                .font(Theme.Typography.detail)
+                .foregroundStyle(Theme.Text.secondary)
         }
     }
 

@@ -17,6 +17,14 @@ final class EditorEditsTests: XCTestCase {
         edits.record()
     }
 
+    func testStartButtonPrecedesEffectsOnlyOnNarrowScreensThroughLargeType() {
+        XCTAssertTrue(EnhancementCard.leadsWithStart(wide: false, typeSize: .large))
+        XCTAssertTrue(EnhancementCard.leadsWithStart(wide: false, typeSize: .medium))
+        XCTAssertFalse(EnhancementCard.leadsWithStart(wide: true, typeSize: .large))
+        XCTAssertFalse(EnhancementCard.leadsWithStart(wide: false, typeSize: .xLarge))
+        XCTAssertFalse(EnhancementCard.leadsWithStart(wide: false, typeSize: .accessibility1))
+    }
+
     func testImportSwitchAndEditStayLocalUntilStartAndConsent() async throws {
         let library = try XCTUnwrap(library)
         let edits = try XCTUnwrap(edits)
@@ -39,8 +47,11 @@ final class EditorEditsTests: XCTestCase {
             send: { XCTFail("傳送不應自動開始") }, resumeTitle: nil, resume: {}
         )
         let host = UIHostingController(rootView: editor.environment(library).environment(edits).environment(coordinator))
-        host.view.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
-        host.view.layoutIfNeeded()
+        for size in [CGSize(width: 390, height: 844), CGSize(width: 375, height: 812), CGSize(width: 320, height: 568)] {
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.view.layoutIfNeeded()
+            XCTAssertNil(opened)
+        }
         let added = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48)])[0]
         library.select(id: added.id)
         host.view.layoutIfNeeded()
