@@ -1,7 +1,7 @@
 import CoreImage
 import SwiftUI
 
-/// Local previews never open a session, read a key or contact a service.
+/// Local previews never open a session, read a key, run person detection, or contact a service.
 struct EditorPreview {
     let photo: Photo
     let original: CGImage?
@@ -39,7 +39,7 @@ struct EditorPreview {
             return storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 2048)
         }
         var matches = false
-        var canRequestEdit = masterEnabled && photo.options.hasAnyEnabled
+        let canRequestEdit = masterEnabled && photo.options.hasAnyEnabled
         var identical = false
         var reasons: [EnhancementSkipReason] = []
         if !masterEnabled {
@@ -49,11 +49,21 @@ struct EditorPreview {
         }
         if processed != nil, let name = photo.processedFilename,
            let data = try? storage.loadOriginalData(filename: photo.originalFilename) {
-            if reasons.isEmpty {
-                let check = await checkEdit(photo, original: data)
-                reasons = check.plan.skippedReasons
-                canRequestEdit = check.plan.shouldCallAPI
-                matches = check.matches
+            if !Task.isCancelled,
+               let defaultName = photo.defaultProcessedFilename(masterEnabled: masterEnabled),
+               defaultName == name {
+                switch photo.processedOrigin {
+                case .received:
+                    matches = true
+                case .protectedPose:
+                    let steps = photo.options.orderedSteps
+                    if !steps.isEmpty {
+                        let fingerprint = EnhancementCoordinator.makeFingerprint(originalData: data, steps: steps)
+                        matches = photo.hasMatchingProcessedVersion(for: fingerprint)
+                    }
+                case .legacyLocal, .none:
+                    matches = false
+                }
             }
             if !Task.isCancelled, let output = try? storage.loadProcessedData(filename: name) {
                 identical = sameImage(data, output)
@@ -64,22 +74,11 @@ struct EditorPreview {
                              canRequestEdit: canRequestEdit)
     }
 
-    private static func checkEdit(_ photo: Photo, original: Data) async -> (plan: EnhancementPlan, matches: Bool) {
-        let plan = await EnhancementPlanner().makePlan(
-            for: photo.options, masterEnabled: true, imageData: original, filename: photo.originalFilename
-        )
-        guard plan.shouldCallAPI, !Task.isCancelled else { return (plan, false) }
-        let fingerprint = await EnhancementCoordinator.makeFingerprint(originalData: original, steps: plan.steps)
-        return (plan, photo.hasMatchingProcessedVersion(for: fingerprint))
-    }
-
     // Use the same eligibility check as the canvas without decoding a large
-    // preview or comparing full-resolution pixels for every thumbnail.
+    // preview, hashing the original image, or running Vision for every thumbnail.
     static func thumbnail(_ photo: Photo, showCurrentEdit: Bool, storage: any PhotoStoring) async -> CGImage? {
-        if showCurrentEdit, photo.options.hasAnyEnabled, let name = photo.processedFilename,
+        if let name = photo.defaultProcessedFilename(masterEnabled: showCurrentEdit),
            storage.processedFileExists(filename: name),
-           let original = try? storage.loadOriginalData(filename: photo.originalFilename),
-           await checkEdit(photo, original: original).matches,
            let edit = storage.thumbnail(for: name, isProcessed: true, maxPixelSize: 320) {
             return edit
         }

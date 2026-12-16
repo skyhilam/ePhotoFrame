@@ -108,7 +108,7 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertNotNil(selection(all: true).disabledReason)
         edits.undo(library)
         edits.undo(library)
-        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
+        edits.changePhotoPose(library.photos[0], styles: [.slim], in: library)
         edits.changeBatch(option: nil, enabled: false, override: false, in: library)
         XCTAssertFalse(library.aiSettings.batchOptions.hasAnyEnabled)
         XCTAssertEqual(selection(all: true).title, "開始修圖 · 其中 1 張")
@@ -120,7 +120,7 @@ final class EditorEditsTests: XCTestCase {
     }
 
     func testPhotoPoseCombinationIsOneUndoAndRedo() {
-        edits.changePhoto(library.photos[0], option: .quality, enabled: false, in: library)
+        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         let before = library.photos
         let count = library.undoCount
         let styles = Set(PoseStyle.allCases)
@@ -139,7 +139,7 @@ final class EditorEditsTests: XCTestCase {
     }
 
     func testBatchPoseSkipsOrOverridesCustomPhotoAndNewPhotosInheritSelection() throws {
-        edits.changePhoto(library.photos[0], option: .expand, enabled: false, in: library)
+        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         edits.changePhotoPose(library.photos[0], styles: [.arrange], in: library)
         let custom = library.photos[0]
         let styles: Set<PoseStyle> = [.slim, .posture, .sculpt]
@@ -156,7 +156,7 @@ final class EditorEditsTests: XCTestCase {
         edits.changeBatchPose(styles: styles, override: true, in: library)
         let after = library.photos
         XCTAssertEqual(library.undoCount, count + 1)
-        XCTAssertEqual(after[0].options, EnhancementOptions(expand: false, poseStyles: styles))
+        XCTAssertEqual(after[0].options, EnhancementOptions(poseStyles: styles))
         XCTAssertTrue(after[0].isCustomized)
         edits.undo(library)
         XCTAssertEqual(library.photos, before)
@@ -235,7 +235,7 @@ final class EditorEditsTests: XCTestCase {
     }
 
     func testBatchMasterPreservesCustomizedPhotoUnlessOverrideConfirmed() {
-        edits.changePhoto(library.photos[0], option: .expand, enabled: false, in: library)
+        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         let before = library.photos
         edits.changeBatch(option: nil, enabled: false, override: false, in: library)
         XCTAssertEqual(library.photos[0], before[0])
@@ -299,18 +299,22 @@ final class EditorEditsTests: XCTestCase {
     }
 
     func testEditorPreviewKeepsOldEditForComparisonButDisplaysOriginalWhenSettingsChange() async throws {
-        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         let photo = library.photos[0]
         let storage = library.storage
         let fingerprint = EnhancementCoordinator.makeFingerprint(
             originalData: try storage.loadOriginalData(filename: photo.originalFilename),
-            effectiveOptions: EnhancementOptions(expand: false, pose: false)
+            effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
         )
         let filename = try storage.saveProcessed(
             data: TestFixtures.makeImageData(width: 80, height: 60),
             photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
         )
-        library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: fingerprint)
+        library.attachProtectedPoseResult(
+            photoID: photo.id,
+            processedFilename: filename,
+            fingerprint: fingerprint,
+            signature: ProtectedPoseSignature.make(styles: [.posture])
+        )
         let current = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
         XCTAssertTrue(current.matchesSettings)
         XCTAssertEqual(current.result, .reusedCached)
@@ -319,7 +323,7 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertEqual(edited?.width, 80)
         let paused = await EditorPreview.thumbnail(library.photos[0], showCurrentEdit: false, storage: storage)
         XCTAssertEqual(paused?.width, 64)
-        edits.changePhoto(library.photos[0], option: .quality, enabled: false, in: library)
+        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         let stale = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
         XCTAssertFalse(stale.matchesSettings)
         XCTAssertEqual(stale.result.title, "舊修圖，未套用")
@@ -342,20 +346,22 @@ final class EditorEditsTests: XCTestCase {
     }
 
     func testHistoryLimitNeverUndoesPartOfTruncatedMasterGesture() {
-        edits.changePhoto(library.photos[0], option: nil, enabled: false, in: library)
+        edits.changeBatch(option: nil, enabled: false, override: false, in: library)
+        // Enabling photo 0 after global pause creates a 2-snapshot gesture (batch/other off + setMaster true).
+        edits.changePhoto(library.photos[0], option: nil, enabled: true, in: library)
         let afterMaster = library.photos
-        // Two of the master's three snapshots survive at the bottom of Core's stack.
-        let singles = LibraryStore.maxUndoHistory - 2
-        toggleQuality(on: 1, times: singles)
+        // One of the master's two snapshots survives at the bottom of Core's stack.
+        let singles = LibraryStore.maxUndoHistory - 1
+        togglePose(on: 1, times: singles)
         XCTAssertEqual(library.undoCount, LibraryStore.maxUndoHistory)
         for _ in 0..<singles { edits.undo(library) }
-        XCTAssertEqual(library.undoCount, 2)
+        XCTAssertEqual(library.undoCount, 1)
         XCTAssertFalse(edits.canUndo(library))
         edits.undo(library)
         XCTAssertEqual(library.photos, afterMaster)
         edits.redo(library)
-        XCTAssertFalse(library.photos[1].options.quality)
-        XCTAssertEqual(library.photos[0].options, .allOff)
+        XCTAssertTrue(library.photos[1].options.pose)
+        XCTAssertEqual(library.photos[0].options, .default)
     }
 
     func testSyncImportAtHistoryLimitDoesNotSplitPreviousMasterChange() {
@@ -364,9 +370,11 @@ final class EditorEditsTests: XCTestCase {
             library: library, player: SlideshowController(clock: MockSlideshowClock()),
             adapter: LoopbackNearbyNetwork().receiverEndpoint, cloud: cloud
         ) { [edits] in edits?.record() }
-        toggleQuality(on: 1, times: LibraryStore.maxUndoHistory - 4)
+        togglePose(on: 1, times: LibraryStore.maxUndoHistory - 4)
+        library.setMaster(false)
+        edits.record()
         let before = library.photos
-        edits.changePhoto(before[0], option: nil, enabled: false, in: library)
+        edits.changePhoto(before[0], option: nil, enabled: true, in: library)
         let afterMaster = library.photos
         XCTAssertEqual(library.undoCount, LibraryStore.maxUndoHistory)
         let incoming = TestFixtures.receivedPhoto(source: .iCloudDrive)
@@ -384,10 +392,160 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertEqual(library.photos.count, 3)
     }
 
-    private func toggleQuality(on index: Int, times: Int) {
+    private func togglePose(on index: Int, times: Int) {
         for _ in 0..<times {
             let photo = library.photos[index]
-            edits.changePhoto(photo, option: .quality, enabled: !photo.options.quality, in: library)
+            edits.changePhoto(photo, option: .pose, enabled: !photo.options.pose, in: library)
         }
+    }
+
+    func testReopeningMasterAndBatchKeepLegacyQualityExpandOnlyPoseDisabled() throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "LegacyEditorEdits")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let storage = PhotoStorage(baseDirectory: dir)
+        let photoID = UUID()
+        let img = TestFixtures.makeImageData(width: 64, height: 48, color: .cyan)
+        let origName = try storage.saveOriginal(data: img, preferredExtension: "jpg", id: photoID)
+
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": false,
+            "batchOptions": {
+              "quality": true,
+              "expand": true,
+              "pose": false,
+              "poseStyles": ["posture"]
+            }
+          },
+          "photos": [
+            {
+              "id": "\(photoID.uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(origName)",
+              "options": {
+                "quality": true,
+                "expand": true,
+                "pose": false,
+                "poseStyles": ["posture"]
+              },
+              "isCustomized": false
+            }
+          ]
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
+        let legacyLibrary = LibraryStore(storage: storage)
+        let legacyEdits = EditorEdits()
+
+        let initialUndo = legacyLibrary.undoCount
+        legacyEdits.changePhoto(legacyLibrary.photos[0], option: .quality, enabled: false, in: legacyLibrary)
+        legacyEdits.changePhoto(legacyLibrary.photos[0], option: .expand, enabled: false, in: legacyLibrary)
+        legacyEdits.changeBatch(option: .quality, enabled: false, override: true, in: legacyLibrary)
+        legacyEdits.changeBatch(option: .expand, enabled: false, override: true, in: legacyLibrary)
+        XCTAssertEqual(legacyLibrary.undoCount, initialUndo)
+        XCTAssertTrue(legacyLibrary.photos[0].options.quality)
+        XCTAssertTrue(legacyLibrary.photos[0].options.expand)
+
+        // 重新打開總開關：不可將舊 q/e-only 的相靜默改為修姿開啟
+        legacyEdits.changeBatch(option: nil, enabled: true, override: false, in: legacyLibrary)
+        XCTAssertTrue(legacyLibrary.aiSettings.masterEnabled)
+        XCTAssertFalse(legacyLibrary.photos[0].options.pose)
+        XCTAssertTrue(legacyLibrary.photos[0].options.quality)
+        XCTAssertTrue(legacyLibrary.photos[0].options.expand)
+
+        // 總開關關後再開亦維持 pose=false，且可單步復原/重做
+        legacyEdits.changeBatch(option: nil, enabled: false, override: false, in: legacyLibrary)
+        XCTAssertFalse(legacyLibrary.aiSettings.masterEnabled)
+        legacyEdits.changeBatch(option: nil, enabled: true, override: false, in: legacyLibrary)
+        XCTAssertTrue(legacyLibrary.aiSettings.masterEnabled)
+        XCTAssertFalse(legacyLibrary.photos[0].options.pose)
+
+        legacyEdits.undo(legacyLibrary)
+        XCTAssertFalse(legacyLibrary.aiSettings.masterEnabled)
+        XCTAssertFalse(legacyLibrary.photos[0].options.pose)
+        legacyEdits.redo(legacyLibrary)
+        XCTAssertTrue(legacyLibrary.aiSettings.masterEnabled)
+        XCTAssertFalse(legacyLibrary.photos[0].options.pose)
+    }
+
+    func testEditorPreviewRespectsProcessedOriginWithoutPersonDetection() async throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "PreviewOrigins")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let storage = PhotoStorage(baseDirectory: dir)
+
+        let origData = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let editedData = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+
+        let idLegacy = UUID()
+        let idNilOrigin = UUID()
+        let idReceived = UUID()
+        let orig0 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idLegacy)
+        let orig1 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idNilOrigin)
+        let orig2 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idReceived)
+
+        let currentPoseFP = EnhancementCoordinator.makeFingerprint(
+            originalData: origData,
+            steps: [.pose([.posture])]
+        )
+        let proc0 = try storage.saveProcessed(data: editedData, photoID: idLegacy, fingerprint: currentPoseFP, fileExtension: "jpg")
+        let proc1 = try storage.saveProcessed(data: editedData, photoID: idNilOrigin, fingerprint: currentPoseFP, fileExtension: "jpg")
+        let proc2 = try storage.saveProcessed(data: editedData, photoID: idReceived, fingerprint: "sync-sha", fileExtension: "jpg")
+
+        let photoLegacy = Photo(
+            id: idLegacy,
+            originalFilename: orig0,
+            processedFilename: proc0,
+            processedFingerprint: currentPoseFP,
+            processedOrigin: .legacyLocal,
+            options: .default,
+            isCustomized: false
+        )
+        let photoNilOrigin = Photo(
+            id: idNilOrigin,
+            originalFilename: orig1,
+            processedFilename: proc1,
+            processedFingerprint: currentPoseFP,
+            processedOrigin: nil,
+            options: .default,
+            isCustomized: false
+        )
+        let photoReceived = Photo(
+            id: idReceived,
+            originalFilename: orig2,
+            processedFilename: proc2,
+            processedFingerprint: "sync-sha",
+            processedOrigin: .received,
+            options: EnhancementOptions(pose: false, poseStyles: [.posture]),
+            isCustomized: false
+        )
+
+        // 1. 即使指紋欄位相同，.legacyLocal 與 nil 來源絕不可自動採用
+        for stalePhoto in [photoLegacy, photoNilOrigin] {
+            let preview = await EditorPreview.load(stalePhoto, masterEnabled: true, storage: storage)
+            XCTAssertFalse(preview.matchesSettings)
+            XCTAssertEqual(preview.result, .stale)
+            XCTAssertTrue(try XCTUnwrap(preview.display) === preview.original)
+            XCTAssertNotNil(preview.processed)
+            XCTAssertEqual(preview.redo, "要用目前設定重修，請在「相片」按「開始修圖」。")
+            let thumb = await EditorPreview.thumbnail(stalePhoto, showCurrentEdit: true, storage: storage)
+            XCTAssertEqual(thumb?.width, 64)
+        }
+
+        // 2. .received 來源在 masterEnabled 時沿用（即使本機 pose 關閉）；關閉 masterEnabled 則顯示原相
+        let receivedActive = await EditorPreview.load(photoReceived, masterEnabled: true, storage: storage)
+        XCTAssertTrue(receivedActive.matchesSettings)
+        XCTAssertEqual(receivedActive.result, .reusedCached)
+        XCTAssertTrue(try XCTUnwrap(receivedActive.display) === receivedActive.processed)
+        let receivedThumb = await EditorPreview.thumbnail(photoReceived, showCurrentEdit: true, storage: storage)
+        XCTAssertEqual(receivedThumb?.width, 80)
+
+        let receivedPaused = await EditorPreview.load(photoReceived, masterEnabled: false, storage: storage)
+        XCTAssertFalse(receivedPaused.matchesSettings)
+        XCTAssertEqual(receivedPaused.result, .stale)
+        XCTAssertTrue(try XCTUnwrap(receivedPaused.display) === receivedPaused.original)
+        let pausedThumb = await EditorPreview.thumbnail(photoReceived, showCurrentEdit: false, storage: storage)
+        XCTAssertEqual(pausedThumb?.width, 64)
     }
 }

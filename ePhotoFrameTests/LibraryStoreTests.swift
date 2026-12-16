@@ -31,31 +31,31 @@ final class LibraryStoreTests: XCTestCase {
 
         // 個別設定第 2 張相片
         let customizedID = added[1].id
-        store.setOption(photo: customizedID, option: .expand, value: false)
-        XCTAssertEqual(store.photos[1].options.expand, false)
+        store.setOption(photo: customizedID, option: .pose, value: false)
+        XCTAssertEqual(store.photos[1].options.pose, false)
         XCTAssertTrue(store.photos[1].isCustomized)
 
         // 批量套用（未確認覆寫）：應略過第 2 張，更新第 1 及第 3 張
-        let skipped = store.applyToAll(.expand, value: false, overrideCustomized: false)
+        let skipped = store.applyToAll(.pose, value: false, overrideCustomized: false)
         XCTAssertEqual(skipped, 1)
-        XCTAssertEqual(store.photos[0].options.expand, false)
-        XCTAssertEqual(store.photos[1].options.expand, false)
-        XCTAssertEqual(store.photos[2].options.expand, false)
+        XCTAssertEqual(store.photos[0].options.pose, false)
+        XCTAssertEqual(store.photos[1].options.pose, false)
+        XCTAssertEqual(store.photos[2].options.pose, false)
         XCTAssertFalse(store.photos[0].isCustomized)
         XCTAssertTrue(store.photos[1].isCustomized)
-        XCTAssertEqual(store.aiSettings.batchOptions.expand, false)
+        XCTAssertEqual(store.aiSettings.batchOptions.pose, false)
 
         // 批量設回 true（未確認覆寫）：仍應略過第 2 張並保留其個別設定 false
-        let skippedAgain = store.applyToAll(.expand, value: true, overrideCustomized: false)
+        let skippedAgain = store.applyToAll(.pose, value: true, overrideCustomized: false)
         XCTAssertEqual(skippedAgain, 1)
-        XCTAssertEqual(store.photos[0].options.expand, true)
-        XCTAssertEqual(store.photos[1].options.expand, false)
-        XCTAssertEqual(store.photos[2].options.expand, true)
+        XCTAssertEqual(store.photos[0].options.pose, true)
+        XCTAssertEqual(store.photos[1].options.pose, false)
+        XCTAssertEqual(store.photos[2].options.pose, true)
 
         // 確認覆寫：應該連第 2 張都改為 true，回傳略過數為 0
-        let skippedAfterOverride = store.applyToAll(.expand, value: true, overrideCustomized: true)
+        let skippedAfterOverride = store.applyToAll(.pose, value: true, overrideCustomized: true)
         XCTAssertEqual(skippedAfterOverride, 0)
-        XCTAssertEqual(store.photos[1].options.expand, true)
+        XCTAssertEqual(store.photos[1].options.pose, true)
     }
 
     func testMasterSwitchAndNavigation() throws {
@@ -117,7 +117,7 @@ final class LibraryStoreTests: XCTestCase {
 
         // 驗證復原上限 50 步，並把 img3 的快照擠出 undoStack
         for i in 0..<60 {
-            store.setOption(photo: store.photos[0].id, option: .quality, value: i.isMultiple(of: 2))
+            store.setOption(photo: store.photos[0].id, option: .pose, value: i.isMultiple(of: 2))
         }
         XCTAssertEqual(store.undoCount, LibraryStore.maxUndoHistory)
         XCTAssertFalse(FileManager.default.fileExists(atPath: evictedOriginalURL.path))
@@ -240,5 +240,235 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(store.photos.allSatisfy { !$0.options.pose && $0.options.poseStyles == [.sculpt] })
         XCTAssertFalse(store.aiSettings.batchOptions.pose)
         XCTAssertEqual(store.aiSettings.batchOptions.poseStyles, [.sculpt])
+    }
+
+    func testQualityAndExpandOptionsAreNoOpsAndLegacyPoseOffRemainsDisabled() throws {
+        let photoID = UUID()
+        let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemBlue)
+        let origName = try storage.saveOriginal(data: img, preferredExtension: "jpg", id: photoID)
+
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": true,
+            "batchOptions": {
+              "quality": true,
+              "expand": true,
+              "pose": false,
+              "poseStyles": ["posture"]
+            }
+          },
+          "photos": [
+            {
+              "id": "\(photoID.uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(origName)",
+              "options": {
+                "quality": true,
+                "expand": true,
+                "pose": false,
+                "poseStyles": ["posture"]
+              },
+              "isCustomized": false
+            }
+          ]
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
+
+        let legacyStore = LibraryStore(storage: storage)
+        XCTAssertEqual(legacyStore.photos.count, 1)
+        XCTAssertEqual(legacyStore.undoCount, 0)
+
+        legacyStore.setOption(photo: photoID, option: .quality, value: false)
+        legacyStore.setOption(photo: photoID, option: .expand, value: false)
+        XCTAssertEqual(legacyStore.undoCount, 0)
+        XCTAssertFalse(legacyStore.photos[0].isCustomized)
+        XCTAssertTrue(legacyStore.photos[0].options.quality)
+        XCTAssertTrue(legacyStore.photos[0].options.expand)
+        XCTAssertFalse(legacyStore.photos[0].options.pose)
+
+        let skippedQ = legacyStore.applyToAll(.quality, value: false, overrideCustomized: true)
+        let skippedE = legacyStore.applyToAll(.expand, value: false, overrideCustomized: true)
+        XCTAssertEqual(skippedQ, 0)
+        XCTAssertEqual(skippedE, 0)
+        XCTAssertEqual(legacyStore.undoCount, 0)
+        XCTAssertTrue(legacyStore.photos[0].options.quality)
+        XCTAssertTrue(legacyStore.photos[0].options.expand)
+
+        // 新匯入相片沿用 batchOptions（pose=false），且不可靜默把舊相變成 pose=true
+        let img2 = TestFixtures.makeImageData(width: 240, height: 180, color: .systemRed)
+        let added = try legacyStore.add(imageDataList: [img2])
+        XCTAssertFalse(added[0].options.pose)
+        XCTAssertFalse(legacyStore.photos[0].options.pose)
+
+        // 總開關關後再開、undo/redo、重開後仍然 pose=false
+        legacyStore.setMaster(false)
+        legacyStore.setMaster(true)
+        XCTAssertFalse(legacyStore.photos[0].options.pose)
+        legacyStore.undo()
+        legacyStore.redo()
+        XCTAssertFalse(legacyStore.photos[0].options.pose)
+
+        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertFalse(reopened.photos[0].options.pose)
+        XCTAssertTrue(reopened.photos[0].options.quality)
+        XCTAssertTrue(reopened.photos[0].options.expand)
+    }
+
+    func testAttachProcessedResultMarksReceivedAndAttachProtectedPoseMarksProtectedPose() throws {
+        let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemMint)
+        let added = try store.add(imageDataList: [img, img])
+        let proc0 = try storage.saveProcessed(data: img, photoID: added[0].id, fingerprint: "sha-sync", fileExtension: "jpg")
+        let proc1 = try storage.saveProcessed(data: img, photoID: added[1].id, fingerprint: "fp-pose", fileExtension: "png")
+
+        store.attachProcessedResult(photoID: added[0].id, processedFilename: proc0, fingerprint: "sha-sync")
+        XCTAssertEqual(store.photos[0].processedOrigin, .received)
+
+        let sig = ProtectedPoseSignature.make(styles: [.posture])
+        store.attachProtectedPoseResult(
+            photoID: added[1].id,
+            processedFilename: proc1,
+            fingerprint: "fp-pose",
+            signature: sig
+        )
+        XCTAssertEqual(store.photos[1].processedOrigin, .protectedPose(signature: sig))
+    }
+
+    func testLegacyOriginClassificationMarksReceivedAndLegacyLocalAndKeepsMissingNil() async throws {
+        let origData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemBlue)
+        let procReceivedData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemGreen)
+        let procLegacyData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemOrange)
+
+        let idReceived = UUID()
+        let idLegacy = UUID()
+        let idMissing = UUID()
+
+        let orig0 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idReceived)
+        let orig1 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idLegacy)
+        let orig2 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idMissing)
+
+        let receivedSHA = SyncPayload.sha256Hex(for: procReceivedData)
+        let proc0 = try storage.saveProcessed(data: procReceivedData, photoID: idReceived, fingerprint: receivedSHA, fileExtension: "jpg")
+        let proc1 = try storage.saveProcessed(data: procLegacyData, photoID: idLegacy, fingerprint: "old-pipeline-fp", fileExtension: "jpg")
+        let missingName = "\(idMissing.uuidString)-missing.jpg"
+
+        let manifestJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": true,
+            "batchOptions": {
+              "quality": false,
+              "expand": false,
+              "pose": true,
+              "poseStyles": ["posture"]
+            }
+          },
+          "photos": [
+            {
+              "id": "\(idReceived.uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(orig0)",
+              "processedFilename": "\(proc0)",
+              "processedFingerprint": "\(receivedSHA)",
+              "options": { "quality": false, "expand": false, "pose": true, "poseStyles": ["posture"] },
+              "isCustomized": false
+            },
+            {
+              "id": "\(idLegacy.uuidString)",
+              "createdAt": "2026-01-01T00:00:01Z",
+              "originalFilename": "\(orig1)",
+              "processedFilename": "\(proc1)",
+              "processedFingerprint": "old-pipeline-fp",
+              "options": { "quality": true, "expand": true, "pose": true, "poseStyles": ["posture"] },
+              "isCustomized": false
+            },
+            {
+              "id": "\(idMissing.uuidString)",
+              "createdAt": "2026-01-01T00:00:02Z",
+              "originalFilename": "\(orig2)",
+              "processedFilename": "\(missingName)",
+              "processedFingerprint": "missing-fp",
+              "options": { "quality": false, "expand": false, "pose": true, "poseStyles": ["posture"] },
+              "isCustomized": false
+            }
+          ]
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
+
+        let loaded = LibraryStore(storage: storage)
+        // 分類完成前，processedOrigin 仍為 nil，全部當作冇預設修圖
+        XCTAssertNil(loaded.photos[0].processedOrigin)
+        XCTAssertNil(loaded.photos[1].processedOrigin)
+        XCTAssertNil(loaded.photos[2].processedOrigin)
+        XCTAssertNil(loaded.photos[0].defaultProcessedFilename(masterEnabled: true))
+        XCTAssertNil(loaded.photos[1].defaultProcessedFilename(masterEnabled: true))
+        XCTAssertNil(loaded.photos[2].defaultProcessedFilename(masterEnabled: true))
+
+        await loaded.waitForLegacyClassification()
+
+        XCTAssertEqual(loaded.photos[0].processedOrigin, .received)
+        XCTAssertEqual(loaded.photos[1].processedOrigin, .legacyLocal)
+        XCTAssertNil(loaded.photos[2].processedOrigin)
+        XCTAssertEqual(loaded.photos[0].defaultProcessedFilename(masterEnabled: true), proc0)
+        XCTAssertNil(loaded.photos[1].defaultProcessedFilename(masterEnabled: true))
+        XCTAssertNil(loaded.photos[2].defaultProcessedFilename(masterEnabled: true))
+        XCTAssertEqual(loaded.undoCount, 0)
+        XCTAssertTrue(storage.processedFileExists(filename: proc0))
+        XCTAssertTrue(storage.processedFileExists(filename: proc1))
+
+        // 結果已持久化，重開後無需重新分類亦直接保留來源標記
+        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertEqual(reopened.photos[0].processedOrigin, .received)
+        XCTAssertEqual(reopened.photos[1].processedOrigin, .legacyLocal)
+        XCTAssertNil(reopened.photos[2].processedOrigin)
+    }
+
+    func testLegacyClassificationSkipsWriteIfProcessedFilenameChangedBeforeCompletion() async throws {
+        let origData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemBlue)
+        let oldProcData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemGray)
+        let newProcData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemYellow)
+        let photoID = UUID()
+        let orig = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: photoID)
+        let oldProc = try storage.saveProcessed(data: oldProcData, photoID: photoID, fingerprint: "old-fp", fileExtension: "jpg")
+
+        let manifestJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": true,
+            "batchOptions": { "quality": false, "expand": false, "pose": true, "poseStyles": ["posture"] }
+          },
+          "photos": [
+            {
+              "id": "\(photoID.uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(orig)",
+              "processedFilename": "\(oldProc)",
+              "processedFingerprint": "old-fp",
+              "options": { "quality": false, "expand": false, "pose": true, "poseStyles": ["posture"] },
+              "isCustomized": false
+            }
+          ]
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
+
+        let loaded = LibraryStore(storage: storage)
+        let newProc = try storage.saveProcessed(data: newProcData, photoID: photoID, fingerprint: "new-fp", fileExtension: "png")
+        let sig = ProtectedPoseSignature.make(styles: [.posture])
+        loaded.attachProtectedPoseResult(
+            photoID: photoID,
+            processedFilename: newProc,
+            fingerprint: "new-fp",
+            signature: sig
+        )
+
+        await loaded.waitForLegacyClassification()
+        XCTAssertEqual(loaded.photos[0].processedFilename, newProc)
+        XCTAssertEqual(loaded.photos[0].processedOrigin, .protectedPose(signature: sig))
     }
 }

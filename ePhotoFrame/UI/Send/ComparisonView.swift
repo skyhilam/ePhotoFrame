@@ -24,6 +24,10 @@ extension EnhancementSkipReason {
         case .allOptionsDisabled: "未選修圖項目"
         case .alreadyFourByThree: "原相已是 4:3"
         case .noPersonDetected: "未偵測到人物"
+        case .multiplePeople: "相片有多於一位人物，暫不支援"
+        case .faceUnclear: "未能清楚確認臉部位置"
+        case .noEditableBody: "未有足夠可調整的肩膊以下身體範圍"
+        case .detectionUnavailable: "本機人像辨識暫時無法使用"
         }
     }
 }

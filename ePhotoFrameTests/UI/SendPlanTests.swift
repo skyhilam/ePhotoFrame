@@ -10,7 +10,6 @@ final class SendPlanTests: XCTestCase {
     override func setUp() async throws {
         library = try makeTestLibrary()
         try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 36)])
-        library.applyToAll(.pose, value: false)
         probe = SendIsolationProbe(library: library)
     }
 
@@ -21,17 +20,48 @@ final class SendPlanTests: XCTestCase {
     private func makePlan() -> SendPlan { SendPlan(library: library) }
 
     @discardableResult
-    private func saveEdit(at index: Int = 0, legacy: Bool = false) throws -> Photo {
+    private func saveEdit(at index: Int = 0, legacy: Bool = false) async throws -> Photo {
         let photo = library.photos[index]
         let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
         let digest = EnhancementCoordinator.sha256Hex(for: data)
         let merged = "\(digest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let fingerprint = legacy ? EnhancementCoordinator.sha256Hex(for: Data(merged.utf8))
-            : EnhancementCoordinator.makeFingerprint(originalData: data, steps: [.quality, .expand])
+            : EnhancementCoordinator.makeFingerprint(originalData: data, steps: [.pose([.posture])])
         let name = try library.storage.saveProcessed(
             data: data, photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
         )
-        library.attachProcessedResult(photoID: photo.id, processedFilename: name, fingerprint: fingerprint)
+        if legacy {
+            return try await attachLegacyLocalEdit(at: index, processedFilename: name, fingerprint: fingerprint)
+        } else {
+            library.attachProtectedPoseResult(
+                photoID: photo.id,
+                processedFilename: name,
+                fingerprint: fingerprint,
+                signature: ProtectedPoseSignature.make(styles: [.posture])
+            )
+            return library.photos[index]
+        }
+    }
+
+    private func attachLegacyLocalEdit(
+        at index: Int,
+        processedFilename: String,
+        fingerprint: String,
+        origin: ProcessedOrigin? = .legacyLocal
+    ) async throws -> Photo {
+        var photos = library.photos
+        photos[index].processedFilename = processedFilename
+        photos[index].processedFingerprint = fingerprint
+        photos[index].processedOrigin = origin
+        let manifest = LibraryManifest(
+            selectedPhotoID: library.selectedPhotoID,
+            aiSettings: library.aiSettings,
+            photos: photos
+        )
+        try library.storage.save(manifest)
+        await probe?.assertIdle()
+        library = LibraryStore(storage: library.storage)
+        probe = SendIsolationProbe(library: library)
         return library.photos[index]
     }
 
@@ -53,8 +83,8 @@ final class SendPlanTests: XCTestCase {
             TestFixtures.makeImageData(width: 64, height: 36, color: .yellow),
             TestFixtures.makeImageData(width: 48, height: 48)
         ])
-        let current = try saveEdit()
-        let old = try saveEdit(at: 1, legacy: true)
+        let old = try await saveEdit(at: 1, legacy: true)
+        let current = try await saveEdit()
         let plan = makePlan()
         XCTAssertEqual(plan.step, .versions)
         plan.useExistingEdits()
@@ -102,7 +132,7 @@ final class SendPlanTests: XCTestCase {
     }
 
     func testExistingPreviewChecksEffectiveOptionsAndRejectsLateResult() async throws {
-        let photo = try saveEdit()
+        let photo = try await saveEdit()
         let plan = makePlan()
         plan.review()
         plan.selectEdit(true, for: photo.id)
@@ -113,7 +143,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(plan.usesEdit(photo.id))
         plan.chooseDestination()
         XCTAssertNil(plan.outdatedReviewIndex)
-        library.setOption(photo: photo.id, option: .quality, value: false)
+        library.setPose(photo: photo.id, enabled: true, styles: [.slim])
         XCTAssertEqual(plan.outdatedReviewIndex, 0)
         plan.startSending()
         XCTAssertEqual(plan.step, .destination)
@@ -136,7 +166,7 @@ final class SendPlanTests: XCTestCase {
     }
 
     func testQuickChoiceInvalidatedByOtherWindowBeforeAndAfterSelection() async throws {
-        let photo = try saveEdit()
+        let photo = try await saveEdit()
         let plan = makePlan()
         await plan.loadVersions()
         library.setMaster(false)
@@ -159,7 +189,7 @@ final class SendPlanTests: XCTestCase {
     }
 
     func testUnreadableRecordRequiresRestartAndMissingEditCannotBeSelected() async throws {
-        let photo = try saveEdit()
+        let photo = try await saveEdit()
         let store = PendingSendStore(storage: library.storage)
         try Data("damaged".utf8).write(to: store.fileURL)
         let plan = makePlan()
@@ -184,7 +214,7 @@ final class SendPlanTests: XCTestCase {
     }
 
     func testDeliveryLocksVersionAndDestinationGuards() async throws {
-        let edit = try saveEdit()
+        let edit = try await saveEdit()
         let plan = makePlan()
         await plan.loadVersions()
         plan.useExistingEdits()
@@ -406,8 +436,11 @@ final class SendPlanTests: XCTestCase {
         let filename = try library.storage.saveProcessed(
             data: differentEdit, photoID: photo.id, fingerprint: legacyFingerprint, fileExtension: "jpg"
         )
-        library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: legacyFingerprint)
-        let legacyPhoto = library.photos[0]
+        let legacyPhoto = try await attachLegacyLocalEdit(
+            at: 0,
+            processedFilename: filename,
+            fingerprint: legacyFingerprint
+        )
 
         let plan = makePlan()
         await plan.loadVersions()

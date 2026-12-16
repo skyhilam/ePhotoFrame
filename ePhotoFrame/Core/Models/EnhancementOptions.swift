@@ -6,6 +6,9 @@ public enum EnhancementOptionKind: String, CaseIterable, Codable, Sendable, Iden
     case expand
     case pose
 
+    /// 目前對使用者介面開放的可見功能清單（高清修復與智能擴圖已暫時收起）。
+    public static let visibleCases: [EnhancementOptionKind] = [.pose]
+
     public var id: String { rawValue }
 
     /// 香港繁體中文顯示名稱。
@@ -28,7 +31,7 @@ public enum EnhancementOptionKind: String, CaseIterable, Codable, Sendable, Iden
         case .expand:
             return "補齊背景，配合 4:3 相框比例"
         case .pose:
-            return "微調肩頸姿勢，保留自然體態"
+            return "只調整肩膊以下姿勢，保留自然體態"
         }
     }
 
@@ -44,7 +47,7 @@ public enum EnhancementOptionKind: String, CaseIterable, Codable, Sendable, Iden
     }
 }
 
-/// 單步有序 AI 修圖項目（固定執行次序：畫質修復 → 智能擴圖 → 自然修姿）。
+/// 單步有序 AI 修圖項目（目前生產路徑只會產生自然修姿；畫質修復與智能擴圖僅保留作舊資料與測試兼容）。
 public enum EnhancementStep: Equatable, Hashable, Sendable, Identifiable {
     case quality
     case expand
@@ -93,7 +96,7 @@ public enum PoseStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     public var id: String { rawValue }
 
     /// 供介面顯示的組合規則簡短說明。
-    public static let combinationNote = "可自由多選或全關：同時選「自然顯瘦」與「明顯修身」會以較明顯強度修飾腰腹及四肢，不疊加過度；配搭修身時「矯正體姿」仍矯正寒背肩頸；「優化擺姿」獨立運作。"
+    public static let combinationNote = "可自由多選或全關：只調整肩膊以下；同時選「自然顯瘦」與「明顯修身」會以較明顯強度修飾腰腹及四肢，不疊加過度；配搭修身時「矯正體姿」仍矯正寒背與圓肩；「優化擺姿」獨立運作。"
 
     /// 香港繁體中文顯示名稱。
     public var title: String {
@@ -115,7 +118,7 @@ public enum PoseStyle: String, CaseIterable, Codable, Sendable, Identifiable {
         case .slim:
             return "自然挺身、適度收腰腹，修飾手臂及腿部線條。"
         case .posture:
-            return "改善寒背、圓肩、頭前傾及站姿；未選修身時保持原有身形。"
+            return "改善寒背、圓肩及站姿，只調整肩膊以下；未選修身時保持原有身形。"
         case .sculpt:
             return "腰線更俐落、腿部修長、時尚人像比例，仍要自然可信。"
         case .arrange:
@@ -137,7 +140,7 @@ public enum PoseStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
-/// 每張相片或批量的 AI 修圖項目開關，預設全部開啟。
+/// 每張相片或批量的 AI 修圖項目開關；預設只開啟自然修姿（高清與擴圖欄位僅保留作舊資料解碼與寫回兼容）。
 public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
     public var quality: Bool
     public var expand: Bool
@@ -145,8 +148,8 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
     public var poseStyles: Set<PoseStyle>
 
     public static let `default` = EnhancementOptions(
-        quality: true,
-        expand: true,
+        quality: false,
+        expand: false,
         pose: true,
         poseStyles: [.posture]
     )
@@ -158,8 +161,8 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
     )
 
     public init(
-        quality: Bool = true,
-        expand: Bool = true,
+        quality: Bool = false,
+        expand: Bool = false,
         pose: Bool = true,
         poseStyles: Set<PoseStyle> = [.posture]
     ) {
@@ -222,30 +225,13 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
     }
 
     public var hasAnyEnabled: Bool {
-        quality || expand || !activePoseStyles.isEmpty
+        !activePoseStyles.isEmpty
     }
 
-    /// 依固定 UI 次序（畫質修復 → 智能擴圖 → 自然修姿）展開有效的獨立修圖步驟。
+    /// 展開目前有效的修圖步驟；高清與擴圖已停用，因此只會產生 `[.pose(activePoseStyles)]` 或 `[]`。
     public var orderedSteps: [EnhancementStep] {
-        var steps: [EnhancementStep] = []
-        for kind in EnhancementOptionKind.allCases {
-            switch kind {
-            case .quality:
-                if quality {
-                    steps.append(.quality)
-                }
-            case .expand:
-                if expand {
-                    steps.append(.expand)
-                }
-            case .pose:
-                let styles = activePoseStyles
-                if !styles.isEmpty {
-                    steps.append(.pose(styles))
-                }
-            }
-        }
-        return steps
+        let styles = activePoseStyles
+        return styles.isEmpty ? [] : [.pose(styles)]
     }
 
     /// 用作指紋計算的穩定字串表示（包含步驟次序、修姿樣式排序及 Prompt 版本）。

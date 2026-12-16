@@ -1,8 +1,8 @@
 import Foundation
 
-/// 根據單一步驟建立 Gemini prompt；串行管線每步只傳入對應單一功能的指令。
+/// 根據單一步驟建立 Gemini prompt；自然修姿明確限制只調整肩膊以下並完整保留頭面、構圖與視角。
 public enum PromptBuilder {
-    public static let version = 3
+    public static let version = 4
 
     public static func buildPrompt(for step: EnhancementStep) -> String {
         let header: String
@@ -10,7 +10,7 @@ public enum PromptBuilder {
         case .quality, .expand:
             header = "請以自然真實的攝影風格處理這張相片，保持原有光線與人物／景物真實感。"
         case .pose:
-            header = "請以自然真實的攝影風格處理這張相片，保持原有光線與人物／景物真實感，並完整保留現有畫幅比例及前面步驟已處理的畫面成果。"
+            header = "請以自然真實的攝影風格處理這張相片，保持原有構圖、視角、光線與人物／景物真實感，並完整保留現有畫幅比例。"
         }
 
         guard let bullet = stepInstructionLine(for: step) else {
@@ -45,25 +45,25 @@ public enum PromptBuilder {
 
         if hasPosture {
             if hasSlim || hasSculpt {
-                clauses.append("矯正體姿，改善寒背、圓肩、頭前傾及站姿")
+                clauses.append("矯正肩膊以下體姿，改善寒背、圓肩及站姿")
             } else {
-                clauses.append("矯正體姿，改善寒背、圓肩、頭前傾及站姿，並保持原有身形體型")
+                clauses.append("矯正肩膊以下體姿，改善寒背、圓肩及站姿，並保持原有身形體型")
             }
         }
 
         if hasSlim && hasSculpt {
-            clauses.append("以明顯修身強度修飾身形（勿疊加過度），自然挺身並收緊腰腹，同時修飾手臂及腿部線條，令腰線更俐落、腿部更修長，呈現自然可信的時尚人像比例")
+            clauses.append("只調整肩膊以下，以明顯修身強度修飾身形（勿疊加過度），自然挺身並收緊腰腹，同時修飾手臂及腿部線條，令腰線更俐落、腿部更修長，呈現自然可信的時尚人像比例")
         } else if hasSculpt {
-            clauses.append("明顯修身，令腰線更俐落、腿部更修長，呈現時尚人像比例，效果仍要自然可信")
+            clauses.append("只調整肩膊以下，明顯修身，令腰線更俐落、腿部更修長，呈現時尚人像比例，效果仍要自然可信")
         } else if hasSlim {
-            clauses.append("自然顯瘦，自然挺身、適度收緊腰腹，修飾手臂及腿部線條")
+            clauses.append("只調整肩膊以下，自然顯瘦，自然挺身、適度收緊腰腹，修飾手臂及腿部線條")
         }
 
         if hasArrange {
-            clauses.append("優化擺姿，改善手腳位置、重心及拍照角度，同時保留場景構圖和動作意圖")
+            clauses.append("只調整肩膊以下，優化擺姿，改善手腳位置及重心，同時保留場景構圖、原有視角和動作意圖")
         }
 
-        clauses.append("只處理畫面可見部位；保持人物身份、五官及衣物不變，確保手指與肢體結構合理自然，背景不得扭曲")
+        clauses.append("只調整肩膊以下的畫面可見部位；完整保留原有構圖、視角、畫幅、頭、臉、頸、五官、髮型、表情、人物身份、背景及衣著不變，確保手指與肢體結構合理自然，背景不得扭曲")
 
         return clauses.joined(separator: "；") + "。"
     }

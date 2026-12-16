@@ -12,6 +12,7 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     case server(status: Int, message: String)
     case invalidResponse
     case noImage
+    case unsafeResult(reason: String)
     case settingsChanged
     case cancelled
 
@@ -42,6 +43,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "未能解析 Gemini API 回傳資料。"
         case .noImage:
             return "Gemini API 未有回傳處理後相片。"
+        case .unsafeResult(let reason):
+            return "修圖結果未通過頭面與構圖保護檢查（\(reason)）。未有儲存，已送出的請求可能已收費。"
         case .settingsChanged:
             return "相片或修圖設定在處理期間已更改，已停止後續步驟。"
         case .cancelled:
@@ -61,6 +64,8 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "請返回相片頁，核對設定後重新開始修圖。"
         case .rejected(_, let category):
             return category.recoverySuggestion
+        case .unsafeResult:
+            return "已保留原相及原有版本，可保留原相或稍後重試。"
         case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled:
             return "可稍後重試或略過這張。"
         }

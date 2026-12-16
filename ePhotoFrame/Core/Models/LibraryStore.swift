@@ -49,6 +49,7 @@ public final class LibraryStore {
 
     private var undoStack: [LibrarySnapshot] = []
     private var redoStack: [LibrarySnapshot] = []
+    private var legacyClassificationTask: Task<Void, Never>?
 
     public init(storage: any PhotoStoring = PhotoStorage()) {
         self.storage = storage
@@ -64,10 +65,15 @@ public final class LibraryStore {
             self.selectedPhotoID = loadResult.manifest.photos.first?.id
         }
 
-        // 啟動時只於正常載入後清理舊 session 遺留的孤立檔案；損毀復原時保留既有相片檔以便人工檢查。
+        // 啟動時只於正常載入後清理舊 session 遺留的孤立檔案及分類舊版修圖來源；損毀復原時保留既有相片檔以便人工檢查。
         if loadResult.recoveryError == nil {
             cleanupOrphanedStorageFiles()
+            scheduleLegacyProcessedOriginClassification()
         }
+    }
+
+    func waitForLegacyClassification() async {
+        await legacyClassificationTask?.value
     }
 
     public var selectedPhoto: Photo? {
@@ -229,6 +235,7 @@ public final class LibraryStore {
     // MARK: - AI 開關設定
 
     public func setOption(photo id: UUID, option: EnhancementOptionKind, value: Bool) {
+        guard option == .pose else { return }
         guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
 
         var updated = photos[index]
@@ -268,6 +275,7 @@ public final class LibraryStore {
         value: Bool,
         overrideCustomized: Bool = false
     ) -> Int {
+        guard option == .pose else { return 0 }
         var skippedCount = 0
         var updatedPhotos = photos
         var anyPhotoChanged = false
@@ -366,8 +374,23 @@ public final class LibraryStore {
         persistOnly()
     }
 
-    // MARK: - AI 處理版本寫回
+    // MARK: - AI 處理版本與同步接收寫回
 
+    /// 寫入經本機頭面保護管線驗證的自然修姿成果。
+    public func attachProtectedPoseResult(
+        photoID: UUID,
+        processedFilename: String,
+        fingerprint: String,
+        signature: String
+    ) {
+        guard let index = photos.firstIndex(where: { $0.id == photoID }) else { return }
+        photos[index].processedFilename = processedFilename
+        photos[index].processedFingerprint = fingerprint
+        photos[index].processedOrigin = .protectedPose(signature: signature)
+        persistAndCleanup()
+    }
+
+    /// 寫入同步收件的處理版本並標記為 `.received`（僅供 SyncCoordinator 收件呼叫）。
     public func attachProcessedResult(
         photoID: UUID,
         processedFilename: String,
@@ -376,6 +399,7 @@ public final class LibraryStore {
         guard let index = photos.firstIndex(where: { $0.id == photoID }) else { return }
         photos[index].processedFilename = processedFilename
         photos[index].processedFingerprint = fingerprint
+        photos[index].processedOrigin = .received
         persistAndCleanup()
     }
 
@@ -480,5 +504,74 @@ public final class LibraryStore {
             referencedOriginals: refs.originals,
             referencedProcessed: refs.processed
         )
+    }
+
+    // MARK: - 舊資料一次性來源分類
+
+    private struct LegacyClassificationCandidate: Sendable {
+        let photoID: UUID
+        let processedFilename: String
+        let processedFingerprint: String?
+        let fileURL: URL
+    }
+
+    private func scheduleLegacyProcessedOriginClassification() {
+        let candidates: [LegacyClassificationCandidate] = photos.compactMap { photo in
+            guard photo.processedOrigin == nil,
+                  let filename = photo.processedFilename,
+                  !filename.isEmpty else {
+                return nil
+            }
+            return LegacyClassificationCandidate(
+                photoID: photo.id,
+                processedFilename: filename,
+                processedFingerprint: photo.processedFingerprint,
+                fileURL: storage.processedURL(for: filename)
+            )
+        }
+        guard !candidates.isEmpty else { return }
+
+        legacyClassificationTask = Task { [weak self] in
+            let classified: [(photoID: UUID, processedFilename: String, origin: ProcessedOrigin)] =
+                await Task.detached(priority: .utility) {
+                    var results: [(UUID, String, ProcessedOrigin)] = []
+                    for candidate in candidates {
+                        if Task.isCancelled { break }
+                        guard let digest = try? SyncPayloadBuilder.computeSHA256AndByteCount(
+                            forFileAt: candidate.fileURL
+                        ) else {
+                            // 檔案缺失或無法讀取時保持 nil，不作預設標記。
+                            continue
+                        }
+                        let origin: ProcessedOrigin = (digest.sha256 == candidate.processedFingerprint?.lowercased())
+                            ? .received
+                            : .legacyLocal
+                        results.append((candidate.photoID, candidate.processedFilename, origin))
+                    }
+                    return results
+                }.value
+
+            guard !Task.isCancelled, let self else { return }
+            self.applyLegacyProcessedOriginClassification(classified)
+        }
+    }
+
+    private func applyLegacyProcessedOriginClassification(
+        _ classified: [(photoID: UUID, processedFilename: String, origin: ProcessedOrigin)]
+    ) {
+        guard !classified.isEmpty else { return }
+        var didChange = false
+        for entry in classified {
+            guard let index = photos.firstIndex(where: { $0.id == entry.photoID }),
+                  photos[index].processedOrigin == nil,
+                  photos[index].processedFilename == entry.processedFilename else {
+                continue
+            }
+            photos[index].processedOrigin = entry.origin
+            didChange = true
+        }
+        if didChange {
+            persistOnly()
+        }
     }
 }
