@@ -20,14 +20,14 @@ enum PhotoResult: Equatable {
 extension EnhancementSkipReason {
     var explanation: String {
         switch self {
-        case .masterDisabled: "AI 修圖已關閉"
-        case .allOptionsDisabled: "未選修圖項目"
-        case .alreadyFourByThree: "原相已是 4:3"
+        case .masterDisabled: "自然修姿已關閉"
+        case .allOptionsDisabled: "這張相片未開啟修姿"
+        case .alreadyFourByThree: "這項舊設定不適用於修姿"
         case .noPersonDetected: "未偵測到人物"
-        case .multiplePeople: "相片有多於一位人物，暫不支援"
-        case .faceUnclear: "未能清楚確認臉部位置"
-        case .noEditableBody: "未有足夠可調整的肩膊以下身體範圍"
-        case .detectionUnavailable: "本機人像辨識暫時無法使用"
+        case .multiplePeople: "偵測到多人，目前只支援單人相片"
+        case .faceUnclear: "無法確認頭面位置，請選頭面清晰的單人相片"
+        case .noEditableBody: "肩膊以下可調整的範圍不足"
+        case .detectionUnavailable: "本機無法辨識這張相片，請稍後再試"
         }
     }
 }
@@ -136,7 +136,7 @@ struct ComparisonView: View {
                 .opacity(preview.original == nil ? 0.55 : 1)
                 .keyboardShortcut(.rightArrow, modifiers: .command)
             } else {
-                ProgressView("正在核對修圖設定…")
+                ProgressView("正在核對相片版本…")
                     .frame(minHeight: 160)
             }
             if index > 0 {

@@ -5,7 +5,7 @@ struct EditorView: View {
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    static let importNote = "相片只會存到本機，不會自動修圖或傳送。"
+    static let importNote = "匯入只存本機，不會自動修姿或傳送。"
 
     let preview: EditorPreview?
     let enhancing: Bool
@@ -32,9 +32,9 @@ struct EditorView: View {
                             gallery(width: width - sidebar - Theme.Space.xl, wide: true)
                             VStack(spacing: Theme.Space.gutter) {
                                 EnhancementCard(photo: photo, wide: true, enhance: enhance)
-                                roomButton(wide: true)
                                 resumeButton
                                 sendButton
+                                roomButton(wide: true)
                                 privacyNote
                             }
                             .frame(width: sidebar)
@@ -42,14 +42,17 @@ struct EditorView: View {
                         .padding(.top, Theme.Space.xl)
                     } else {
                         VStack(spacing: Theme.Space.md) {
-                            gallery(width: width, wide: false)
+                            // Leave room above the pinned send bar for the full start button.
+                            let reserve = Theme.Space.editorControls + (resumeTitle == nil ? 0 : Theme.Space.resumeRow)
+                            let available = max(3 * Theme.Space.tap, geometry.size.height - reserve)
+                            gallery(width: width, wide: false, maxHeight: inlineActions ? nil : available)
                             EnhancementCard(photo: photo, wide: false, enhance: enhance)
-                            privacyNote
                             if inlineActions {
-                                roomButton(wide: true)
                                 resumeButton
                                 sendButton
+                                roomButton(wide: true)
                             }
+                            privacyNote
                         }
                         .padding(.top, Theme.Space.sm)
                     }
@@ -117,11 +120,11 @@ struct EditorView: View {
         }
     }
 
-    private func gallery(width: CGFloat, wide: Bool) -> some View {
+    private func gallery(width: CGFloat, wide: Bool, maxHeight: CGFloat? = nil) -> some View {
         VStack(spacing: wide ? Theme.Space.gutter : Theme.Space.sm) {
             PhotoCanvas(preview: preview, fullScreen: false, toggleFullScreen: showPhoto)
                 .id(library.selectedPhotoID)
-                .aspectRatio(4 / 3, contentMode: .fit)
+                .frame(height: min(width * 0.75, maxHeight ?? .infinity))
                 .shadow(color: Theme.Elevation.shadow, radius: Theme.Elevation.radius, y: 5)
             ThumbnailStrip(width: width, wide: wide, addPhotos: addPhotos, enhancing: enhancing)
             Text(Self.importNote)
@@ -134,8 +137,8 @@ struct EditorView: View {
 
     private var privacyNote: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Label("AI 修圖：按「開始修圖」並確認後，相片才會上傳至 Gemini 或你確認的代理。", systemImage: "checkmark.shield")
-            Label("傳送：只把相片送到相框。", systemImage: "paperplane")
+            Label("同步、傳送及輪播毋須開啟 AI 或設定 Key。", systemImage: "paperplane")
+            Label("按「開始修姿」並確認後，才會上傳原相至 Gemini 或你確認的代理。每張最多一次請求，可能收費。", systemImage: "lock.shield")
         }
         .font(Theme.Typography.detail)
         .foregroundStyle(Theme.Text.secondary)

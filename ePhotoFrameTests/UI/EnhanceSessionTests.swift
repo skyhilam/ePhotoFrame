@@ -18,6 +18,10 @@ final class EnhanceSessionTests: XCTestCase {
         client = RecordingImageEnhancingClient { _, call in
             try PosePaintingImageClient.paintResponse(for: call.imageData)
         }
+        configureEnhancer()
+    }
+
+    private func configureEnhancer() {
         enhancer = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: keys, routeStore: routes,
             planner: EnhancementPlanner(subjectDetector: detector), client: client
@@ -66,7 +70,82 @@ final class EnhanceSessionTests: XCTestCase {
         )
     }
 
-    func testBatchCountsOnlyEffectiveStepsAndKeepsPerPhotoSettingsAndSelection() async throws {
+    func testFirstPoseAndLegacyRedoCompareImmediatelyWithSavedPhoto() async throws {
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 48)
+        var photos = try library.add(imageDataList: [data, data])
+        let oldName = try library.storage.saveProcessed(
+            data: data, photoID: photos[1].id, fingerprint: "legacy", fileExtension: "png"
+        )
+        photos[1].processedFilename = oldName
+        photos[1].processedFingerprint = "legacy"
+        photos[1].processedOrigin = .legacyLocal
+        try library.storage.save(LibraryManifest(photos: photos))
+        library = LibraryStore(storage: library.storage)
+        configureEnhancer()
+        XCTAssertNil(library.photos[0].processedOrigin)
+        XCTAssertEqual(library.photos[1].processedOrigin, .legacyLocal)
+
+        for photo in library.photos {
+            let session = makeSession(.single(photo.id))
+            try await start(session)
+            XCTAssertEqual(session.phase, .completed)
+            XCTAssertEqual(session.requestCount, 1)
+            let edit = try XCTUnwrap(session.results[photo.id]?.edit)
+            // This is the equality guard used by ComparisonView.Local.
+            XCTAssertTrue(library.photos.contains(edit))
+            XCTAssertEqual(edit.id, photo.id)
+            XCTAssertNotEqual(edit.processedFilename, photo.processedFilename)
+            XCTAssertEqual(edit.processedOrigin, .protectedPose(signature: ProtectedPoseSignature.make(styles: [.posture])))
+            let preview = await EditorPreview.load(edit, masterEnabled: true, storage: library.storage)
+            XCTAssertNotNil(preview.original)
+            XCTAssertNotNil(preview.processed)
+            XCTAssertTrue(preview.matchesSettings)
+            XCTAssertFalse(preview.identical)
+            library.setPose(photo: photo.id, enabled: true, styles: [.slim])
+            XCTAssertFalse(library.photos.contains(edit), "A later settings change must invalidate the comparison")
+        }
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, 2)
+    }
+
+    func testUnsafeResponsePreservesVersionAndRequiresExplicitRetry() async throws {
+        let data = TestFixtures.makePortraitSceneData(width: 64, height: 48)
+        let photo = try library.add(imageDataList: [data])[0]
+        let previous = try library.storage.saveProcessed(
+            data: data, photoID: photo.id, fingerprint: "previous", fileExtension: "png"
+        )
+        library.attachProcessedResult(photoID: photo.id, processedFilename: previous, fingerprint: "previous")
+        let before = library.photos
+        await client.setHandler { index, call in
+            try PosePaintingImageClient.paintResponse(
+                for: call.imageData, overrideSize: index == 0 ? CGSize(width: 32, height: 64) : nil
+            )
+        }
+
+        let session = makeSession()
+        try await start(session)
+        XCTAssertEqual(session.phase, .issue)
+        let issue = try XCTUnwrap(session.issue)
+        guard case .unsafeResult(let detail) = issue.error else { return XCTFail("Expected unsafe result") }
+        XCTAssertEqual(issue.position, "第 1／1 張 · 自然修姿")
+        XCTAssertTrue(issue.reason.contains(detail))
+        XCTAssertTrue(issue.summary.contains("未有儲存，原相及已有版本不變，此請求可能已收費"))
+        XCTAssertTrue(issue.allowsRetry)
+        XCTAssertFalse(issue.needsKey)
+        XCTAssertEqual(library.photos, before)
+        XCTAssertEqual(try library.storage.loadProcessedData(filename: previous), data)
+        await session.run()
+        let initialCalls = await client.calls
+        XCTAssertEqual(initialCalls.count, 1)
+        session.resume(skipping: false)
+        await session.run()
+        let retriedCalls = await client.calls
+        XCTAssertEqual(retriedCalls.count, 2)
+        XCTAssertEqual(session.phase, .completed)
+        XCTAssertEqual(session.results[photo.id]?.edit, library.photos.first)
+    }
+
+    func testBatchCountsOneRequestPerEnabledPhotoAndKeepsPerPhotoSettingsAndSelection() async throws {
         let wide = TestFixtures.makePortraitSceneData(width: 64, height: 36)
         let standard = TestFixtures.makePortraitSceneData(width: 64, height: 48)
         let photos = try library.add(imageDataList: [wide, standard, standard])
@@ -79,6 +158,7 @@ final class EnhanceSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .consent)
         XCTAssertEqual(session.uploads.map(\.id), [photos[0].id, photos[1].id])
         XCTAssertEqual(session.requestCount, 2)
+        XCTAssertEqual(session.uploads.map { $0.plan.requestCount }, [1, 1])
         XCTAssertEqual(session.uploads[0].plan.remainingSteps, [.pose([.posture, .slim])])
         XCTAssertEqual(session.uploads[1].plan.remainingSteps, [.pose([.slim])])
         XCTAssertEqual(session.results[photos[2].id], .skipped([.allOptionsDisabled]))
@@ -222,7 +302,7 @@ final class EnhanceSessionTests: XCTestCase {
         let session = makeSession()
         try await start(session)
         XCTAssertEqual(session.phase, .issue)
-        XCTAssertEqual(session.issue?.position, "第 1／1 張 · 第 1／1 步 · 自然修姿")
+        XCTAssertEqual(session.issue?.position, "第 1／1 張 · 自然修姿")
         XCTAssertNil(library.photos[0].processedFilename)
         await session.run()
         let before = await client.calls

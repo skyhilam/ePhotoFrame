@@ -35,6 +35,8 @@ struct PoseStyleSheet: View {
                     } else if !wasEnabled {
                         Text("套用後將開啟自然修姿。")
                     }
+                    Text("套用只會儲存選項。按「開始修姿」並確認後，每張最多一次請求。")
+                        .font(Theme.Typography.body)
                     Text(PoseStyle.combinationNote)
                         .font(Theme.Typography.detail)
                         .foregroundStyle(Theme.Text.secondary)

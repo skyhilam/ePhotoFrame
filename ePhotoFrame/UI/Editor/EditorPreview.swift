@@ -14,11 +14,10 @@ struct EditorPreview {
 
     static let unchanged = "AI 回圖與原相相同，沒有可見變化"
     var redo: String {
-        if !masterEnabled { return "請在「相片」開啟 AI 修圖，再按「開始修圖」重修。" }
         if !canRequestEdit {
-            return "請在「相片」選擇適用的效果，再按「開始修圖」重修。"
+            return "請在「相片」為這張相片開啟「自然修姿」，再按「開始修姿」。"
         }
-        return "要用目前設定重修，請在「相片」按「開始修圖」。"
+        return "要用目前設定重修，請在「相片」按「開始修姿」。"
     }
     var changeNotice: String? { identical ? Self.unchanged : nil }
 
