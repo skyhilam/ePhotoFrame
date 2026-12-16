@@ -123,48 +123,77 @@ public enum GeminiErrorClassifier {
 
         let jsonObject: Any? = data.isEmpty ? nil : (try? JSONSerialization.jsonObject(with: data, options: []))
 
-        if statusCode == 403,
-           let topDict = jsonObject as? [String: Any],
-           let proxyError = topDict["error"] as? String,
-           proxyError.trimmingCharacters(in: .whitespacesAndNewlines)
-               .caseInsensitiveCompare("forbidden") == .orderedSame {
+        if statusCode == 403, isProxyForbidden(jsonObject: jsonObject) {
             return .proxyForbidden
         }
 
-        if let errorDict = extractErrorDictionary(from: jsonObject) {
-            let reasons = extractReasons(from: errorDict)
-            for reason in reasons {
-                if let category = classify(reason: reason) {
-                    return category
-                }
-            }
-
-            if let message = (errorDict["message"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !message.isEmpty,
-               let category = classify(message: message) {
-                return category
-            }
-
-            if let status = (errorDict["status"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !status.isEmpty,
-               let category = classify(statusOrCode: status) {
-                return category
-            }
-
-            if let stringCode = (errorDict["code"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !stringCode.isEmpty,
-               let category = classify(statusOrCode: stringCode) {
-                return category
-            }
+        if let errorDict = extractErrorDictionary(from: jsonObject),
+           let category = classify(errorDict: errorDict) {
+            return category
         }
 
         return classify(httpStatus: statusCode)
     }
 
-    private static func extractErrorDictionary(from jsonObject: Any?) -> [String: Any]? {
+    /// 僅在 JSON 明確帶有 `error` 結構時分類錯誤（用於 2xx 回應防衛，不誤判模型 metadata 欄位）。
+    static func classifyExplicitErrorPayload(jsonObject: Any) -> GeminiErrorCategory? {
+        if isProxyForbidden(jsonObject: jsonObject) {
+            return .proxyForbidden
+        }
+
+        if let errorDict = extractExplicitErrorDictionary(from: jsonObject) {
+            return classify(errorDict: errorDict) ?? .unknown
+        }
+
+        if let dict = jsonObject as? [String: Any], dict["error"] != nil {
+            return .unknown
+        }
+
+        return nil
+    }
+
+    private static func isProxyForbidden(jsonObject: Any?) -> Bool {
+        guard let topDict = jsonObject as? [String: Any],
+              let proxyError = topDict["error"] as? String else {
+            return false
+        }
+        return proxyError.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare("forbidden") == .orderedSame
+    }
+
+    private static func classify(errorDict: [String: Any]) -> GeminiErrorCategory? {
+        let reasons = extractReasons(from: errorDict)
+        for reason in reasons {
+            if let category = classify(reason: reason) {
+                return category
+            }
+        }
+
+        if let message = (errorDict["message"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !message.isEmpty,
+           let category = classify(message: message) {
+            return category
+        }
+
+        if let status = (errorDict["status"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !status.isEmpty,
+           let category = classify(statusOrCode: status) {
+            return category
+        }
+
+        if let stringCode = (errorDict["code"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !stringCode.isEmpty,
+           let category = classify(statusOrCode: stringCode) {
+            return category
+        }
+
+        return nil
+    }
+
+    private static func extractExplicitErrorDictionary(from jsonObject: Any?) -> [String: Any]? {
         if let array = jsonObject as? [Any] {
             for element in array {
                 if let dict = element as? [String: Any],
@@ -175,12 +204,20 @@ public enum GeminiErrorClassifier {
             return nil
         }
 
-        guard let dict = jsonObject as? [String: Any] else {
+        guard let dict = jsonObject as? [String: Any],
+              let nested = dict["error"] as? [String: Any] else {
             return nil
         }
+        return nested
+    }
 
-        if let nested = dict["error"] as? [String: Any] {
-            return nested
+    private static func extractErrorDictionary(from jsonObject: Any?) -> [String: Any]? {
+        if let explicit = extractExplicitErrorDictionary(from: jsonObject) {
+            return explicit
+        }
+
+        guard let dict = jsonObject as? [String: Any] else {
+            return nil
         }
 
         if dict["error"] == nil,

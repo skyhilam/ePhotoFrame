@@ -185,4 +185,21 @@ final class GeminiErrorClassifierTests: XCTestCase {
         XCTAssertTrue(rejected.localizedDescription.contains("GEM-LOCATION"))
         XCTAssertTrue(rejected.localizedDescription.contains("不支援此所在地"))
     }
+
+    func testExplicitErrorPayloadIgnoresValidModelMetadataWithStatusField() throws {
+        let validModel = try JSONSerialization.jsonObject(
+            with: Data(#"{"name":"models/gemini-nano-banana-3","status":"ACTIVE"}"#.utf8)
+        )
+        XCTAssertNil(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: validModel))
+
+        let embeddedError = try JSONSerialization.jsonObject(
+            with: Data(#"{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#.utf8)
+        )
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: embeddedError), .invalidKey)
+
+        let proxyForbidden = try JSONSerialization.jsonObject(
+            with: Data(#"{"error":"Forbidden"}"#.utf8)
+        )
+        XCTAssertEqual(GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: proxyForbidden), .proxyForbidden)
+    }
 }

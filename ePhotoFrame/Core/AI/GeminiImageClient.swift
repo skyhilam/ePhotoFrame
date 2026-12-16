@@ -34,14 +34,28 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
     public static let apiRevision = "2026-05-20"
     public static let outputMimeType = "image/jpeg"
 
-    private let session: URLSession
+    internal let session: URLSession
     public let endpointURL: URL
     public let modelCheckURL: URL
     public let bundleIdentifier: String?
-    private let redirectBlocker = RedirectBlockingDelegate()
+
+    public static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        return configuration
+    }
+
+    public static let defaultSession = URLSession(
+        configuration: makeDefaultSessionConfiguration(),
+        delegate: RedirectBlockingDelegate(),
+        delegateQueue: nil
+    )
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession = GeminiImageClient.defaultSession,
         endpointURL: URL = GeminiImageClient.endpointURL,
         modelCheckURL: URL? = nil,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier
@@ -97,7 +111,7 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data)
     }
 
-    /// 僅發送唯讀 GET 查詢模型資料（無相片、無 prompt、不建立 interaction），成功僅表示可讀取模型資料。
+    /// 僅發送唯讀 GET 查詢模型資料（無相片、無 prompt、不建立 interaction），並驗證模型 metadata。
     public func checkModelAccess(apiKey: String) async throws {
         let trimmedKey = try validateAPIKey(apiKey)
         try checkCancelled()
@@ -106,6 +120,7 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         let (data, httpResponse) = try await performRequest(request)
 
         if (200...299).contains(httpResponse.statusCode) {
+            try Self.validateModelMetadataResponse(data, statusCode: httpResponse.statusCode)
             return
         }
         throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data)
@@ -120,7 +135,11 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
     }
 
     private func makeBaseRequest(url: URL, method: String, apiKey: String) -> URLRequest {
-        var request = URLRequest(url: url)
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 60
+        )
         request.httpMethod = method
         request.httpShouldHandleCookies = false
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
@@ -131,23 +150,23 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
     }
 
     private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request, delegate: redirectBlocker)
-        } catch is CancellationError {
-            throw AIError.cancelled
-        } catch let urlError as URLError {
-            throw mapURLError(urlError)
-        } catch {
-            throw AIError.offline
+        try checkCancelled()
+        let coordinator = RequestTaskCoordinator()
+        let (data, httpResponse): (Data, HTTPURLResponse) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                let delegate = RequestTaskDelegate { result in
+                    coordinator.finish()
+                    continuation.resume(with: result)
+                }
+                task.delegate = delegate
+                coordinator.start(task: task, delegate: delegate)
+            }
+        } onCancel: {
+            coordinator.cancel()
         }
 
         try checkCancelled()
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw AIError.invalidResponse
-        }
         return (data, httpResponse)
     }
 
@@ -157,7 +176,7 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         }
     }
 
-    private func mapURLError(_ error: URLError) -> AIError {
+    private static func mapURLError(_ error: URLError) -> AIError {
         switch error.code {
         case .cancelled:
             return .cancelled
@@ -173,6 +192,16 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         default:
             return .offline
         }
+    }
+
+    fileprivate static func mapTransportError(_ error: any Error) -> AIError {
+        if error is CancellationError {
+            return .cancelled
+        }
+        if let urlError = error as? URLError {
+            return mapURLError(urlError)
+        }
+        return .offline
     }
 
     private static func mapHTTPFailure(statusCode: Int, data: Data) -> AIError {
@@ -257,10 +286,59 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
 
         throw AIError.noImage
     }
+
+    static func validateModelMetadataResponse(_ data: Data, statusCode: Int) throws {
+        guard !data.isEmpty,
+              let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []) else {
+            throw AIError.invalidResponse
+        }
+
+        if let embeddedCategory = GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: jsonObject) {
+            if embeddedCategory != .unknown {
+                throw AIError.rejected(status: statusCode, category: embeddedCategory)
+            }
+            throw AIError.invalidResponse
+        }
+
+        guard let dict = jsonObject as? [String: Any],
+              let rawName = dict["name"] as? String else {
+            throw AIError.invalidResponse
+        }
+
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseModelId = (dict["baseModelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidModelMetadata(name: name, baseModelId: baseModelId) else {
+            throw AIError.invalidResponse
+        }
+    }
+
+    private static func isValidModelMetadata(name: String, baseModelId: String?) -> Bool {
+        guard isValidModelResourceName(name) else {
+            return false
+        }
+        if name == "models/\(modelName)" || name.hasPrefix("models/\(modelName)-") {
+            return true
+        }
+        return baseModelId == modelName
+    }
+
+    private static func isValidModelResourceName(_ name: String) -> Bool {
+        let prefix = "models/"
+        guard name.hasPrefix(prefix) else {
+            return false
+        }
+        let identifier = name.dropFirst(prefix.count)
+        guard !identifier.isEmpty else {
+            return false
+        }
+        return identifier.allSatisfy { character in
+            character.isASCII && (character.isLetter || character.isNumber || character == "." || character == "_" || character == "-")
+        }
+    }
 }
 
-/// 阻止任何 HTTP 重新導向，避免在重新導向時將 API Key 或相片傳送至第三方主機。
-final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// 阻止 HTTP 重新導向及 URLCache 快取，避免在重新導向或快取中洩漏 API Key 或相片。
+class RedirectBlockingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -269,6 +347,114 @@ final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @uncheck
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        willCacheResponse proposedResponse: CachedURLResponse,
+        completionHandler: @escaping (CachedURLResponse?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+private final class RequestTaskCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: URLSessionDataTask?
+    private var delegate: RequestTaskDelegate?
+
+    func start(task: URLSessionDataTask, delegate: RequestTaskDelegate) {
+        let shouldCancelImmediately = lock.withLock {
+            if cancelled {
+                return true
+            }
+            self.task = task
+            self.delegate = delegate
+            return false
+        }
+
+        if shouldCancelImmediately {
+            task.cancel()
+            delegate.completeWithCancellation()
+        } else {
+            task.resume()
+        }
+    }
+
+    func cancel() {
+        let activeTask = lock.withLock { () -> URLSessionDataTask? in
+            cancelled = true
+            return task
+        }
+        activeTask?.cancel()
+    }
+
+    func finish() {
+        lock.withLock {
+            task = nil
+            delegate = nil
+        }
+    }
+}
+
+private final class RequestTaskDelegate: RedirectBlockingDelegate, @unchecked Sendable {
+    typealias Completion = @Sendable (Result<(Data, HTTPURLResponse), any Error>) -> Void
+
+    private let lock = NSLock()
+    private var response: URLResponse?
+    private var buffer = Data()
+    private var completion: Completion?
+
+    init(completion: @escaping Completion) {
+        self.completion = completion
+        super.init()
+    }
+
+    func completeWithCancellation() {
+        finish(with: .failure(AIError.cancelled))
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.withLock {
+            self.response = response
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.withLock {
+            buffer.append(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            finish(with: .failure(GeminiImageClient.mapTransportError(error)))
+            return
+        }
+
+        let (capturedResponse, capturedData) = lock.withLock { (response, buffer) }
+        guard let httpResponse = capturedResponse as? HTTPURLResponse else {
+            finish(with: .failure(AIError.invalidResponse))
+            return
+        }
+        finish(with: .success((capturedData, httpResponse)))
+    }
+
+    private func finish(with result: Result<(Data, HTTPURLResponse), any Error>) {
+        let handler = lock.withLock { () -> Completion? in
+            let current = completion
+            completion = nil
+            return current
+        }
+        handler?(result)
     }
 }
 

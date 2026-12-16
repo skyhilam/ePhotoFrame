@@ -117,7 +117,13 @@ final class GeminiImageClientTests: XCTestCase {
             ]]
         ])
         MockURLProtocol.setHandler { request, _ in
-            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+            let payload: Data
+            if request.httpMethod == "GET" {
+                payload = Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8)
+            } else {
+                payload = responseData
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
         }
 
         let nilBundleClient = GeminiImageClient(session: session, bundleIdentifier: nil)
@@ -172,6 +178,239 @@ final class GeminiImageClientTests: XCTestCase {
             XCTAssertEqual(error, .missingKey)
         }
         XCTAssertEqual(MockURLProtocol.requests().count, 0)
+    }
+
+    func testCheckModelAccessAcceptsValidMetadataAndRejectsInvalid200PayloadsWithoutLeakingRawBody() async throws {
+        let validPayloads = [
+            #"{"name":"models/gemini-nano-banana-3"}"#,
+            #"{"name":"models/gemini-nano-banana-3","baseModelId":"gemini-nano-banana-3","version":"001","status":"ACTIVE"}"#,
+            #"{"name":"models/gemini-nano-banana-3-001","baseModelId":"gemini-nano-banana-3"}"#
+        ]
+        for valid in validPayloads {
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(valid.utf8))
+            }
+            try await client.checkModelAccess(apiKey: "AIza-VALID-META")
+        }
+
+        let sentinelKey = "AIza-SECRET-200-KEY"
+        let secretDetail = "secret-raw-html-or-json-payload"
+        let invalidPayloads: [(String, AIError?)] = [
+            ("<html><body>Portal \(secretDetail) \(sentinelKey)</body></html>", .invalidResponse),
+            ("", .invalidResponse),
+            (#"{"steps":[{"type":"model_output"}]}"#, .invalidResponse),
+            (#"{}"#, .invalidResponse),
+            (#"{"name":"models/gemini-2.5-flash"}"#, .invalidResponse),
+            (#"{"name":"gemini-nano-banana-3"}"#, .invalidResponse),
+            (#"{"name":"models/gemini-nano-banana-3","error":{"message":"\#(secretDetail) \#(sentinelKey)"}}"#, .invalidResponse),
+            (#"{"error":{"message":"\#(secretDetail) \#(sentinelKey)"}}"#, .invalidResponse),
+            (
+                #"{"error":{"code":400,"message":"API key not valid. \#(secretDetail) \#(sentinelKey)","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#,
+                .rejected(status: 200, category: .invalidKey)
+            )
+        ]
+
+        for (body, expectedError) in invalidPayloads {
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            do {
+                try await client.checkModelAccess(apiKey: sentinelKey)
+                XCTFail("Expected checkModelAccess to reject invalid 200 payload: \(body)")
+            } catch let error as AIError {
+                if let expectedError {
+                    XCTAssertEqual(error, expectedError, "Mismatch for payload: \(body)")
+                }
+                XCTAssertFalse(error.localizedDescription.contains(secretDetail))
+                XCTAssertFalse(error.localizedDescription.contains(sentinelKey))
+                XCTAssertFalse((error.recoverySuggestion ?? "").contains(secretDetail))
+                XCTAssertFalse((error.recoverySuggestion ?? "").contains(sentinelKey))
+                XCTAssertFalse(String(describing: error).contains(secretDetail))
+                XCTAssertFalse(String(describing: error).contains(sentinelKey))
+            } catch {
+                XCTFail("Unexpected error type: \(error)")
+            }
+        }
+    }
+
+    func testDefaultClientSessionIsEphemeralWithoutURLCacheOrCookies() {
+        let defaultClient = GeminiImageClient()
+        XCTAssertTrue(defaultClient.session !== URLSession.shared)
+        XCTAssertNil(defaultClient.session.configuration.urlCache)
+        XCTAssertNil(defaultClient.session.configuration.httpCookieStorage)
+        XCTAssertFalse(defaultClient.session.configuration.httpShouldSetCookies)
+        XCTAssertEqual(defaultClient.session.configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
+    }
+
+    func testRequestsIgnoreAndNeverWriteURLCacheAcrossKeyChanges() async throws {
+        CacheableMockURLProtocol.reset()
+        defer { CacheableMockURLProtocol.reset() }
+
+        let urlCache = URLCache(memoryCapacity: 1_024_000, diskCapacity: 0)
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = urlCache
+        config.requestCachePolicy = .useProtocolCachePolicy
+        config.protocolClasses = [CacheableMockURLProtocol.self]
+        let cachedSession = URLSession(configuration: config)
+        let cachedClient = GeminiImageClient(session: cachedSession)
+
+        let checkRequest = URLRequest(url: GeminiImageClient.modelCheckURL)
+        let cachedResponse = HTTPURLResponse(
+            url: GeminiImageClient.modelCheckURL,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Cache-Control": "public, max-age=3600"]
+        )!
+        urlCache.storeCachedResponse(
+            CachedURLResponse(
+                response: cachedResponse,
+                data: Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8)
+            ),
+            for: checkRequest
+        )
+        XCTAssertNotNil(urlCache.cachedResponse(for: checkRequest))
+
+        // 換用新 Key 時，GET 必須忽略舊快取並命中網絡取得 403 Forbidden
+        CacheableMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 403,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Cache-Control": "public, max-age=3600"]
+            )!
+            return (response, Data(#"{"error":"Forbidden"}"#.utf8))
+        }
+
+        do {
+            try await cachedClient.checkModelAccess(apiKey: "AIza-NEW-KEY")
+            XCTFail("Expected 403 proxyForbidden instead of reusing stale URLCache")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 403, category: .proxyForbidden))
+        }
+
+        // 成功 GET 與 POST（即使伺服器回傳 Cache-Control max-age）都須設忽略快取與停用 cookies；
+        // 且使用預設 session 設定與 RedirectBlockingDelegate 時，不會寫入任何 URLCache。
+        urlCache.removeAllCachedResponses()
+        let outputImage = Data("cache-test-image".utf8)
+        let postJSON = try JSONSerialization.data(withJSONObject: [
+            "steps": [[
+                "type": "model_output",
+                "content": [[
+                    "type": "image",
+                    "mime_type": "image/jpeg",
+                    "data": outputImage.base64EncodedString()
+                ]]
+            ]]
+        ])
+
+        CacheableMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Cache-Control": "public, max-age=3600"]
+            )!
+            if request.httpMethod == "GET" {
+                return (response, Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8))
+            }
+            return (response, postJSON)
+        }
+
+        let noCacheConfig = GeminiImageClient.makeDefaultSessionConfiguration()
+        noCacheConfig.protocolClasses = [CacheableMockURLProtocol.self]
+        let noCacheClient = GeminiImageClient(
+            session: URLSession(
+                configuration: noCacheConfig,
+                delegate: RedirectBlockingDelegate(),
+                delegateQueue: nil
+            )
+        )
+
+        try await noCacheClient.checkModelAccess(apiKey: "AIza-KEY-1")
+        _ = try await noCacheClient.enhanceImage(
+            imageData: Data([1, 2, 3]),
+            mimeType: "image/jpeg",
+            prompt: "p",
+            expandToFourByThree: false,
+            apiKey: "AIza-KEY-1"
+        )
+
+        let recorded = CacheableMockURLProtocol.requests()
+        XCTAssertEqual(recorded.count, 2)
+        for request in recorded {
+            XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertNil(URLCache.shared.cachedResponse(for: request))
+        }
+
+        // 即使某 URLSession 附帶了 URLCache，搭配 RedirectBlockingDelegate 亦不得寫入該 URLCache
+        let delegateProtectedConfig = GeminiImageClient.makeDefaultSessionConfiguration()
+        delegateProtectedConfig.urlCache = urlCache
+        delegateProtectedConfig.protocolClasses = [CacheableMockURLProtocol.self]
+        let delegateProtectedClient = GeminiImageClient(
+            session: URLSession(
+                configuration: delegateProtectedConfig,
+                delegate: RedirectBlockingDelegate(),
+                delegateQueue: nil
+            )
+        )
+
+        CacheableMockURLProtocol.reset()
+        CacheableMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Cache-Control": "public, max-age=3600"]
+            )!
+            if request.httpMethod == "GET" {
+                return (response, Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8))
+            }
+            return (response, postJSON)
+        }
+
+        try await delegateProtectedClient.checkModelAccess(apiKey: "AIza-KEY-2")
+        _ = try await delegateProtectedClient.enhanceImage(
+            imageData: Data([4, 5, 6]),
+            mimeType: "image/jpeg",
+            prompt: "p",
+            expandToFourByThree: false,
+            apiKey: "AIza-KEY-2"
+        )
+
+        for request in CacheableMockURLProtocol.requests() {
+            XCTAssertNil(urlCache.cachedResponse(for: request))
+        }
+        XCTAssertEqual(urlCache.currentMemoryUsage, 0)
+
+        // 即使注入的 URLSession 帶有 URLCache 且未設 session delegate，task delegate 亦必須阻止寫入 URLCache
+        CacheableMockURLProtocol.reset()
+        CacheableMockURLProtocol.setHandler { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Cache-Control": "public, max-age=3600"]
+            )!
+            if request.httpMethod == "GET" {
+                return (response, Data(#"{"name":"models/gemini-nano-banana-3"}"#.utf8))
+            }
+            return (response, postJSON)
+        }
+
+        try await cachedClient.checkModelAccess(apiKey: "AIza-KEY-3")
+        _ = try await cachedClient.enhanceImage(
+            imageData: Data([7, 8, 9]),
+            mimeType: "image/jpeg",
+            prompt: "p",
+            expandToFourByThree: false,
+            apiKey: "AIza-KEY-3"
+        )
+
+        for request in CacheableMockURLProtocol.requests() {
+            XCTAssertNil(urlCache.cachedResponse(for: request))
+        }
+        XCTAssertEqual(urlCache.currentMemoryUsage, 0)
     }
 
     func testResponseParsingMissingImageAndInvalidJSON() async throws {
@@ -476,4 +715,54 @@ final class GeminiImageClientTests: XCTestCase {
             XCTFail("Unexpected error type: \(error)")
         }
     }
+}
+
+private final class CacheableMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: Handler?
+    nonisolated(unsafe) private static var recordedRequests: [URLRequest] = []
+
+    static func reset() {
+        lock.withLock {
+            handler = nil
+            recordedRequests = []
+        }
+    }
+
+    static func setHandler(_ newHandler: @escaping Handler) {
+        lock.withLock {
+            recordedRequests = []
+            handler = newHandler
+        }
+    }
+
+    static func requests() -> [URLRequest] {
+        lock.withLock { recordedRequests }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let activeHandler = Self.lock.withLock {
+            Self.recordedRequests.append(request)
+            return Self.handler
+        }
+        guard let activeHandler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try activeHandler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .allowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

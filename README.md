@@ -62,11 +62,11 @@ xcodebuild test \
 - 使用者須自行於 App 的設定畫面輸入個人 Google Gemini API Key，且該 Key 須已列入既有的 Cloud Run Gemini 代理白名單。
 - App 預設將所有 AI 請求經固定 HTTPS 代理基址 `https://gemini-proxy-7q2xnikoga-uc.a.run.app/v1beta` 原樣轉發至 Google（不重複 `/v1beta`、不自動切換直連、並阻止跨站 HTTP 重新導向以防洩漏相片與金鑰）：
   - 相片修圖：`POST /v1beta/interactions`（附 `x-goog-api-key`、`Api-Revision: 2026-05-20`、`X-Ios-Bundle-Identifier`）。
-  - 設定頁手動檢查連線（唯讀查詢模型資料，不附相片、無 prompt、不生成圖片）：`GET /v1beta/models/gemini-nano-banana-3`（附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`；成功只表示可讀取模型資料，並非保證生成配額或帳單可用）。
+  - 設定頁手動檢查連線（唯讀查詢模型資料，不附相片、無 prompt、不生成圖片）：`GET /v1beta/models/gemini-nano-banana-3`（附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`；僅在回傳有效的 `models/gemini-nano-banana-3` 模型 metadata 且無錯誤欄位時視為成功，且成功只表示可讀取模型資料，並非保證生成配額或帳單可用）。
 - 測試或開發階段若關閉 AI 總開關，可直接保留並傳送原相，無須 API Key。
 
 ### 私隱與安全原則
-- **只存本機 Keychain**：API Key 僅寫入裝置本機 Keychain（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`、`kSecAttrSynchronizable = false`），**永遠不會**寫入 repo、程式碼日誌、錯誤訊息、`UserDefaults`、iCloud、附近裝置同步資料或 CI 環境變數，亦不會放入 URL 查詢參數。
+- **只存本機 Keychain 與停用 HTTP 快取**：API Key 僅寫入裝置本機 Keychain（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`、`kSecAttrSynchronizable = false`），**永遠不會**寫入 repo、程式碼日誌、錯誤訊息、`UserDefaults`、iCloud、附近裝置同步資料或 CI 環境變數，亦不會放入 URL 查詢參數；所有 `GET`／`POST` 預設使用無 `URLCache` 的 ephemeral session 並忽略及禁止寫入 `URLCache`，避免敏感資料落盤或換 Key 後沿用舊快取。
 - **原相保留與獨立處理版**：匯入的相片以原始位元組（bytes）原子寫入 `Application Support/ePhotoFrame/originals/`，AI 修圖結果另存於 `processed/`，絕不覆寫原相。
 - **明確同意先上傳（明示第三方代理）**：啟用 AI 修圖時，設定、檢查與傳送前同意畫面會清楚說明 API Key 與修圖相片會經第三方代理（`gemini-proxy-7q2xnikoga-uc.a.run.app`）轉交 Google Gemini（`store: false`），每次修圖須由使用者明確同意才會發出請求；任何網路錯誤、缺少 Key 或取消操作均可直接改用原相，不自動重新提交。
 - **安全錯誤分類與防洩漏**：`GeminiErrorClassifier` 與 `AIError` 會區分代理白名單拒絕（`403 {"error":"Forbidden"}`）、檔案過大（`413`）、無效 Key／iOS 應用程式限制、所在地不支援、權限或前置條件等類別，僅顯示白名單香港繁中說明與固定 `GEM-*` 代號；未知 400 不猜測原因亦不鼓勵盲目重試，且絕不把伺服器原文、金鑰、相片或 prompt 寫入 UI 或日誌。
