@@ -10,7 +10,19 @@ struct PhotoCanvas: View {
     @State private var split: CGFloat = 0.5
     @State private var showHint = false
 
-    let preview: EditorPreview?
+    private let loaded: EditorPreview?
+    private var preview: EditorPreview? {
+        guard loaded?.photo == library.selectedPhoto,
+              loaded?.masterEnabled == library.aiSettings.masterEnabled else { return nil }
+        return loaded
+    }
+
+    init(preview: EditorPreview?, fullScreen: Bool, toggleFullScreen: @escaping () -> Void) {
+        self.loaded = preview
+        self.fullScreen = fullScreen
+        self.toggleFullScreen = toggleFullScreen
+    }
+
     let fullScreen: Bool
     let toggleFullScreen: () -> Void
 
@@ -21,10 +33,13 @@ struct PhotoCanvas: View {
         library.aiSettings.masterEnabled && library.selectedPhoto?.options.hasAnyEnabled == true
     }
 
-    private var badge: String {
-        if holding { return "原相" }
-        if comparing { return preview?.matchesSettings == true ? "原相 ／ 修圖後" : "原相 ／ 上次修圖" }
-        return preview?.matchesSettings == true ? "AI 預覽" : "原相"
+    @State private var showingStatus = false
+
+    private func badge(_ preview: EditorPreview) -> String {
+        if holding { return "正查看原相" }
+        let version = preview.matchesSettings ? "用修圖" : "用原相"
+        let status = preview.changeNotice ?? preview.result.title
+        return "\(version) · \(status)"
     }
 
     var body: some View {
@@ -34,7 +49,7 @@ struct PhotoCanvas: View {
                 layers(size: size)
                     .frame(width: size.width, height: size.height)
                     .contentShape(Rectangle())
-                    .simultaneousGesture(hold)
+                    .simultaneousGesture(hold, isEnabled: !comparing)
                     .simultaneousGesture(drag(width: size.width))
                     .focusable()
                     .onKeyPress(.leftArrow) { adjust(forward: false); return .handled }
@@ -42,7 +57,7 @@ struct PhotoCanvas: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("第 \(index) 張相片，共 \(total) 張")
                     .accessibilityHint(comparing ? "向上或向下掃以移動分隔線" : "向上或向下掃以切換相片")
-                    .accessibilityValue(comparing ? "原相佔 \(Int(split * 100))%" : "")
+                    .accessibilityValue(comparing ? "分隔線位置 \(Int(split * 100))%" : "")
                     .accessibilityAdjustableAction { direction in
                         adjust(forward: direction == .increment)
                     }
@@ -53,6 +68,7 @@ struct PhotoCanvas: View {
         .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : Theme.Radius.card))
         .animation(Theme.Motion.fade, value: preview?.photo.id)
         .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.selection, value: comparing)
+        .onChange(of: preview?.photo) { _, _ in split = 0.5 }
         .onChange(of: hasPair) { _, available in
             if !available { comparing = false }
         }
@@ -69,7 +85,7 @@ struct PhotoCanvas: View {
 
     private func adjust(forward: Bool) {
         if comparing {
-            split = min(0.95, max(0.05, split + (forward ? 0.1 : -0.1)))
+            split = min(1, max(0, split + (forward ? 0.1 : -0.1)))
         } else if forward {
             library.selectNext()
         } else {
@@ -83,11 +99,7 @@ struct PhotoCanvas: View {
             if let original = preview.original {
                 ZStack {
                     if comparing, let processed = preview.processed, !holding {
-                        photoLayer(processed, size: size)
-                        photoLayer(original, size: size)
-                            .mask(alignment: .leading) { Rectangle().frame(width: size.width * split) }
-                        divider(height: size.height)
-                            .position(x: size.width * split, y: size.height / 2)
+                        PhotoSplit(original: original, processed: processed, split: $split)
                     } else {
                         photoLayer(holding ? original : preview.display ?? original, size: size)
                     }
@@ -95,6 +107,7 @@ struct PhotoCanvas: View {
                         colors: [.black.opacity(0.18), .clear, .clear, .black.opacity(0.36)],
                         startPoint: .top, endPoint: .bottom
                     )
+                    .allowsHitTesting(false)
                 }
             } else {
                 Label("無法讀取原相，請重新加入。", systemImage: "exclamationmark.triangle")
@@ -113,19 +126,6 @@ struct PhotoCanvas: View {
             .background(.black)
     }
 
-    private func divider(height: CGFloat) -> some View {
-        Rectangle()
-            .fill(.white)
-            .frame(width: 2, height: height)
-            .overlay {
-                Image(systemName: "arrow.left.and.right")
-                    .font(.callout.bold())
-                    .frame(width: 40, height: 40)
-                    .photoGlass()
-            }
-            .shadow(color: .black.opacity(0.5), radius: 2)
-    }
-
     private var hold: some Gesture {
         LongPressGesture(minimumDuration: 0.3)
             .sequenced(before: DragGesture(minimumDistance: 0))
@@ -136,11 +136,6 @@ struct PhotoCanvas: View {
 
     private func drag(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                if comparing && !holding && abs(value.translation.width) > abs(value.translation.height) {
-                    split = min(0.95, max(0.05, value.location.x / max(width, 1)))
-                }
-            }
             .onEnded { value in
                 let dx = value.translation.width
                 guard !comparing, !holding, abs(dx) > max(32, width * 0.08),
@@ -149,21 +144,39 @@ struct PhotoCanvas: View {
             }
     }
 
+    private func statusDetail(_ preview: EditorPreview) -> String {
+        var lines = [preview.matchesSettings ? "目前用修圖。" : "目前用原相。"]
+        if let notice = preview.changeNotice { lines.append(notice) }
+        if comparing { lines.append("左邊是原相，右邊是修圖。") }
+        if preview.result == .stale {
+            lines.append("修圖與目前設定不符。請按「傳送」並同意按目前設定重修。")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private func controls(wide: Bool) -> some View {
         VStack {
             HStack(spacing: Theme.Space.sm) {
                 if let preview, preview.original != nil {
-                    HStack(spacing: Theme.Space.xs) {
-                        if (preview.matchesSettings || comparing) && !holding {
-                            Image(systemName: "sparkles").foregroundStyle(Theme.Accent.gold)
-                                .accessibilityHidden(true)
-                        }
-                        Text(badge)
+                    Button {
+                        showingStatus = true
+                    } label: {
+                        Label(badge(preview), systemImage: preview.result.symbol)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(preview.result.tint)
+                            .lineLimit(2)
+                            .padding(.horizontal, Theme.Space.md)
+                            .padding(.vertical, Theme.Space.sm)
+                            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: Theme.Radius.element))
+                            .frame(minHeight: Theme.Space.tap)
                     }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, Theme.Space.md)
-                    .padding(.vertical, Theme.Space.sm)
-                    .photoGlass()
+                    .buttonStyle(.plain)
+                    .accessibilityHint("查看修圖詳情")
+                    .alert(preview.result.title, isPresented: $showingStatus) {
+                        Button("知道了", role: .cancel) {}
+                    } message: {
+                        Text(statusDetail(preview))
+                    }
                 }
                 Spacer()
                 PhotoGlassButton(
@@ -223,5 +236,69 @@ struct PhotoCanvas: View {
             }
         }
         .padding(wide ? Theme.Space.gutter : Theme.Space.sm)
+    }
+}
+
+/// Expansion can change the aspect ratio. Keep both images intact and limit
+/// the draggable seam to the region where both fitted images have pixels.
+struct PhotoSplit: View {
+    let original: CGImage
+    let processed: CGImage
+    @Binding var split: CGFloat
+
+    nonisolated static func bounds(original: CGSize, processed: CGSize, in size: CGSize) -> CGRect {
+        guard size.width > 0, size.height > 0, original.width > 0, original.height > 0,
+              processed.width > 0, processed.height > 0 else { return .zero }
+        func fit(_ image: CGSize) -> CGRect {
+            let scale = min(size.width / image.width, size.height / image.height)
+            let width = image.width * scale
+            let height = image.height * scale
+            return CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height)
+        }
+        return fit(original).intersection(fit(processed))
+    }
+
+    nonisolated static func fraction(at x: CGFloat, in rect: CGRect) -> CGFloat {
+        guard rect.width > 0 else { return 0.5 }
+        return min(1, max(0, (x - rect.minX) / rect.width))
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let rect = Self.bounds(original: CGSize(width: original.width, height: original.height),
+                                   processed: CGSize(width: processed.width, height: processed.height), in: size)
+            let x = rect.minX + rect.width * split
+            let handle = min(36, rect.width, rect.height)
+            ZStack {
+                layer(processed, size: size)
+                layer(original, size: size)
+                    .mask(alignment: .leading) { Rectangle().frame(width: x) }
+                Rectangle()
+                    .fill(.white)
+                    .frame(width: 2, height: rect.height)
+                    .shadow(color: .black, radius: 2)
+                    .position(x: x, y: rect.midY)
+                Image(systemName: "arrow.left.and.right")
+                    .font(.callout.bold())
+                    .frame(width: handle, height: handle)
+                    .photoGlass()
+                    .position(x: min(rect.maxX - handle / 2, max(rect.minX + handle / 2, x)), y: rect.midY)
+            }
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: 5).onChanged { value in
+                guard rect.contains(value.startLocation),
+                      abs(value.translation.width) > abs(value.translation.height) else { return }
+                split = Self.fraction(at: value.location.x, in: rect)
+            })
+        }
+    }
+
+    private func layer(_ image: CGImage, size: CGSize) -> some View {
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size.width, height: size.height)
+            .background(.black)
     }
 }

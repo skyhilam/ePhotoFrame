@@ -124,11 +124,19 @@ final class DeliveryTests: XCTestCase {
         await plan.process()
         XCTAssertEqual(plan.step, .review)
         XCTAssertEqual(plan.reviewPhotos.map(\.id), Array(library.photos.dropFirst()).map(\.id))
-        plan.originals.insert(saved.items[1].id)
+        for photo in plan.reviewPhotos {
+            let preview = await EditorPreview.load(photo, masterEnabled: false, storage: library.storage)
+            plan.acceptPreview(preview)
+            XCTAssertFalse(plan.usesEdit(photo.id))
+            plan.selectEdit(photo.id == saved.items[2].id, for: photo.id)
+        }
+        XCTAssertEqual(Set(plan.selectedEdits.keys), [saved.items[2].id])
         plan.chooseDestination()
         delivery.select(.iCloudDrive, photos: plan.photos)
         await delivery.send(plan: plan, session: session)
         XCTAssertTrue(delivery.fullyConfirmed)
+        XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).filter { $0.variant == .processed }.map(\.photoID),
+                       plan.photos.filter { plan.selectedEdits[$0.id] != nil }.map(\.id))
         XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).map(\.variant), [.original, .original, .processed])
         XCTAssertTrue(MockURLProtocol.requests().isEmpty)
         XCTAssertEqual(plan.checked, 0)

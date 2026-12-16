@@ -13,6 +13,7 @@ struct EditorPreview {
 
     static let unchanged = "AI 回圖與原相相同，沒有可見變化"
     static let redo = "要按目前設定重修，請返回後重新傳送並同意修圖。"
+    var changeNotice: String? { identical ? Self.unchanged : nil }
 
     var result: PhotoResult {
         if processed != nil { return matchesSettings ? .reusedCached : .stale }
@@ -89,6 +90,28 @@ struct EditorPreview {
             if first != second { return false }
         }
         return true
+    }
+}
+
+extension PhotoResult {
+    var symbol: String {
+        switch self {
+        case .enhanced: "checkmark.circle.fill"
+        case .reusedCached: "clock.arrow.circlepath"
+        case .stale: "clock.badge.exclamationmark"
+        case .usedOriginal: "photo"
+        case .failed: "exclamationmark.triangle.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .enhanced: Theme.Status.success
+        case .reusedCached: Theme.Accent.gold
+        case .stale: Theme.Status.warning
+        case .usedOriginal: Theme.Text.primary
+        case .failed: Theme.Status.danger
+        }
     }
 }
 

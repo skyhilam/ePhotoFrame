@@ -29,6 +29,32 @@ final class SendPlanTests: XCTestCase {
         SendPlan(library: library, enhancer: enhancer, keys: keys, routes: routes)
     }
 
+    func testMixedCacheCanReopenExistingEditsAfterChoosingOriginalsWithoutKey() async throws {
+        try mockSuccess()
+        let first = makePlan()
+        await first.check()
+        first.consent()
+        await first.process()
+        let cached = try XCTUnwrap(library.selectedPhoto)
+        let old = try library.add(imageDataList: [TestFixtures.makeImageData(width: 56, height: 32)])[0]
+        let name = try library.storage.saveProcessed(
+            data: TestFixtures.makeImageData(width: 80, height: 60), photoID: old.id,
+            fingerprint: "older", fileExtension: "jpg"
+        )
+        library.attachProcessedResult(photoID: old.id, processedFilename: name, fingerprint: "older")
+        try keys.deleteAPIKey()
+        let plan = makePlan()
+        await plan.check()
+        XCTAssertEqual(plan.step, .missingKey)
+        plan.useOriginals()
+        XCTAssertTrue(plan.offersExistingEdits)
+        plan.useExistingEdits()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(plan.reviewPhotos.map(\.id), [cached.id, old.id])
+        XCTAssertEqual(Set(plan.selectedEdits.keys), [cached.id])
+        XCTAssertEqual(MockURLProtocol.requests().count, 1)
+    }
+
     func testOldEditIsComparableButNeverSelectedByDefault() async throws {
         let photo = try XCTUnwrap(library.selectedPhoto)
         let name = try library.storage.saveProcessed(
@@ -42,6 +68,16 @@ final class SendPlanTests: XCTestCase {
         plan.useExistingEdits()
         XCTAssertEqual(plan.reviewPhotos.first?.processedFilename, name)
         XCTAssertNil(plan.selectedEdits[photo.id])
+        let preview = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: library.storage)
+        plan.acceptPreview(preview)
+        XCTAssertEqual(plan.results[photo.id], .stale)
+        XCTAssertEqual(plan.resultTitle(for: photo.id), "舊修圖，未套用")
+        XCTAssertFalse(plan.usesEdit(photo.id))
+        plan.selectEdit(true, for: photo.id)
+        XCTAssertEqual(plan.resultTitle(for: photo.id), "已選舊修圖")
+        XCTAssertEqual(plan.selectedEdits[photo.id]?.processedFilename, name)
+        plan.selectEdit(false, for: photo.id)
+        XCTAssertTrue(plan.selectedEdits.isEmpty)
         plan.consent()
         await plan.process()
         XCTAssertTrue(MockURLProtocol.requests().isEmpty)
@@ -61,6 +97,7 @@ final class SendPlanTests: XCTestCase {
         await plan.process()
         XCTAssertEqual(plan.step, .issue)
         XCTAssertTrue(plan.issue.contains("自訂代理 · HTTP 400"))
+        XCTAssertEqual(plan.results[plan.photos[0].id], .failed("自訂代理 · HTTP 400"))
         XCTAssertFalse(plan.issue.contains("private.invalid"))
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
     }
@@ -138,6 +175,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertEqual(plan.step, .review)
         XCTAssertEqual(plan.processed, 1)
         XCTAssertEqual(plan.reviewPhotos, library.photos)
+        XCTAssertEqual(plan.results[photo.id], .enhanced)
         XCTAssertNotNil(plan.selectedEdits[photo.id]?.processedFilename)
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
 
@@ -145,6 +183,7 @@ final class SendPlanTests: XCTestCase {
         let cached = makePlan()
         await cached.check()
         XCTAssertEqual(cached.step, .review)
+        XCTAssertEqual(cached.results[photo.id], .reusedCached)
         XCTAssertTrue(cached.uploads.isEmpty)
         XCTAssertEqual(cached.selectedEdits, plan.selectedEdits)
         XCTAssertEqual(MockURLProtocol.requests().count, 1)
@@ -164,6 +203,7 @@ final class SendPlanTests: XCTestCase {
         await plan.check()
         XCTAssertEqual(plan.step, .destination)
         XCTAssertTrue(plan.uploads.isEmpty)
+        XCTAssertEqual(plan.results[plan.photos[0].id], .usedOriginal([.noPersonDetected]))
         XCTAssertTrue(MockURLProtocol.requests().isEmpty)
     }
 

@@ -57,6 +57,7 @@ final class SendPlan {
     private(set) var uploads: [Photo] = []
     private(set) var edits: [UUID: Photo] = [:]
     private(set) var results: [UUID: PhotoResult] = [:]
+    private var selectedOldEdits: Set<UUID> = []
     private(set) var checked = 0
     private(set) var processed = 0
     private(set) var issue = ""
@@ -154,7 +155,7 @@ final class SendPlan {
         guard !usingExistingEdits, delivery.total == 0, !existingEdits.isEmpty else { return false }
         switch step {
         case .checking, .missingKey, .consent, .issue, .unreadable: return true
-        case .destination: return edits.isEmpty
+        case .destination: return existingEdits.count > edits.count
         default: return false
         }
     }
@@ -169,8 +170,13 @@ final class SendPlan {
         usingExistingEdits = true
         // Files found before the local check completes stay comparison-only
         // until their page verifies the effective fingerprint.
-        for (id, candidate) in existingEdits where candidate != edits[id] {
-            if results[id]?.canUseEdit == true { results[id] = nil }
+        for photo in photos {
+            let id = photo.id
+            if let candidate = existingEdits[id] {
+                if candidate != edits[id], results[id]?.canUseEdit == true { results[id] = nil }
+            } else if results[id] == nil || results[id]?.canUseEdit == true {
+                results[id] = .usedOriginal([])
+            }
         }
         edits = existingEdits
         originals = []
@@ -182,7 +188,29 @@ final class SendPlan {
     var selectedEdits: [UUID: Photo] { edits.filter { usesEdit($0.key) } }
 
     func usesEdit(_ id: UUID) -> Bool {
-        results[id]?.canUseEdit == true && !originals.contains(id)
+        guard edits[id] != nil, !originals.contains(id) else { return false }
+        return results[id]?.canUseEdit == true ||
+            (usingExistingEdits && results[id] == .stale && selectedOldEdits.contains(id))
+    }
+
+    func selectEdit(_ selected: Bool, for id: UUID) {
+        guard step == .review, let photo = edits[id], library.photos.contains(photo) else { return }
+        if selected {
+            if results[id] == .stale && usingExistingEdits {
+                selectedOldEdits.insert(id)
+            } else if results[id]?.canUseEdit != true {
+                return
+            }
+            originals.remove(id)
+        } else {
+            selectedOldEdits.remove(id)
+            originals.insert(id)
+        }
+    }
+
+    func resultTitle(for id: UUID) -> String {
+        if results[id] == .stale && usesEdit(id) { return "已選舊修圖" }
+        return results[id]?.title ?? "本次未修圖"
     }
 
     func acceptPreview(_ preview: EditorPreview) {
@@ -190,8 +218,10 @@ final class SendPlan {
         let id = photo.id
         guard step == .review, let previous = edits[id],
               library.photos.contains(photo), library.aiSettings.masterEnabled == preview.masterEnabled else { return }
+        if previous != photo || preview.matchesSettings { selectedOldEdits.remove(id) }
         edits[id] = photo
         if preview.original == nil || preview.processed == nil {
+            selectedOldEdits.remove(id)
             results[id] = .failed("無法讀取預覽")
         } else if !preview.matchesSettings {
             results[id] = .stale
