@@ -258,4 +258,101 @@ final class SyncCoordinatorTests: XCTestCase {
             XCTFail("Expected invalid image rejection")
         }
     }
+
+    func testOnPhotoConfirmedForwardsTransportEventWithKindAndMetadata() async throws {
+        let fakeICloud = FakeSyncTransport(kind: .iCloudDrive)
+        let fakeNearby = FakeSyncTransport(kind: .nearby)
+
+        let coordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            slideshowController: slideshowController,
+            iCloudTransport: fakeICloud,
+            nearbyTransport: fakeNearby
+        )
+
+        var received: [(kind: SyncTransportKind, transferID: UUID, photoID: UUID, sha256: String)] = []
+        coordinator.onPhotoConfirmed = { kind, transferID, photoID, sha256 in
+            received.append((kind, transferID, photoID, sha256))
+        }
+
+        let transfer1 = UUID()
+        let photo1 = UUID()
+        let sha1 = String(repeating: "a", count: 64)
+        fakeNearby.emitEvent(.progress(SyncProgress(completedItems: 0, totalItems: 1, currentPhotoID: photo1)))
+        XCTAssertTrue(received.isEmpty)
+
+        fakeNearby.emitEvent(.photoConfirmed(transferID: transfer1, photoID: photo1, sha256: sha1))
+
+        let transfer2 = UUID()
+        let photo2 = UUID()
+        let sha2 = String(repeating: "b", count: 64)
+        fakeICloud.emitEvent(.photoConfirmed(transferID: transfer2, photoID: photo2, sha256: sha2))
+
+        XCTAssertEqual(received.count, 2)
+        XCTAssertEqual(received[0].kind, .nearby)
+        XCTAssertEqual(received[0].transferID, transfer1)
+        XCTAssertEqual(received[0].photoID, photo1)
+        XCTAssertEqual(received[0].sha256, sha1)
+        XCTAssertEqual(received[1].kind, .iCloudDrive)
+        XCTAssertEqual(received[1].transferID, transfer2)
+        XCTAssertEqual(received[1].photoID, photo2)
+        XCTAssertEqual(received[1].sha256, sha2)
+    }
+
+    func testCoordinatorForwardsRealNearbyPhotoConfirmedInOrder() async throws {
+        let img1 = TestFixtures.makeImageData(width: 400, height: 300, color: .systemPink)
+        let img2 = TestFixtures.makeImageData(width: 400, height: 300, color: .systemTeal)
+        let added = try libraryStore.add(imageDataList: [img1, img2])
+
+        let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "CoordReceiver")
+        defer { try? FileManager.default.removeItem(at: receiverDir) }
+        let receiverLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+
+        let network = LoopbackNearbyNetwork()
+        let senderNearby = NearbySync(linkAdapter: network.senderEndpoint, invitationTimeout: 2.0, ackTimeout: 2.0)
+        let receiverNearby = NearbySync(linkAdapter: network.receiverEndpoint, invitationTimeout: 2.0, ackTimeout: 2.0)
+
+        let senderCoordinator = SyncCoordinator(
+            libraryStore: libraryStore,
+            transport: senderNearby,
+            deviceNameProvider: { "我的 iPhone" }
+        )
+        let receiverCoordinator = SyncCoordinator(
+            libraryStore: receiverLibrary,
+            transport: receiverNearby
+        )
+
+        var forwarded: [(kind: SyncTransportKind, transferID: UUID, photoID: UUID, sha256: String)] = []
+        senderCoordinator.onPhotoConfirmed = { kind, transferID, photoID, sha256 in
+            forwarded.append((kind, transferID, photoID, sha256))
+        }
+
+        receiverNearby.startAdvertising()
+        senderNearby.startBrowsing()
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let targetPeer = try XCTUnwrap(senderCoordinator.discoveredPeers.first)
+        let sendTask = Task {
+            await senderCoordinator.send(via: .nearby, to: .nearbyPeer(targetPeer))
+        }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while receiverCoordinator.pendingInvitation == nil && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let invitation = try XCTUnwrap(receiverCoordinator.pendingInvitation)
+        receiverCoordinator.acceptInvitation(id: invitation.id)
+
+        let outcome = await sendTask.value
+        guard case .confirmedByPeer(_, let count, _) = outcome else {
+            return XCTFail("Expected .confirmedByPeer, got \(outcome)")
+        }
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(forwarded.count, 2)
+        XCTAssertTrue(forwarded.allSatisfy { $0.kind == .nearby })
+        XCTAssertEqual(forwarded.map(\.photoID), added.map(\.id))
+        XCTAssertEqual(forwarded[0].transferID, forwarded[1].transferID)
+        XCTAssertEqual(forwarded[0].sha256, SyncPayload.sha256Hex(for: img1))
+        XCTAssertEqual(forwarded[1].sha256, SyncPayload.sha256Hex(for: img2))
+    }
 }

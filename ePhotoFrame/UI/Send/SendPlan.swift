@@ -6,10 +6,14 @@ import Observation
 @MainActor @Observable
 final class SendPlan {
     enum Step: Equatable {
+        case pending, unreadable
         case checking, missingKey, consent, processing, issue, review, destination, sending, result
     }
 
+    let delivery = Delivery()
     let photos: [Photo]
+    private(set) var existingEdits: [UUID: Photo] = [:]
+    private(set) var usingExistingEdits = false
     let keys: any APIKeyStore
     let routes: any GeminiEndpointStore
     private let library: LibraryStore
@@ -36,15 +40,97 @@ final class SendPlan {
         library: LibraryStore,
         enhancer: EnhancementCoordinator,
         keys: any APIKeyStore,
-        routes: any GeminiEndpointStore = KeychainGeminiEndpointStore()
+        routes: any GeminiEndpointStore = KeychainGeminiEndpointStore(),
+        pending: PendingSendLoadResult? = nil,
+        resumeImmediately: Bool = false
     ) {
         self.library = library
         self.enhancer = enhancer
         self.keys = keys
         self.routes = routes
         photos = library.photos
+        step = .pending
+        switch pending ?? Self.loadPending(from: PendingSendStore(storage: library.storage)) {
+        case .pending(let record):
+            delivery.resume(record)
+            if resumeImmediately && !record.isAllConfirmed { step = .destination }
+        case .corrupted:
+            step = .unreadable
+            findExistingEdits()
+        case .none:
+            beginNewSend()
+        }
+    }
+
+    static func loadPending(from store: PendingSendStore) -> PendingSendLoadResult {
+        let result = store.load()
+        // The app may have exited after saving the final ACK but before cleanup.
+        if case .pending(let record) = result, record.isAllConfirmed {
+            do {
+                try store.clear()
+                return .none
+            } catch {
+                return result
+            }
+        }
+        return result
+    }
+
+    func continueNearby() {
+        guard let record = delivery.pendingRecord, !record.isAllConfirmed,
+              step == .pending || step == .result else { return }
+        delivery.resume(record)
+        step = .destination
+    }
+
+    func returnToPending() {
+        guard delivery.pendingRecord != nil, step == .destination else { return }
+        step = .pending
+    }
+
+    private func beginNewSend() {
+        findExistingEdits()
         step = library.aiSettings.masterEnabled && photos.contains(where: { $0.options.hasAnyEnabled })
             ? .checking : .destination
+    }
+
+    func restartAfterReadError() {
+        guard step == .unreadable else { return }
+        beginNewSend()
+    }
+
+    private func findExistingEdits() {
+        existingEdits = [:]
+        for photo in photos {
+            let candidate = edits[photo.id] ?? photo
+            if let name = candidate.processedFilename, !name.isEmpty,
+               library.storage.processedFileExists(filename: name) {
+                existingEdits[photo.id] = candidate
+            }
+        }
+    }
+
+    var offersExistingEdits: Bool {
+        guard !usingExistingEdits, delivery.total == 0, !existingEdits.isEmpty else { return false }
+        switch step {
+        case .checking, .missingKey, .consent, .issue, .unreadable: return true
+        case .destination: return edits.isEmpty
+        default: return false
+        }
+    }
+
+    func useExistingEdits() {
+        guard offersExistingEdits else { return }
+        findExistingEdits()
+        guard !existingEdits.isEmpty else { return }
+        if step == .checking, photos.indices.contains(checked) {
+            enhancer.cancel(photoID: photos[checked].id)
+        }
+        usingExistingEdits = true
+        edits = existingEdits
+        originals = []
+        reviewIndex = 0
+        step = .review
     }
 
     var reviewPhotos: [Photo] { photos.compactMap { edits[$0.id] } }
@@ -240,6 +326,7 @@ final class SendPlan {
             result.processedFilename = filename
             result.processedFingerprint = fingerprint
             edits[photo.id] = result
+            existingEdits[photo.id] = result
         case .usedOriginal: break
         }
     }
@@ -260,12 +347,24 @@ final class SendPlan {
     }
 
     func useOriginals() {
+        guard step != .pending, step != .unreadable, delivery.pendingRecord == nil else { return }
         originals = Set(photos.map(\.id))
         step = .destination
     }
 
-    func chooseDestination() { step = .destination }
-    func review() { step = .review }
-    func startSending() { step = .sending }
+    func chooseDestination() {
+        guard step == .review || step == .result else { return }
+        step = .destination
+    }
+
+    func review() {
+        guard step == .destination, delivery.total == 0, !edits.isEmpty else { return }
+        step = .review
+    }
+
+    func startSending() {
+        guard step == .destination || step == .result else { return }
+        step = .sending
+    }
     func showResult() { step = .result }
 }

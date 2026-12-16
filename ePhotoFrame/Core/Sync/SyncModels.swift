@@ -431,15 +431,408 @@ public enum SyncError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// 指定本機檔案與預期校驗值的傳送項目，支援在同一批內混合原相與修圖版且不依賴目前 AI 設定。
+public struct SyncPhotoSelection: Equatable, Hashable, Sendable, Identifiable {
+    public var id: UUID { photoID }
+    public let photoID: UUID
+    public let variant: SyncPhotoVariant
+    public let filename: String
+    public let expectedSHA256: String?
+
+    public init(
+        photoID: UUID,
+        variant: SyncPhotoVariant,
+        filename: String,
+        expectedSHA256: String? = nil
+    ) {
+        self.photoID = photoID
+        self.variant = variant
+        self.filename = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.expectedSHA256 = (normalized?.isEmpty == false) ? normalized : nil
+    }
+}
+
+/// 分段串流計算後的單檔 SHA-256 與大小摘要。
+public struct SyncFileDigest: Equatable, Sendable {
+    public let sha256: String
+    public let byteCount: Int
+
+    public init(sha256: String, byteCount: Int) {
+        self.sha256 = sha256.lowercased()
+        self.byteCount = max(0, byteCount)
+    }
+}
+
+/// 驗證指定檔案項目時發現的缺檔或內容變更原因。
+public enum SyncSelectionIssueKind: Equatable, Sendable {
+    case missingFile(filename: String)
+    case fileChanged(filename: String, expectedSHA256: String, actualSHA256: String)
+}
+
+public struct SyncSelectionIssue: Equatable, Sendable, Identifiable {
+    public var id: UUID { photoID }
+    public let photoID: UUID
+    public let variant: SyncPhotoVariant
+    public let filename: String
+    public let kind: SyncSelectionIssueKind
+
+    public init(
+        photoID: UUID,
+        variant: SyncPhotoVariant,
+        filename: String,
+        kind: SyncSelectionIssueKind
+    ) {
+        self.photoID = photoID
+        self.variant = variant
+        self.filename = filename
+        self.kind = kind
+    }
+
+    public var localizedReason: String {
+        switch kind {
+        case .missingFile(let filename):
+            return variant == .processed
+                ? "找不到已選的修圖檔案（\(filename)）。"
+                : "找不到已選的原相檔案（\(filename)）。"
+        case .fileChanged(let filename, _, _):
+            return variant == .processed
+                ? "已選的修圖檔案（\(filename)）內容已變更，請改用原相或移除此相片。"
+                : "已選的原相檔案（\(filename)）內容已變更，請重新確認此相片。"
+        }
+    }
+}
+
+/// 指定檔案批次建構結果：包含可傳送的有效批次，以及缺檔或已變更項目的診斷結果。
+public struct SyncPreparedSelectionBatch: Equatable, Sendable {
+    public let batch: SyncTransferBatch?
+    public let issues: [SyncSelectionIssue]
+
+    public init(batch: SyncTransferBatch?, issues: [SyncSelectionIssue]) {
+        self.batch = batch
+        self.issues = issues
+    }
+}
+
 /// 從 `LibraryStore` 依使用者開關與版本狀態安全組裝同步批次，絕不接觸 Keychain 或 API Key。
 @MainActor
 public enum SyncPayloadBuilder {
+    nonisolated public static let streamingChunkSize = 256 * 1024
+
+    private struct ResolvedFileTask: Sendable {
+        let photoID: UUID
+        let variant: SyncPhotoVariant
+        let filename: String
+        let fileURL: URL
+        let expectedSHA256: String?
+    }
+
+    nonisolated public static func computeSHA256AndByteCount(
+        forFileAt fileURL: URL,
+        chunkSize: Int = streamingChunkSize
+    ) throws -> SyncFileDigest {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            throw SyncError.missingLocalFile(fileURL.lastPathComponent)
+        }
+
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        let effectiveChunkSize = max(1024, chunkSize)
+        var hasher = SHA256()
+        var totalBytes = 0
+
+        while true {
+            let chunk: Data? = try autoreleasepool {
+                try handle.read(upToCount: effectiveChunkSize)
+            }
+            guard let chunk, !chunk.isEmpty else {
+                break
+            }
+            hasher.update(data: chunk)
+            totalBytes += chunk.count
+        }
+
+        let digest = hasher.finalize()
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return SyncFileDigest(sha256: digest, byteCount: totalBytes)
+    }
+
     public static func prepareBatch(
         from libraryStore: LibraryStore,
         photoIDs: [UUID]? = nil,
         variantOverride: SyncPhotoVariant? = nil,
         senderDeviceName: String? = nil
     ) throws -> SyncTransferBatch {
+        let resolvedDeviceName = SyncPayload.sanitizeDeviceName(
+            senderDeviceName ?? UIDevice.current.name
+        )
+        let tasks = try resolveTasks(
+            from: libraryStore,
+            photoIDs: photoIDs,
+            variantOverride: variantOverride
+        )
+
+        var manifestItems: [SyncPhotoItem] = []
+        var stagedPhotos: [SyncStagedPhoto] = []
+        manifestItems.reserveCapacity(tasks.count)
+        stagedPhotos.reserveCapacity(tasks.count)
+
+        for task in tasks {
+            let digest = try computeSHA256AndByteCount(forFileAt: task.fileURL)
+            let item = SyncPhotoItem(
+                photoID: task.photoID,
+                version: task.variant == .processed ? 2 : 1,
+                variant: task.variant,
+                sha256: digest.sha256,
+                filename: task.filename,
+                byteCount: digest.byteCount
+            )
+            manifestItems.append(item)
+            stagedPhotos.append(SyncStagedPhoto(item: item, fileURL: task.fileURL))
+        }
+
+        let payload = SyncPayload(
+            senderDeviceName: resolvedDeviceName,
+            sentAt: Date(),
+            items: manifestItems
+        )
+        return SyncTransferBatch(payload: payload, stagedPhotos: stagedPhotos)
+    }
+
+    /// 於背景執行緒以 FileHandle 分段串流計算 SHA-256，避免將整批相片讀入主執行緒記憶體。
+    public static func prepareBatchAsync(
+        from libraryStore: LibraryStore,
+        photoIDs: [UUID]? = nil,
+        variantOverride: SyncPhotoVariant? = nil,
+        senderDeviceName: String? = nil
+    ) async throws -> SyncTransferBatch {
+        let resolvedDeviceName = SyncPayload.sanitizeDeviceName(
+            senderDeviceName ?? UIDevice.current.name
+        )
+        let tasks = try resolveTasks(
+            from: libraryStore,
+            photoIDs: photoIDs,
+            variantOverride: variantOverride
+        )
+        return try await Task.detached(priority: .userInitiated) {
+            try buildBatchOnBackground(
+                tasks: tasks,
+                senderDeviceName: resolvedDeviceName,
+                transferID: UUID()
+            )
+        }.value
+    }
+
+    /// 依明確指定的檔案清單建構混合版本同步批次；缺檔或 SHA 不符的項目回報於 `issues`，絕不改用其他版本。
+    public static func prepareValidatedBatch(
+        selections: [SyncPhotoSelection],
+        storage: any PhotoStoring,
+        senderDeviceName: String? = nil,
+        transferID: UUID = UUID()
+    ) async -> SyncPreparedSelectionBatch {
+        let resolvedDeviceName = SyncPayload.sanitizeDeviceName(
+            senderDeviceName ?? UIDevice.current.name
+        )
+
+        var seen: Set<UUID> = []
+        var tasks: [ResolvedFileTask] = []
+        var earlyIssues: [SyncSelectionIssue] = []
+
+        for selection in selections where seen.insert(selection.photoID).inserted {
+            guard isSafeFilename(selection.filename) else {
+                earlyIssues.append(SyncSelectionIssue(
+                    photoID: selection.photoID,
+                    variant: selection.variant,
+                    filename: selection.filename,
+                    kind: .missingFile(filename: selection.filename)
+                ))
+                continue
+            }
+
+            let fileURL: URL
+            switch selection.variant {
+            case .original:
+                fileURL = storage.originalURL(for: selection.filename)
+            case .processed:
+                fileURL = storage.processedURL(for: selection.filename)
+            }
+
+            tasks.append(ResolvedFileTask(
+                photoID: selection.photoID,
+                variant: selection.variant,
+                filename: selection.filename,
+                fileURL: fileURL,
+                expectedSHA256: selection.expectedSHA256
+            ))
+        }
+
+        return await Task.detached(priority: .userInitiated) {
+            buildSelectionBatchOnBackground(
+                tasks: tasks,
+                earlyIssues: earlyIssues,
+                senderDeviceName: resolvedDeviceName,
+                transferID: transferID
+            )
+        }.value
+    }
+
+    /// 嚴格建構指定檔案批次：若有缺檔或 SHA 不符項目立即拋出對應 `SyncError`。
+    public static func prepareBatch(
+        selections: [SyncPhotoSelection],
+        storage: any PhotoStoring,
+        senderDeviceName: String? = nil,
+        transferID: UUID = UUID()
+    ) async throws -> SyncTransferBatch {
+        guard !selections.isEmpty else {
+            throw SyncError.noPhotosToSend
+        }
+
+        let prepared = await prepareValidatedBatch(
+            selections: selections,
+            storage: storage,
+            senderDeviceName: senderDeviceName,
+            transferID: transferID
+        )
+        if let firstIssue = prepared.issues.first {
+            switch firstIssue.kind {
+            case .missingFile(let filename):
+                throw SyncError.missingLocalFile(filename)
+            case .fileChanged(_, let expected, let actual):
+                throw SyncError.shaMismatch(expected: expected, actual: actual)
+            }
+        }
+        guard let batch = prepared.batch else {
+            throw SyncError.noPhotosToSend
+        }
+        return batch
+    }
+
+    nonisolated private static func buildBatchOnBackground(
+        tasks: [ResolvedFileTask],
+        senderDeviceName: String,
+        transferID: UUID
+    ) throws -> SyncTransferBatch {
+        var manifestItems: [SyncPhotoItem] = []
+        var stagedPhotos: [SyncStagedPhoto] = []
+        manifestItems.reserveCapacity(tasks.count)
+        stagedPhotos.reserveCapacity(tasks.count)
+
+        for task in tasks {
+            let digest: SyncFileDigest
+            do {
+                digest = try computeSHA256AndByteCount(forFileAt: task.fileURL)
+            } catch {
+                throw SyncError.missingLocalFile(task.filename)
+            }
+            let item = SyncPhotoItem(
+                photoID: task.photoID,
+                version: task.variant == .processed ? 2 : 1,
+                variant: task.variant,
+                sha256: digest.sha256,
+                filename: task.filename,
+                byteCount: digest.byteCount
+            )
+            manifestItems.append(item)
+            stagedPhotos.append(SyncStagedPhoto(item: item, fileURL: task.fileURL))
+        }
+
+        let payload = SyncPayload(
+            transferID: transferID,
+            senderDeviceName: senderDeviceName,
+            sentAt: Date(),
+            items: manifestItems
+        )
+        return SyncTransferBatch(payload: payload, stagedPhotos: stagedPhotos)
+    }
+
+    nonisolated private static func buildSelectionBatchOnBackground(
+        tasks: [ResolvedFileTask],
+        earlyIssues: [SyncSelectionIssue],
+        senderDeviceName: String,
+        transferID: UUID
+    ) -> SyncPreparedSelectionBatch {
+        var manifestItems: [SyncPhotoItem] = []
+        var stagedPhotos: [SyncStagedPhoto] = []
+        var issues = earlyIssues
+
+        for task in tasks {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: task.fileURL.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else {
+                issues.append(SyncSelectionIssue(
+                    photoID: task.photoID,
+                    variant: task.variant,
+                    filename: task.filename,
+                    kind: .missingFile(filename: task.filename)
+                ))
+                continue
+            }
+
+            let digest: SyncFileDigest
+            do {
+                digest = try computeSHA256AndByteCount(forFileAt: task.fileURL)
+            } catch {
+                issues.append(SyncSelectionIssue(
+                    photoID: task.photoID,
+                    variant: task.variant,
+                    filename: task.filename,
+                    kind: .missingFile(filename: task.filename)
+                ))
+                continue
+            }
+
+            if let expectedSHA = task.expectedSHA256,
+               digest.sha256.lowercased() != expectedSHA.lowercased() {
+                issues.append(SyncSelectionIssue(
+                    photoID: task.photoID,
+                    variant: task.variant,
+                    filename: task.filename,
+                    kind: .fileChanged(
+                        filename: task.filename,
+                        expectedSHA256: expectedSHA.lowercased(),
+                        actualSHA256: digest.sha256.lowercased()
+                    )
+                ))
+                continue
+            }
+
+            let item = SyncPhotoItem(
+                photoID: task.photoID,
+                version: task.variant == .processed ? 2 : 1,
+                variant: task.variant,
+                sha256: digest.sha256,
+                filename: task.filename,
+                byteCount: digest.byteCount
+            )
+            manifestItems.append(item)
+            stagedPhotos.append(SyncStagedPhoto(item: item, fileURL: task.fileURL))
+        }
+
+        guard !stagedPhotos.isEmpty else {
+            return SyncPreparedSelectionBatch(batch: nil, issues: issues)
+        }
+
+        let payload = SyncPayload(
+            transferID: transferID,
+            senderDeviceName: senderDeviceName,
+            sentAt: Date(),
+            items: manifestItems
+        )
+        return SyncPreparedSelectionBatch(
+            batch: SyncTransferBatch(payload: payload, stagedPhotos: stagedPhotos),
+            issues: issues
+        )
+    }
+
+    private static func resolveTasks(
+        from libraryStore: LibraryStore,
+        photoIDs: [UUID]?,
+        variantOverride: SyncPhotoVariant?
+    ) throws -> [ResolvedFileTask] {
         let targetPhotos: [Photo]
         if let photoIDs {
             var seen: Set<UUID> = []
@@ -459,16 +852,10 @@ public enum SyncPayloadBuilder {
             throw SyncError.noPhotosToSend
         }
 
-        let resolvedDeviceName = SyncPayload.sanitizeDeviceName(
-            senderDeviceName ?? UIDevice.current.name
-        )
         let storage = libraryStore.storage
         let masterEnabled = libraryStore.aiSettings.masterEnabled
-
-        var manifestItems: [SyncPhotoItem] = []
-        var stagedPhotos: [SyncStagedPhoto] = []
-        manifestItems.reserveCapacity(targetPhotos.count)
-        stagedPhotos.reserveCapacity(targetPhotos.count)
+        var tasks: [ResolvedFileTask] = []
+        tasks.reserveCapacity(targetPhotos.count)
 
         for photo in targetPhotos {
             let selection = try resolveFile(
@@ -477,26 +864,28 @@ public enum SyncPayloadBuilder {
                 masterEnabled: masterEnabled,
                 variantOverride: variantOverride
             )
-            let data = try Data(contentsOf: selection.fileURL)
-            let sha256 = SyncPayload.sha256Hex(for: data)
-            let item = SyncPhotoItem(
+            tasks.append(ResolvedFileTask(
                 photoID: photo.id,
-                version: selection.variant == .processed ? 2 : 1,
                 variant: selection.variant,
-                sha256: sha256,
                 filename: selection.filename,
-                byteCount: data.count
-            )
-            manifestItems.append(item)
-            stagedPhotos.append(SyncStagedPhoto(item: item, fileURL: selection.fileURL))
+                fileURL: selection.fileURL,
+                expectedSHA256: nil
+            ))
         }
+        return tasks
+    }
 
-        let payload = SyncPayload(
-            senderDeviceName: resolvedDeviceName,
-            sentAt: Date(),
-            items: manifestItems
-        )
-        return SyncTransferBatch(payload: payload, stagedPhotos: stagedPhotos)
+    private static func isSafeFilename(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(":") else {
+            return false
+        }
+        return true
     }
 
     private static func resolveFile(
@@ -505,22 +894,29 @@ public enum SyncPayloadBuilder {
         masterEnabled: Bool,
         variantOverride: SyncPhotoVariant?
     ) throws -> (variant: SyncPhotoVariant, filename: String, fileURL: URL) {
-        let canUseProcessed: Bool
         switch variantOverride {
         case .original:
-            canUseProcessed = false
+            break
         case .processed:
-            canUseProcessed = photo.processedFilename != nil
-        case nil:
-            canUseProcessed = masterEnabled && photo.options.hasAnyEnabled && photo.processedFilename != nil
-        }
-
-        if canUseProcessed,
-           let processedFilename = photo.processedFilename,
-           storage.processedFileExists(filename: processedFilename) {
+            guard let processedFilename = photo.processedFilename,
+                  !processedFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw SyncError.missingLocalFile("\(photo.id.uuidString)-processed")
+            }
             let processedURL = storage.processedURL(for: processedFilename)
-            if FileManager.default.fileExists(atPath: processedURL.path) {
-                return (.processed, processedFilename, processedURL)
+            guard storage.processedFileExists(filename: processedFilename),
+                  FileManager.default.fileExists(atPath: processedURL.path) else {
+                throw SyncError.missingLocalFile(processedFilename)
+            }
+            return (.processed, processedFilename, processedURL)
+        case nil:
+            if masterEnabled,
+               photo.options.hasAnyEnabled,
+               let processedFilename = photo.processedFilename,
+               storage.processedFileExists(filename: processedFilename) {
+                let processedURL = storage.processedURL(for: processedFilename)
+                if FileManager.default.fileExists(atPath: processedURL.path) {
+                    return (.processed, processedFilename, processedURL)
+                }
             }
         }
 

@@ -284,6 +284,18 @@ final class LoopbackNearbyNetwork {
     var disconnectAfterResourceSendCount: Int?
     var resourceTransferDelay: TimeInterval = 0
     var senderCompletionDelayAfterDelivery: TimeInterval = 0
+    var onSentManifest: ((SyncPayload) -> Void)?
+    var onResourceBeforeSenderCompletion: ((String) -> Void)?
+
+    func injectIncomingControlMessage(
+        _ message: NearbyControlMessage,
+        fromPeerID senderPeerID: String,
+        toPeerID targetPeerID: String
+    ) throws {
+        guard let target = endpoint(for: targetPeerID) else { return }
+        let data = try SyncPayload.makeEncoder().encode(message)
+        target.continuation.yield(.didReceiveData(fromPeerID: senderPeerID, data: data))
+    }
 
     init(senderName: String = "我的 iPhone", receiverName: String = "客廳的 iPad") {
         let sender = Endpoint(peerID: "peer-sender", displayName: senderName, network: self)
@@ -400,8 +412,9 @@ final class LoopbackNearbyNetwork {
 
         if let msg = try? SyncPayload.makeDecoder().decode(NearbyControlMessage.self, from: data) {
             switch msg {
-            case .manifest:
+            case .manifest(let payload):
                 sentControlEvents.append("manifest")
+                onSentManifest?(payload)
             case .ack(let ack):
                 sentControlEvents.append("ack:\(ack.photoID.uuidString):\(ack.accepted)")
                 if suppressAcks && senderID == receiverEndpoint.peerID {
@@ -465,6 +478,7 @@ final class LoopbackNearbyNetwork {
             stagedFileURL: tempURL,
             errorDescription: nil
         ))
+        onResourceBeforeSenderCompletion?(resourceName)
 
         if senderCompletionDelayAfterDelivery > 0 {
             try await Task.sleep(nanoseconds: UInt64(senderCompletionDelayAfterDelivery * 1_000_000_000))

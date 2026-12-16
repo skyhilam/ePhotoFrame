@@ -15,10 +15,16 @@ final class FrameSync {
     let sync: SyncCoordinator
     let nearby: NearbySync
     let cloud: any PhotoSyncTransport
+    let pendingSendStore: PendingSendStore
     private let link: InvitationLink
     private(set) var receipt: Receipt?
     private(set) var sendingNearby = false
+    private(set) var lastPendingSendError: String?
     private var visible = false
+
+    var activePendingPhotoIDs: Set<UUID>?
+    var onPendingSendConfirmed: ((PendingSendRecord) -> Void)?
+    var onPendingSendPersistenceError: ((String) -> Void)?
 
     init(
         library: LibraryStore, player: SlideshowController,
@@ -29,10 +35,20 @@ final class FrameSync {
         link = InvitationLink(base: adapter)
         nearby = NearbySync(linkAdapter: link)
         self.cloud = cloud
+        self.pendingSendStore = PendingSendStore(baseDirectory: library.storage.baseDirectory)
         sync = SyncCoordinator(
             libraryStore: library, slideshowController: player,
             iCloudTransport: cloud, nearbyTransport: nearby
         )
+
+        sync.onPhotoConfirmed = { [weak self] kind, transferID, photoID, sha256 in
+            self?.handlePhotoConfirmed(
+                kind: kind,
+                transferID: transferID,
+                photoID: photoID,
+                sha256: sha256
+            )
+        }
 
         // At the undo limit a new import evicts a snapshot without changing
         // undoCount. Record it separately from the previous editor gesture.
@@ -148,5 +164,37 @@ final class FrameSync {
         sendingNearby = false
         link.outgoingCount = 0
         setVisibility(visible)
+    }
+
+    func loadPendingSend() -> PendingSendLoadResult {
+        pendingSendStore.load()
+    }
+
+    private func handlePhotoConfirmed(
+        kind: SyncTransportKind,
+        transferID: UUID,
+        photoID: UUID,
+        sha256: String
+    ) {
+        _ = transferID
+        guard kind == .nearby else { return }
+        if let activePendingPhotoIDs, !activePendingPhotoIDs.contains(photoID) {
+            return
+        }
+
+        do {
+            let updated = try pendingSendStore.markConfirmed(photoID: photoID, sha256: sha256)
+            lastPendingSendError = nil
+            onPendingSendConfirmed?(updated)
+        } catch PendingSendStoreError.noPendingRecord,
+                PendingSendStoreError.itemNotFound,
+                PendingSendStoreError.shaMismatch,
+                PendingSendStoreError.invalidItem {
+            return
+        } catch {
+            let message = error.localizedDescription
+            lastPendingSendError = message
+            onPendingSendPersistenceError?(message)
+        }
     }
 }

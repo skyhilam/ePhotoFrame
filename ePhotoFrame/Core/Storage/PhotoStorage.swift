@@ -353,8 +353,27 @@ public final class PhotoStorage: PhotoStoring, @unchecked Sendable {
         referencedOriginals: Set<String>,
         referencedProcessed: Set<String>
     ) {
-        removeOrphanedFiles(in: originalsDirectory, keeping: referencedOriginals)
-        removeOrphanedFiles(in: processedDirectory, keeping: referencedProcessed)
+        let protection = PendingSendStore.inspectForCleanup(
+            baseDirectory: baseDirectory,
+            fileManager: fileManager
+        )
+        switch protection {
+        case .none:
+            removeOrphanedFiles(in: originalsDirectory, keeping: referencedOriginals)
+            removeOrphanedFiles(in: processedDirectory, keeping: referencedProcessed)
+        case .preserve(let pendingOriginals, let pendingProcessed):
+            removeOrphanedFiles(
+                in: originalsDirectory,
+                keeping: referencedOriginals.union(pendingOriginals)
+            )
+            removeOrphanedFiles(
+                in: processedDirectory,
+                keeping: referencedProcessed.union(pendingProcessed)
+            )
+        case .unreadable:
+            // 續傳紀錄存在但無法讀取時採保守處理，這次不刪除目錄內檔案以免誤刪待續傳資源。
+            return
+        }
     }
 
     private func removeOrphanedFiles(in directory: URL, keeping referencedFilenames: Set<String>) {

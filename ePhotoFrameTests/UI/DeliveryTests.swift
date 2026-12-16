@@ -50,6 +50,147 @@ final class DeliveryTests: XCTestCase {
         return plan
     }
 
+    private func savedBatch() throws -> PendingSendRecord {
+        let items = try library.photos.enumerated().map { index, photo in
+            let original = try library.storage.loadOriginalData(filename: photo.originalFilename)
+            let edited = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+            let filename = try library.storage.saveProcessed(
+                data: edited, photoID: photo.id, fingerprint: "earlier", fileExtension: "jpg"
+            )
+            library.attachProcessedResult(photoID: photo.id, processedFilename: filename, fingerprint: "earlier")
+            return PendingSendItem(
+                photoID: photo.id, variant: index == 2 ? .processed : .original,
+                originalFilename: photo.originalFilename, originalSHA256: SyncPayload.sha256Hex(for: original),
+                processedFilename: filename, processedSHA256: SyncPayload.sha256Hex(for: edited),
+                processedFingerprint: "earlier", byteCount: index == 2 ? edited.count : original.count,
+                confirmed: index == 1
+            )
+        }
+        return try session.pendingSendStore.create(items: items)
+    }
+
+    func testPendingCardAndEditorResumeRequireNewDestinationAndProtectBatch() async throws {
+        let saved = try savedBatch()
+        library.setMaster(false)
+        let plan = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(plan.step, .pending)
+        plan.useExistingEdits()
+        plan.useOriginals()
+        plan.startSending()
+        XCTAssertEqual(plan.step, .pending)
+        XCTAssertFalse(plan.offersExistingEdits)
+        plan.continueNearby()
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertNil(plan.delivery.destination)
+        XCTAssertEqual(plan.delivery.confirmed, 1)
+        XCTAssertEqual(plan.delivery.remaining, [saved.items[0].id, saved.items[2].id])
+        XCTAssertEqual(plan.delivery.pendingRecord?.unconfirmedItems.map(\.variant), [.original, .processed])
+        plan.delivery.selectDestination(.iCloudDrive)
+        XCTAssertNil(plan.delivery.destination)
+        plan.returnToPending()
+        XCTAssertEqual(plan.step, .pending)
+        delivery.select(.iCloudDrive, photos: library.photos)
+        await delivery.send(plan: plan, session: session)
+        XCTAssertTrue(cloud.sentBatches.isEmpty)
+
+        let direct = TestFixtures.localPlan(for: library, resumeImmediately: true)
+        XCTAssertEqual(direct.step, .destination)
+        XCTAssertNil(direct.delivery.destination)
+        XCTAssertEqual(direct.delivery.activeBatchID, saved.batchID)
+        let before = library.photos
+        direct.delivery.abandon(session: session)
+        XCTAssertEqual(session.loadPendingSend(), .none)
+        XCTAssertEqual(library.photos, before)
+        for photo in before {
+            XCTAssertTrue(library.storage.processedFileExists(filename: try XCTUnwrap(photo.processedFilename)))
+            XCTAssertNoThrow(try library.storage.loadOriginalData(filename: photo.originalFilename))
+        }
+    }
+
+    func testExistingEditsWithMasterOffAllowMixedVersionsWithoutKeyOrRequests() async throws {
+        MockURLProtocol.reset()
+        defer { MockURLProtocol.reset() }
+        let saved = try savedBatch()
+        try session.pendingSendStore.clear()
+        library.setMaster(false)
+        let missing = try XCTUnwrap(library.photos[0].processedFilename)
+        try FileManager.default.removeItem(at: library.storage.processedURL(for: missing))
+        let plan = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(plan.step, .destination)
+        XCTAssertTrue(plan.offersExistingEdits)
+        plan.useExistingEdits()
+        await plan.check()
+        plan.consent()
+        await plan.process()
+        XCTAssertEqual(plan.step, .review)
+        XCTAssertEqual(plan.reviewPhotos.map(\.id), Array(library.photos.dropFirst()).map(\.id))
+        plan.originals.insert(saved.items[1].id)
+        plan.chooseDestination()
+        delivery.select(.iCloudDrive, photos: plan.photos)
+        await delivery.send(plan: plan, session: session)
+        XCTAssertTrue(delivery.fullyConfirmed)
+        XCTAssertEqual(cloud.sentBatches.flatMap(\.payload.items).map(\.variant), [.original, .original, .processed])
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+        XCTAssertEqual(plan.checked, 0)
+        XCTAssertFalse(library.aiSettings.masterEnabled)
+    }
+
+    func testExistingEditsBypassMissingKeyAndStopNewChecks() async throws {
+        MockURLProtocol.reset()
+        defer { MockURLProtocol.reset() }
+        _ = try savedBatch()
+        try session.pendingSendStore.clear()
+        let checking = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(checking.step, .checking)
+        XCTAssertTrue(checking.offersExistingEdits)
+        checking.useExistingEdits()
+        await checking.check()
+        XCTAssertEqual(checking.checked, 0)
+        XCTAssertEqual(checking.reviewPhotos, library.photos)
+
+        let missing = TestFixtures.localPlan(for: library)
+        await missing.check()
+        XCTAssertEqual(missing.step, .missingKey)
+        XCTAssertTrue(missing.offersExistingEdits)
+        missing.useExistingEdits()
+        XCTAssertEqual(missing.step, .review)
+        XCTAssertEqual(missing.reviewPhotos, library.photos)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+    }
+
+    func testFinalAckLeftOnDiskIsCleanedUpWithoutOfferingZeroPhotos() throws {
+        let saved = try savedBatch()
+        for item in saved.unconfirmedItems {
+            try session.pendingSendStore.markConfirmed(photoID: item.id, sha256: try XCTUnwrap(item.selectedSHA256))
+        }
+        let plan = TestFixtures.localPlan(for: library)
+        XCTAssertEqual(session.loadPendingSend(), .none)
+        XCTAssertNil(plan.delivery.pendingRecord)
+        XCTAssertEqual(plan.step, .checking)
+    }
+
+    func testRestoredEditIsVerifiedAndStaleSheetCannotAbandonAnotherBatch() async throws {
+        let saved = try savedBatch()
+        let edit = saved.items[2]
+        let url = library.storage.processedURL(for: try XCTUnwrap(edit.processedFilename))
+        let data = try Data(contentsOf: url)
+        try Data("changed".utf8).write(to: url)
+        delivery.resume(saved, session: session)
+        await delivery.validatePendingItems(session: session)
+        XCTAssertEqual(delivery.validRemaining, [saved.items[0].id])
+        try data.write(to: url)
+        await delivery.validatePendingItems(session: session)
+        XCTAssertEqual(delivery.validRemaining, [saved.items[0].id, edit.id])
+        XCTAssertEqual(delivery.pendingRecord?.items, saved.items)
+
+        try session.pendingSendStore.clear()
+        let next = try session.pendingSendStore.create(items: saved.items)
+        delivery.abandon(session: session)
+        XCTAssertNotNil(delivery.error)
+        guard case .pending(let record) = session.loadPendingSend() else { return XCTFail("Missing batch") }
+        XCTAssertEqual(record.batchID, next.batchID)
+    }
+
     func testPartialICloudFailureRetriesWholeUnpublishedBatch() async {
         XCTAssertFalse(delivery.fullyConfirmed)
         let plan = originalPlan()
@@ -136,5 +277,690 @@ final class DeliveryTests: XCTestCase {
         XCTAssertTrue(cloud.sentBatches.isEmpty)
         XCTAssertEqual(delivery.remaining, plan.photos.map(\.id))
         XCTAssertFalse(delivery.fullyConfirmed)
+    }
+
+    func testDeliverySendRejectsReentrantCallWhileSending() async throws {
+        let plan = originalPlan()
+        var continuations: [CheckedContinuation<SyncTransportSendOutcome, Never>] = []
+        defer {
+            while !continuations.isEmpty {
+                continuations.removeFirst().resume(
+                    returning: .uploadedToICloud(photoCount: plan.photos.count, uploadedAt: Date())
+                )
+            }
+        }
+
+        cloud.sendHandler = { _, _ in
+            await withCheckedContinuation { cont in
+                continuations.append(cont)
+            }
+        }
+
+        let firstTask = Task {
+            await delivery.send(plan: plan, session: session)
+        }
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while continuations.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(continuations.count, 1)
+
+        // 仍在傳送中時重入 send() 必須被忽略，不可重複送出第二批
+        let secondTask = Task {
+            await delivery.send(plan: plan, session: session)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        while !continuations.isEmpty {
+            continuations.removeFirst().resume(
+                returning: .uploadedToICloud(photoCount: plan.photos.count, uploadedAt: Date())
+            )
+        }
+        await firstTask.value
+        await secondTask.value
+
+        XCTAssertEqual(cloud.sentBatches.count, 1)
+        XCTAssertTrue(delivery.fullyConfirmed)
+    }
+
+    // MARK: - Nearby Persistence, Kill/Restart Recovery, & Stability Tests
+
+    func testNearbyPersistencePerAckKillRestartResumesMixedAndConsecutiveVariantsWithoutAIOrKey() async throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "DeliveryKillRestart")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let senderStorage = PhotoStorage(baseDirectory: dir)
+        let senderLibrary = LibraryStore(storage: senderStorage)
+        let orig1 = TestFixtures.makeImageData(width: 64, height: 48, color: .red)
+        let orig2 = TestFixtures.makeImageData(width: 64, height: 48, color: .green)
+        let orig3 = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let orig4 = TestFixtures.makeImageData(width: 64, height: 48, color: .brown)
+        let photos = try senderLibrary.add(imageDataList: [orig1, orig2, orig3, orig4])
+
+        // 混合且含連續同版：[processed, processed, original, processed]
+        let proc1Data = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+        let proc2Data = TestFixtures.makeImageData(width: 80, height: 60, color: .cyan)
+        let proc4Data = TestFixtures.makeImageData(width: 80, height: 60, color: .magenta)
+
+        for (photo, procData, tag) in [
+            (photos[0], proc1Data, "fp-1"),
+            (photos[1], proc2Data, "fp-2"),
+            (photos[3], proc4Data, "fp-4")
+        ] {
+            let origData = try senderStorage.loadOriginalData(filename: photo.originalFilename)
+            let fp = EnhancementCoordinator.makeFingerprint(
+                originalData: origData,
+                effectiveOptions: EnhancementOptions(quality: true, expand: false, pose: false)
+            ) + "-\(tag)"
+            let procName = try senderStorage.saveProcessed(
+                data: procData, photoID: photo.id, fingerprint: fp, fileExtension: "jpg"
+            )
+            senderLibrary.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: fp)
+        }
+
+        // 用預設 Fast plan：強制在選擇頁設定好 edits 與 originals（不使用真 Key / 真 AI）
+        let emptyKeys = InMemoryAPIKeyStore()
+        let routes = InMemoryGeminiEndpointStore()
+        let stubDetector = StubPersonDetector(containsPerson: false)
+        let enhancer1 = EnhancementCoordinator(
+            libraryStore: senderLibrary,
+            apiKeyStore: emptyKeys,
+            routeStore: routes,
+            planner: EnhancementPlanner(personDetector: stubDetector),
+            client: GeminiImageClient(session: MockURLProtocol.makeSession())
+        )
+        MockURLProtocol.reset()
+        // 模擬已經過快取/比較：把 0, 1, 3 標為選修圖、2 選原相（先完成設定與快取寫入，再建立 SendPlan）
+        senderLibrary.applyToAll(.expand, value: false)
+        senderLibrary.applyToAll(.pose, value: false)
+        senderLibrary.setOption(photo: photos[2].id, option: .quality, value: false)
+        for idx in [0, 1, 3] {
+            let photo = senderLibrary.photos[idx]
+            let origData = try senderStorage.loadOriginalData(filename: photo.originalFilename)
+            let fp = EnhancementCoordinator.makeFingerprint(
+                originalData: origData,
+                effectiveOptions: EnhancementOptions(quality: true, expand: false, pose: false)
+            )
+            let procData = idx == 0 ? proc1Data : (idx == 1 ? proc2Data : proc4Data)
+            let procName = try senderStorage.saveProcessed(
+                data: procData, photoID: photo.id, fingerprint: fp, fileExtension: "jpg"
+            )
+            senderLibrary.attachProcessedResult(photoID: photo.id, processedFilename: procName, fingerprint: fp)
+        }
+        let plan1 = SendPlan(library: senderLibrary, enhancer: enhancer1, keys: emptyKeys, routes: routes)
+        await plan1.check()
+        XCTAssertEqual(plan1.step, .review)
+        plan1.originals.insert(photos[2].id)
+        plan1.chooseDestination()
+        let detectorCountAfterInitialReview = stubDetector.callCount
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+
+        // 建立接收端與迴路網路：在第 3 張時斷線（前 2 張已個別 ACK）
+        let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "DeliveryReceiver")
+        addTeardownBlock { try? FileManager.default.removeItem(at: receiverDir) }
+        let receiverLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+
+        let network1 = LoopbackNearbyNetwork()
+        network1.disconnectAfterResourceSendCount = 3
+        let session1 = FrameSync(
+            library: senderLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network1.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let receiverSession1 = FrameSync(
+            library: receiverLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network1.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        receiverSession1.setVisibility(true)
+        session1.sync.startNearbyBrowsing()
+        try await waitUntil { !session1.peers.isEmpty }
+
+        let peer1 = try XCTUnwrap(session1.peers.first)
+        let delivery1 = Delivery()
+        delivery1.select(.nearbyPeer(peer1), photos: plan1.photos)
+
+        let sendTask1 = Task {
+            await delivery1.send(plan: plan1, session: session1)
+        }
+        try await waitUntil { receiverSession1.invitation != nil }
+        let inv1 = try XCTUnwrap(receiverSession1.invitation)
+        XCTAssertEqual(receiverSession1.count(for: inv1), 4)
+        receiverSession1.accept(inv1)
+        await sendTask1.value
+
+        XCTAssertNotNil(delivery1.error)
+        XCTAssertEqual(delivery1.total, 4)
+        XCTAssertEqual(delivery1.confirmed, 2)
+        XCTAssertEqual(delivery1.remaining, [photos[2].id, photos[3].id])
+        XCTAssertFalse(delivery1.fullyConfirmed)
+        XCTAssertEqual(receiverLibrary.photos.count, 2)
+
+        // 驗證磁碟在每張 ACK 後已即時寫入前 2 張確認狀態，第 3、4 張仍未確認
+        guard case .pending(let diskRecordAfterKill) = PendingSendStore(storage: senderStorage).load() else {
+            return XCTFail("Expected persisted pending record after disconnect")
+        }
+        XCTAssertEqual(diskRecordAfterKill.items.map(\.confirmed), [true, true, false, false])
+        XCTAssertEqual(diskRecordAfterKill.items.map(\.variant), [.processed, .processed, .original, .processed])
+
+        // 模擬 App 被強殺並於重啟前發生環境變動：
+        // 1. 新增第 5 張相片 2. 關閉 AI 總開關 3. 修改第 4 張 fingerprint（模擬 prompt 版本升級）
+        _ = try senderLibrary.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48, color: .gray)])
+        senderLibrary.setMaster(false)
+        if let fourthProc = senderLibrary.photos[3].processedFilename {
+            senderLibrary.attachProcessedResult(
+                photoID: photos[3].id,
+                processedFilename: fourthProc,
+                fingerprint: "legacy-pv1-fingerprint"
+            )
+        }
+
+        // 重建全新 storage / library / store / session / delivery 模擬重開 App（零 Key、零 AI、零 Vision）
+        let restartedStorage = PhotoStorage(baseDirectory: dir)
+        let restartedLibrary = LibraryStore(storage: restartedStorage)
+        XCTAssertEqual(restartedLibrary.photos.count, 5)
+        XCTAssertFalse(restartedLibrary.aiSettings.masterEnabled)
+
+        let network2 = LoopbackNearbyNetwork()
+        let restartedSession = FrameSync(
+            library: restartedLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network2.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let restartedReceiverStorage = PhotoStorage(baseDirectory: receiverDir)
+        let restartedReceiverLibrary = LibraryStore(storage: restartedReceiverStorage)
+        let restartedReceiver = FrameSync(
+            library: restartedReceiverLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network2.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        restartedReceiver.setVisibility(true)
+
+        guard case .pending(let resumedRecord) = restartedSession.loadPendingSend() else {
+            return XCTFail("Expected pending record after restart")
+        }
+
+        let resumedDelivery = Delivery()
+        resumedDelivery.resume(resumedRecord, session: restartedSession)
+        // 必須清空舊目的地，不可自動發送
+        XCTAssertNil(resumedDelivery.destination)
+        XCTAssertEqual(resumedDelivery.total, 4)
+        XCTAssertEqual(resumedDelivery.confirmed, 2)
+        XCTAssertEqual(resumedDelivery.remaining, [photos[2].id, photos[3].id])
+        XCTAssertTrue(network2.sentControlEvents.isEmpty)
+
+        await resumedDelivery.send(session: restartedSession)
+        XCTAssertNotNil(resumedDelivery.error)
+        XCTAssertTrue(network2.sentControlEvents.isEmpty)
+
+        // 重新搜尋並選擇 iPad，只補傳未確認的 2 張（[original, processed]）
+        restartedSession.sync.startNearbyBrowsing()
+        try await waitUntil { !restartedSession.peers.isEmpty }
+        let peer2 = try XCTUnwrap(restartedSession.peers.first)
+        resumedDelivery.selectDestination(.nearbyPeer(peer2))
+
+        var manifestedPayloads: [SyncPayload] = []
+        network2.onSentManifest = { payload in
+            manifestedPayloads.append(payload)
+        }
+
+        let sendTask2 = Task {
+            await resumedDelivery.send(session: restartedSession)
+        }
+        try await waitUntil { restartedReceiver.invitation != nil }
+        let inv2 = try XCTUnwrap(restartedReceiver.invitation)
+        XCTAssertEqual(restartedReceiver.count(for: inv2), 2)
+        restartedReceiver.accept(inv2)
+        await sendTask2.value
+
+        XCTAssertNil(resumedDelivery.error)
+        XCTAssertTrue(resumedDelivery.fullyConfirmed)
+        XCTAssertEqual(resumedDelivery.total, 4)
+        XCTAssertEqual(resumedDelivery.confirmed, 4)
+        XCTAssertTrue(resumedDelivery.remaining.isEmpty)
+
+        // 續傳僅送出未確認的第 3、4 張（依原次序與原選版本），第 1、2 與新增的第 5 張均未送出
+        XCTAssertEqual(manifestedPayloads.count, 1)
+        XCTAssertEqual(manifestedPayloads[0].items.map(\.photoID), [photos[2].id, photos[3].id])
+        XCTAssertEqual(manifestedPayloads[0].items.map(\.variant), [.original, .processed])
+        XCTAssertEqual(manifestedPayloads[0].items[1].sha256, SyncPayload.sha256Hex(for: proc4Data))
+
+        // 續傳全程零 Vision、零 Gemini、零 API Key
+        XCTAssertEqual(stubDetector.callCount, detectorCountAfterInitialReview)
+        XCTAssertTrue(MockURLProtocol.requests().isEmpty)
+
+        // 完成後只清續傳紀錄，保留相庫與相片；接收端共 4 張不重複
+        XCTAssertEqual(restartedSession.loadPendingSend(), .none)
+        XCTAssertEqual(restartedReceiverLibrary.photos.count, 4)
+        XCTAssertNotNil(restartedReceiverLibrary.photos[3].processedFilename)
+        XCTAssertEqual(restartedLibrary.photos.count, 5)
+    }
+
+    func testAckLossRetransmissionDeduplicatedByReceiverLedgerAndProgressDoesNotConfirm() async throws {
+        let senderDir = try TestFixtures.makeTemporaryDirectory(prefix: "AckLossSender")
+        let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "AckLossReceiver")
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: senderDir)
+            try? FileManager.default.removeItem(at: receiverDir)
+        }
+
+        let senderLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: senderDir))
+        let img1 = TestFixtures.makeImageData(width: 64, height: 48, color: .red)
+        let img2 = TestFixtures.makeImageData(width: 64, height: 48, color: .green)
+        let img3 = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let photos = try senderLibrary.add(imageDataList: [img1, img2, img3])
+        let plan = TestFixtures.localPlan(for: senderLibrary)
+        plan.useOriginals()
+
+        // 1. 先驗證單純 progress 事件與失敗結果絕不會將項目記為已確認
+        let progressOnlyTransport = FakeSyncTransport(kind: .nearby)
+        let progressDir = try TestFixtures.makeTemporaryDirectory(prefix: "ProgressOnly")
+        addTeardownBlock { try? FileManager.default.removeItem(at: progressDir) }
+        let progressStorage = PhotoStorage(baseDirectory: progressDir)
+        let progressLibrary = LibraryStore(storage: progressStorage)
+        let progressPhotos = try progressLibrary.add(imageDataList: [img1, img2])
+        let progressStore = PendingSendStore(storage: progressStorage)
+        let progressCoordinator = SyncCoordinator(libraryStore: progressLibrary, transport: progressOnlyTransport)
+        let progressRecord = try progressStore.create(items: [
+            PendingSendItem(
+                photoID: progressPhotos[0].id,
+                variant: .original,
+                originalFilename: progressPhotos[0].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: img1),
+                byteCount: img1.count
+            ),
+            PendingSendItem(
+                photoID: progressPhotos[1].id,
+                variant: .original,
+                originalFilename: progressPhotos[1].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: img2),
+                byteCount: img2.count
+            )
+        ])
+        progressCoordinator.onPhotoConfirmed = { kind, _, photoID, sha in
+            guard kind == .nearby else { return }
+            _ = try? progressStore.markConfirmed(photoID: photoID, sha256: sha)
+        }
+        progressOnlyTransport.sendHandler = { batch, _ in
+            progressOnlyTransport.emitEvent(.progress(SyncProgress(
+                completedItems: 1,
+                totalItems: batch.stagedPhotos.count,
+                currentPhotoID: progressPhotos[0].id,
+                currentFilename: progressPhotos[0].originalFilename,
+                fractionCompleted: 1.0
+            )))
+            return .failed(
+                reason: "連線逾時",
+                failures: batch.stagedPhotos.map {
+                    SyncFailedItem(photoID: $0.item.photoID, filename: $0.item.filename, reason: "逾時")
+                },
+                succeededPhotoIDs: []
+            )
+        }
+        _ = await progressCoordinator.send(
+            selections: progressRecord.items.compactMap(\.syncSelection),
+            via: .nearby,
+            to: .nearbyPeer(SyncPeer(id: "ipad", displayName: "iPad"))
+        )
+        if case .pending(let afterProgress) = progressStore.load() {
+            XCTAssertEqual(afterProgress.confirmedCount, 0)
+            XCTAssertEqual(afterProgress.items.map(\.confirmed), [false, false])
+        } else {
+            XCTFail("Expected unconfirmed pending record after progress-only failure")
+        }
+
+        // 2. 用真實迴路測試 ACK 遺失：第 2 張接收端匯入成功但 ACK 被吞掉，接著斷線
+        let receiverLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+        let network1 = LoopbackNearbyNetwork()
+        network1.onResourceBeforeSenderCompletion = { resourceName in
+            if resourceName.contains(photos[1].id.uuidString) {
+                network1.suppressAcks = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(30))
+                    network1.simulateDisconnect()
+                }
+            }
+        }
+
+        let sender1 = FrameSync(
+            library: senderLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network1.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let receiver1 = FrameSync(
+            library: receiverLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network1.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        receiver1.setVisibility(true)
+        sender1.sync.startNearbyBrowsing()
+        try await waitUntil { !sender1.peers.isEmpty }
+
+        let delivery1 = Delivery()
+        delivery1.select(.nearbyPeer(try XCTUnwrap(sender1.peers.first)), photos: photos)
+        let task1 = Task { await delivery1.send(plan: plan, session: sender1) }
+        try await waitUntil { receiver1.invitation != nil }
+        receiver1.accept(try XCTUnwrap(receiver1.invitation))
+        await task1.value
+
+        // 接收端已匯入 2 張，但傳送端只收到第 1 張 ACK，第 2 張因 ACK 遺失仍留在未確認清單
+        XCTAssertEqual(receiverLibrary.photos.count, 2)
+        XCTAssertEqual(delivery1.confirmed, 1)
+        XCTAssertEqual(delivery1.remaining, [photos[1].id, photos[2].id])
+        XCTAssertNotNil(delivery1.error)
+
+        if case .pending(let pending) = sender1.loadPendingSend() {
+            XCTAssertEqual(pending.items.map(\.confirmed), [true, false, false])
+        } else {
+            XCTFail("Expected pending record")
+        }
+
+        // 2. 重開 sender 與 receiver 續傳：第 2 張由 SyncImportLedger 去重（duplicateSkipped -> accepted）不重複匯入
+        let network2 = LoopbackNearbyNetwork()
+        let sender2 = FrameSync(
+            library: LibraryStore(storage: PhotoStorage(baseDirectory: senderDir)),
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network2.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let receiver2Library = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+        let receiver2 = FrameSync(
+            library: receiver2Library,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network2.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        receiver2.setVisibility(true)
+        sender2.sync.startNearbyBrowsing()
+        try await waitUntil { !sender2.peers.isEmpty }
+
+        guard case .pending(let record) = sender2.loadPendingSend() else {
+            return XCTFail("Expected pending record")
+        }
+        let delivery2 = Delivery()
+        delivery2.resume(record, session: sender2)
+        delivery2.selectDestination(.nearbyPeer(try XCTUnwrap(sender2.peers.first)))
+
+        let task2 = Task { await delivery2.send(session: sender2) }
+        try await waitUntil { receiver2.invitation != nil }
+        let inv2 = try XCTUnwrap(receiver2.invitation)
+        XCTAssertEqual(receiver2.count(for: inv2), 2)
+        receiver2.accept(inv2)
+        await task2.value
+
+        XCTAssertTrue(delivery2.fullyConfirmed)
+        XCTAssertEqual(delivery2.confirmed, 3)
+        XCTAssertEqual(receiver2Library.photos.count, 3)
+        XCTAssertEqual(sender2.loadPendingSend(), .none)
+    }
+
+    func testNonContiguousSuccessesMissingOrTamperedFilesNeverFallbackThenUseOriginalOrDrop() async throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "MissingOrTampered")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let storage = PhotoStorage(baseDirectory: dir)
+        let library = LibraryStore(storage: storage)
+        let orig1 = TestFixtures.makeImageData(width: 64, height: 48, color: .red)
+        let orig2 = TestFixtures.makeImageData(width: 64, height: 48, color: .green)
+        let orig3 = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let orig4 = TestFixtures.makeImageData(width: 64, height: 48, color: .orange)
+        let photos = try library.add(imageDataList: [orig1, orig2, orig3, orig4])
+
+        let proc2 = TestFixtures.makeImageData(width: 80, height: 60, color: .yellow)
+        let proc3 = TestFixtures.makeImageData(width: 80, height: 60, color: .cyan)
+        let proc4 = TestFixtures.makeImageData(width: 80, height: 60, color: .purple)
+        let proc2Name = try storage.saveProcessed(data: proc2, photoID: photos[1].id, fingerprint: "fp2", fileExtension: "jpg")
+        let proc3Name = try storage.saveProcessed(data: proc3, photoID: photos[2].id, fingerprint: "fp3", fileExtension: "jpg")
+        let proc4Name = try storage.saveProcessed(data: proc4, photoID: photos[3].id, fingerprint: "fp4", fileExtension: "jpg")
+
+        // 建立 4 張續傳紀錄：第 1 張（原相）已確認、第 3 張（原相）模擬非連續成功亦已確認、第 2/4 張（修圖）未確認
+        let store = PendingSendStore(storage: storage)
+        let items = [
+            PendingSendItem(
+                photoID: photos[0].id,
+                variant: .original,
+                originalFilename: photos[0].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: orig1),
+                byteCount: orig1.count,
+                confirmed: true
+            ),
+            PendingSendItem(
+                photoID: photos[1].id,
+                variant: .processed,
+                originalFilename: photos[1].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: orig2),
+                processedFilename: proc2Name,
+                processedSHA256: SyncPayload.sha256Hex(for: proc2),
+                processedFingerprint: "fp2",
+                byteCount: proc2.count,
+                confirmed: false
+            ),
+            PendingSendItem(
+                photoID: photos[2].id,
+                variant: .processed,
+                originalFilename: photos[2].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: orig3),
+                processedFilename: proc3Name,
+                processedSHA256: SyncPayload.sha256Hex(for: proc3),
+                processedFingerprint: "fp3",
+                byteCount: proc3.count,
+                confirmed: false
+            ),
+            PendingSendItem(
+                photoID: photos[3].id,
+                variant: .processed,
+                originalFilename: photos[3].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: orig4),
+                processedFilename: proc4Name,
+                processedSHA256: SyncPayload.sha256Hex(for: proc4),
+                processedFingerprint: "fp4",
+                byteCount: proc4.count,
+                confirmed: false
+            )
+        ]
+        _ = try store.create(items: items)
+
+        // 先驗證非連續確認（第 1 與第 3 張已確認，第 2 與第 4 張未確認）
+        _ = try store.markConfirmed(photoID: photos[2].id, sha256: SyncPayload.sha256Hex(for: proc3))
+        guard case .pending(let nonContiguous) = store.load() else {
+            return XCTFail("Expected pending record")
+        }
+        XCTAssertEqual(nonContiguous.confirmedCount, 2)
+        XCTAssertEqual(nonContiguous.unconfirmedItems.map(\.photoID), [photos[1].id, photos[3].id])
+
+        // 另立一組：第 1 張已確認，第 2 張缺修圖檔，第 3 張修圖檔正常，第 4 張修圖檔被竄改
+        let freshRecord = try store.create(items: items, replacingExisting: true)
+        try FileManager.default.removeItem(at: storage.processedURL(for: proc2Name))
+        try Data("tampered-processed-file".utf8).write(to: storage.processedURL(for: proc4Name), options: [.atomic])
+
+        let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "MissingOrTamperedReceiver")
+        addTeardownBlock { try? FileManager.default.removeItem(at: receiverDir) }
+        let receiverLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+
+        let network = LoopbackNearbyNetwork()
+        let sender = FrameSync(
+            library: library,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let receiver = FrameSync(
+            library: receiverLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        receiver.setVisibility(true)
+        sender.sync.startNearbyBrowsing()
+        try await waitUntil { !sender.peers.isEmpty }
+
+        let delivery = Delivery()
+        delivery.resume(freshRecord, session: sender)
+        delivery.selectDestination(.nearbyPeer(try XCTUnwrap(sender.peers.first)))
+
+        var sentItems: [SyncPhotoItem] = []
+        network.onSentManifest = { payload in
+            sentItems.append(contentsOf: payload.items)
+        }
+
+        let sendTask = Task { await delivery.send(session: sender) }
+        try await waitUntil { receiver.invitation != nil }
+        let inv = try XCTUnwrap(receiver.invitation)
+        // 只傳第 3 張有效修圖，絕不偷偷以原相替代第 2、4 張
+        XCTAssertEqual(receiver.count(for: inv), 1)
+        receiver.accept(inv)
+        await sendTask.value
+
+        XCTAssertEqual(sentItems.map(\.photoID), [photos[2].id])
+        XCTAssertEqual(sentItems.map(\.variant), [.processed])
+        XCTAssertEqual(delivery.confirmed, 2)
+        XCTAssertEqual(delivery.total, 4)
+        XCTAssertEqual(delivery.remaining, [photos[1].id, photos[3].id])
+        XCTAssertEqual(Set(delivery.invalidReasons.keys), [photos[1].id, photos[3].id])
+        XCTAssertNotNil(delivery.error)
+        XCTAssertFalse(delivery.fullyConfirmed)
+
+        // 紀錄必須保留直至無效項目獲明確處理
+        guard case .pending = sender.loadPendingSend() else {
+            return XCTFail("Expected pending record to remain while invalid items are unresolved")
+        }
+
+        // 用戶明確選擇：第 2 張改用原相、第 4 張移除
+        await delivery.useOriginal(for: photos[1].id, session: sender)
+        XCTAssertNil(delivery.invalidReasons[photos[1].id])
+        delivery.drop(photoIDs: [photos[3].id], session: sender)
+        XCTAssertEqual(delivery.total, 3)
+        XCTAssertEqual(delivery.confirmed, 2)
+        XCTAssertEqual(delivery.remaining, [photos[1].id])
+        XCTAssertTrue(delivery.invalidReasons.isEmpty)
+
+        // 再次選擇裝置傳送第 2 張原相，完成後清除紀錄
+        receiver.closeReceipt()
+        let network2 = LoopbackNearbyNetwork()
+        let sender2 = FrameSync(
+            library: library,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network2.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let receiver2 = FrameSync(
+            library: receiverLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network2.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        receiver2.setVisibility(true)
+        sender2.sync.startNearbyBrowsing()
+        try await waitUntil { !sender2.peers.isEmpty }
+
+        var finalSent: [SyncPhotoItem] = []
+        network2.onSentManifest = { payload in finalSent.append(contentsOf: payload.items) }
+        delivery.selectDestination(.nearbyPeer(try XCTUnwrap(sender2.peers.first)))
+
+        let sendTask2 = Task { await delivery.send(session: sender2) }
+        try await waitUntil { receiver2.invitation != nil }
+        receiver2.accept(try XCTUnwrap(receiver2.invitation))
+        await sendTask2.value
+
+        XCTAssertEqual(finalSent.map(\.photoID), [photos[1].id])
+        XCTAssertEqual(finalSent.map(\.variant), [.original])
+        XCTAssertTrue(delivery.fullyConfirmed)
+        XCTAssertEqual(delivery.confirmed, 3)
+        XCTAssertEqual(delivery.total, 3)
+        XCTAssertEqual(sender2.loadPendingSend(), .none)
+    }
+
+    func testUnfinishedBatchBlocksSilentOverwritePersistenceFailureStopsSendAndAbandonOnlyClearsRecord() async throws {
+        let dir = try TestFixtures.makeTemporaryDirectory(prefix: "OverwriteAndAbandon")
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let storage = PhotoStorage(baseDirectory: dir)
+        let library = LibraryStore(storage: storage)
+        let img1 = TestFixtures.makeImageData(width: 64, height: 48, color: .red)
+        let img2 = TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        let photos = try library.add(imageDataList: [img1, img2])
+
+        let store = PendingSendStore(storage: storage)
+        let existing = try store.create(items: [
+            PendingSendItem(
+                photoID: photos[0].id,
+                variant: .original,
+                originalFilename: photos[0].originalFilename,
+                originalSHA256: SyncPayload.sha256Hex(for: img1),
+                byteCount: img1.count,
+                confirmed: false
+            )
+        ])
+
+        let network = LoopbackNearbyNetwork()
+        let sender = FrameSync(
+            library: library,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let plan = TestFixtures.localPlan(for: library)
+        plan.useOriginals()
+        let peer = SyncPeer(id: "peer-receiver", displayName: "iPad")
+
+        // 1. 已有未完成紀錄時，新傳送絕不可無聲覆蓋，且不應送出任何連線邀請
+        let blockedDelivery = Delivery()
+        blockedDelivery.select(.nearbyPeer(peer), photos: photos)
+        await blockedDelivery.send(plan: plan, session: sender)
+        XCTAssertNotNil(blockedDelivery.error)
+        XCTAssertTrue(network.sentControlEvents.isEmpty)
+        if case .pending(let stillThere) = sender.loadPendingSend() {
+            XCTAssertEqual(stillThere.batchID, existing.batchID)
+        } else {
+            XCTFail("Existing pending record should not be overwritten")
+        }
+
+        // 2. abandon() 只清續傳紀錄，不動相庫與檔案
+        blockedDelivery.abandon(session: sender)
+        XCTAssertEqual(sender.loadPendingSend(), .none)
+        XCTAssertEqual(library.photos.count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.originalURL(for: photos[0].originalFilename).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.originalURL(for: photos[1].originalFilename).path))
+
+        // 3. 存檔失敗時停止傳送並顯示安全錯誤（以唯讀目錄模擬無法寫入 pending-send.json）
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        let failDelivery = Delivery()
+        failDelivery.select(.nearbyPeer(peer), photos: photos)
+        await failDelivery.send(plan: plan, session: sender)
+        XCTAssertNotNil(failDelivery.error)
+        XCTAssertTrue(network.sentControlEvents.isEmpty)
+        XCTAssertEqual(sender.loadPendingSend(), .none)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+
+        // 4. 損毀紀錄時，載入須備份並提供安全提示
+        try Data("{ bad pending json".utf8).write(to: store.fileURL, options: [.atomic])
+        guard case .corrupted(let msg, let backupURL) = sender.loadPendingSend() else {
+            return XCTFail("Expected corrupted result")
+        }
+        XCTAssertFalse(msg.isEmpty)
+        XCTAssertNotNil(backupURL)
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(3),
+        _ condition: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                throw URLError(.timedOut)
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 }
