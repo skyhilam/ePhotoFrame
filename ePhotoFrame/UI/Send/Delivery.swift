@@ -262,6 +262,7 @@ final class Delivery {
     // MARK: - Private Helpers
 
     private static let saveFailure = "未能儲存續傳進度。請檢查裝置的可用空間，關閉後再試。"
+    private static let sendSaveFailure = "未能儲存續傳進度，已停止傳送餘下相片。請檢查裝置可用空間後再繼續傳送。"
 
     private func matchesPendingBatch(in session: FrameSync) -> Bool {
         let result = session.loadPendingSend()
@@ -524,6 +525,8 @@ final class Delivery {
         }
 
         var persistenceErrorDuringSend: String?
+        var sendTask: Task<SyncState, Never>?
+        var disconnectTask: Task<Void, Never>?
         session.beginNearbySend(count: validSelections.count)
         session.activePendingPhotoIDs = Set(validSelections.map(\.photoID))
         session.onPendingSendConfirmed = { [weak self] updatedRecord in
@@ -531,21 +534,39 @@ final class Delivery {
             self?.apply(record: updatedRecord)
         }
         session.onPendingSendPersistenceError = { _ in
-            persistenceErrorDuringSend = Self.saveFailure
+            if persistenceErrorDuringSend == nil {
+                persistenceErrorDuringSend = Self.sendSaveFailure
+            }
+            sendTask?.cancel()
+            if disconnectTask == nil {
+                disconnectTask = Task { @MainActor in
+                    session.nearby.disconnect()
+                }
+            }
         }
 
         defer {
+            disconnectTask?.cancel()
             session.activePendingPhotoIDs = nil
             session.onPendingSendConfirmed = nil
             session.onPendingSendPersistenceError = nil
             session.endNearbySend()
         }
 
-        let outcome = await session.sync.send(
-            selections: validSelections,
-            via: .nearby,
-            to: destination
-        )
+        let task = Task { @MainActor in
+            await session.sync.send(
+                selections: validSelections,
+                via: .nearby,
+                to: destination
+            )
+        }
+        sendTask = task
+
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
 
         if let persistenceErrorDuringSend {
             if case .pending(let latest) = session.pendingSendStore.load() {
@@ -594,7 +615,7 @@ final class Delivery {
                     do {
                         _ = try session.pendingSendStore.markConfirmed(photoID: photoID, sha256: sha)
                     } catch {
-                        persistenceErrorDuringSend = Self.saveFailure
+                        persistenceErrorDuringSend = Self.sendSaveFailure
                         break
                     }
                 }

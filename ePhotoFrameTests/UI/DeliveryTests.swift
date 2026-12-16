@@ -937,7 +937,7 @@ final class DeliveryTests: XCTestCase {
         let failDelivery = Delivery()
         failDelivery.select(.nearbyPeer(peer), photos: photos)
         await failDelivery.send(plan: plan, session: sender)
-        XCTAssertNotNil(failDelivery.error)
+        XCTAssertEqual(failDelivery.error, "未能儲存續傳進度。請檢查裝置的可用空間，關閉後再試。")
         XCTAssertTrue(network.sentControlEvents.isEmpty)
         XCTAssertEqual(sender.loadPendingSend(), .none)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
@@ -949,6 +949,225 @@ final class DeliveryTests: XCTestCase {
         }
         XCTAssertFalse(msg.isEmpty)
         XCTAssertNotNil(backupURL)
+    }
+
+    private static let sendInterruptedSaveMessage =
+        "未能儲存續傳進度，已停止傳送餘下相片。請檢查裝置可用空間後再繼續傳送。"
+
+    private func makeNearbyLibraries(prefix: String) throws -> (
+        senderDir: URL,
+        senderLibrary: LibraryStore,
+        receiverLibrary: LibraryStore,
+        photos: [Photo]
+    ) {
+        let senderDir = try TestFixtures.makeTemporaryDirectory(prefix: "\(prefix)Sender")
+        let receiverDir = try TestFixtures.makeTemporaryDirectory(prefix: "\(prefix)Receiver")
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: senderDir.path)
+            try? FileManager.default.removeItem(at: senderDir)
+            try? FileManager.default.removeItem(at: receiverDir)
+        }
+
+        let senderLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: senderDir))
+        let photos = try senderLibrary.add(imageDataList: [
+            TestFixtures.makeImageData(width: 64, height: 48, color: .red),
+            TestFixtures.makeImageData(width: 64, height: 48, color: .green),
+            TestFixtures.makeImageData(width: 64, height: 48, color: .blue)
+        ])
+        let receiverLibrary = LibraryStore(storage: PhotoStorage(baseDirectory: receiverDir))
+        return (senderDir, senderLibrary, receiverLibrary, photos)
+    }
+
+    private func connectNearbyPair(
+        senderLibrary: LibraryStore,
+        receiverLibrary: LibraryStore,
+        network: LoopbackNearbyNetwork = LoopbackNearbyNetwork()
+    ) async throws -> (network: LoopbackNearbyNetwork, sender: FrameSync, receiver: FrameSync, peer: SyncPeer) {
+        let senderSession = FrameSync(
+            library: senderLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network.senderEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        let receiverSession = FrameSync(
+            library: receiverLibrary,
+            player: SlideshowController(clock: MockSlideshowClock()),
+            adapter: network.receiverEndpoint,
+            cloud: FakeSyncTransport(kind: .iCloudDrive)
+        )
+        receiverSession.setVisibility(true)
+        senderSession.sync.startNearbyBrowsing()
+        try await waitUntil { !senderSession.peers.isEmpty }
+        let peer = try XCTUnwrap(senderSession.peers.first)
+        return (network, senderSession, receiverSession, peer)
+    }
+
+    private func acceptAndAwaitNearbySend(
+        receiverSession: FrameSync,
+        expectedInvitationCount: Int? = nil,
+        timeout: Duration = .seconds(5),
+        operation: @escaping @MainActor () async -> Void
+    ) async throws {
+        var completedWithinTimeout = false
+        let sendTask = Task {
+            await operation()
+            completedWithinTimeout = true
+        }
+        defer { sendTask.cancel() }
+
+        try await waitUntil { receiverSession.invitation != nil }
+        let invitation = try XCTUnwrap(receiverSession.invitation)
+        if let expectedInvitationCount {
+            XCTAssertEqual(receiverSession.count(for: invitation), expectedInvitationCount)
+        }
+        receiverSession.accept(invitation)
+        try await waitUntil(timeout: timeout) { completedWithinTimeout }
+        await sendTask.value
+    }
+
+    func testPersistenceFailureDuringNearbySendStopsRemainingTransfers() async throws {
+        let setup = try makeNearbyLibraries(prefix: "PersistFail")
+        let plan = TestFixtures.localPlan(for: setup.senderLibrary)
+        plan.useOriginals()
+
+        let network = LoopbackNearbyNetwork()
+        var lockedOnFirstResource = false
+        network.onResourceBeforeSenderCompletion = { resourceName in
+            guard !lockedOnFirstResource, resourceName.contains(setup.photos[0].id.uuidString) else { return }
+            lockedOnFirstResource = true
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: setup.senderDir.path)
+        }
+
+        let pair = try await connectNearbyPair(
+            senderLibrary: setup.senderLibrary,
+            receiverLibrary: setup.receiverLibrary,
+            network: network
+        )
+        let testDelivery = Delivery()
+        testDelivery.select(.nearbyPeer(pair.peer), photos: setup.photos)
+
+        try await acceptAndAwaitNearbySend(receiverSession: pair.receiver) {
+            await testDelivery.send(plan: plan, session: pair.sender)
+        }
+
+        XCTAssertTrue(lockedOnFirstResource)
+        XCTAssertLessThan(setup.receiverLibrary.photos.count, setup.photos.count)
+        XCTAssertEqual(network.sentResourceNames.count, 1)
+        XCTAssertEqual(network.sentControlEvents.filter { $0 == "manifest" }.count, 1)
+        XCTAssertEqual(testDelivery.error, Self.sendInterruptedSaveMessage)
+        XCTAssertFalse(testDelivery.isSending)
+        XCTAssertFalse(pair.sender.sendingNearby)
+        XCTAssertNil(pair.sender.activePendingPhotoIDs)
+        XCTAssertNil(pair.sender.onPendingSendConfirmed)
+        XCTAssertNil(pair.sender.onPendingSendPersistenceError)
+        XCTAssertEqual(testDelivery.total, setup.photos.count)
+        XCTAssertEqual(testDelivery.confirmed, 0)
+        XCTAssertEqual(testDelivery.remaining, setup.photos.map(\.id))
+
+        guard case .pending(let pendingOnDisk) = pair.sender.loadPendingSend() else {
+            return XCTFail("Expected .pending record on disk after persistence failure")
+        }
+        XCTAssertEqual(pendingOnDisk.items.map(\.confirmed), [false, false, false])
+        XCTAssertEqual(testDelivery.remaining, pendingOnDisk.unconfirmedItems.map(\.photoID))
+    }
+
+    func testPersistenceFailureAfterPartialConfirmPreservesConfirmedAndFailedBranchSaveError() async throws {
+        let setup = try makeNearbyLibraries(prefix: "PartialPersist")
+        let plan = TestFixtures.localPlan(for: setup.senderLibrary)
+        plan.useOriginals()
+
+        let network = LoopbackNearbyNetwork()
+        var lockedOnSecondResource = false
+        network.onResourceBeforeSenderCompletion = { resourceName in
+            guard !lockedOnSecondResource, resourceName.contains(setup.photos[1].id.uuidString) else { return }
+            lockedOnSecondResource = true
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: setup.senderDir.path)
+        }
+
+        let pair = try await connectNearbyPair(
+            senderLibrary: setup.senderLibrary,
+            receiverLibrary: setup.receiverLibrary,
+            network: network
+        )
+        let testDelivery = Delivery()
+        testDelivery.select(.nearbyPeer(pair.peer), photos: setup.photos)
+
+        try await acceptAndAwaitNearbySend(receiverSession: pair.receiver) {
+            await testDelivery.send(plan: plan, session: pair.sender)
+        }
+
+        XCTAssertTrue(lockedOnSecondResource)
+        XCTAssertEqual(network.sentResourceNames.count, 2)
+        XCTAssertEqual(setup.receiverLibrary.photos.count, 2)
+        XCTAssertEqual(testDelivery.error, Self.sendInterruptedSaveMessage)
+        XCTAssertFalse(testDelivery.isSending)
+        XCTAssertEqual(testDelivery.total, 3)
+        XCTAssertEqual(testDelivery.confirmed, 1)
+        XCTAssertEqual(testDelivery.remaining, [setup.photos[1].id, setup.photos[2].id])
+
+        guard case .pending(let pendingOnDisk) = pair.sender.loadPendingSend() else {
+            return XCTFail("Expected .pending record on disk")
+        }
+        XCTAssertEqual(pendingOnDisk.items.map(\.confirmed), [true, false, false])
+
+        // 恢復可寫權限後，繼續傳送並驗證接收端 ledger 去重不重複匯入第 2 張
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: setup.senderDir.path)
+        pair.receiver.closeReceipt()
+
+        let resumedPair = try await connectNearbyPair(
+            senderLibrary: setup.senderLibrary,
+            receiverLibrary: setup.receiverLibrary
+        )
+        testDelivery.resume(pendingOnDisk, session: resumedPair.sender)
+        testDelivery.selectDestination(.nearbyPeer(resumedPair.peer))
+
+        try await acceptAndAwaitNearbySend(receiverSession: resumedPair.receiver, expectedInvitationCount: 2) {
+            await testDelivery.send(session: resumedPair.sender)
+        }
+
+        XCTAssertTrue(testDelivery.fullyConfirmed)
+        XCTAssertEqual(setup.receiverLibrary.photos.count, 3)
+        XCTAssertEqual(resumedPair.sender.loadPendingSend(), .none)
+    }
+
+    func testFailedOutcomeMarkConfirmedPersistenceFailureUsesSendInterruptedSaveMessage() async throws {
+        let setup = try makeNearbyLibraries(prefix: "FailedBranch")
+        let plan = TestFixtures.localPlan(for: setup.senderLibrary)
+        plan.useOriginals()
+
+        let network = LoopbackNearbyNetwork()
+        network.disconnectAfterResourceSendCount = 2
+        var lockedOnFirstResource = false
+        network.onResourceBeforeSenderCompletion = { resourceName in
+            guard !lockedOnFirstResource, resourceName.contains(setup.photos[0].id.uuidString) else { return }
+            lockedOnFirstResource = true
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: setup.senderDir.path)
+        }
+
+        let pair = try await connectNearbyPair(
+            senderLibrary: setup.senderLibrary,
+            receiverLibrary: setup.receiverLibrary,
+            network: network
+        )
+        // 模擬即時 ACK 回調未寫入，留待 .failed 分支補寫入時才遇到磁碟失敗
+        pair.sender.sync.onPhotoConfirmed = nil
+
+        let testDelivery = Delivery()
+        testDelivery.select(.nearbyPeer(pair.peer), photos: setup.photos)
+
+        try await acceptAndAwaitNearbySend(receiverSession: pair.receiver) {
+            await testDelivery.send(plan: plan, session: pair.sender)
+        }
+
+        XCTAssertTrue(lockedOnFirstResource)
+        XCTAssertEqual(testDelivery.error, Self.sendInterruptedSaveMessage)
+        XCTAssertFalse(testDelivery.isSending)
+        XCTAssertEqual(testDelivery.confirmed, 0)
+        XCTAssertEqual(testDelivery.remaining, setup.photos.map(\.id))
+        guard case .pending(let diskRecord) = pair.sender.loadPendingSend() else {
+            return XCTFail("Expected .pending record on disk")
+        }
+        XCTAssertEqual(diskRecord.items.map(\.confirmed), [false, false, false])
     }
 
     private func waitUntil(

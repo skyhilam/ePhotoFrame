@@ -243,7 +243,7 @@ public enum PendingSendStoreError: LocalizedError, Equatable, Sendable {
         case .shaMismatch:
             return "確認回執的檔案指紋與續傳紀錄不一致，已忽略此次確認。"
         case .persistenceFailed(let detail):
-            return "未能寫入本機續傳紀錄（\(detail)），為避免資料不一致已停止傳送。"
+            return "未能寫入本機續傳紀錄（\(detail)）。"
         }
     }
 }
