@@ -14,7 +14,9 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertEqual(PoseStyle.slim.subtitle, "自然挺身、適度收腰腹，修飾手臂及腿部線條。")
         XCTAssertEqual(PoseStyle.posture.subtitle, "改善寒背、圓肩及站姿，只調整肩膊以下；未選修身時保持原有身形。")
         XCTAssertEqual(PoseStyle.sculpt.subtitle, "腰線更俐落、腿部修長、時尚人像比例，仍要自然可信。")
-        XCTAssertEqual(PoseStyle.arrange.subtitle, "改善手腳位置、重心及拍照角度，保留場景構圖和動作意圖。")
+        XCTAssertEqual(PoseStyle.arrange.subtitle, "微調手腳位置及重心，保留原有視角和動作意圖。")
+        XCTAssertFalse(PoseStyle.arrange.subtitle.contains("拍照角度"))
+        XCTAssertTrue(PoseStyle.arrange.subtitle.contains("視角"))
 
         XCTAssertEqual(EnhancementOptionKind.allCases, [.quality, .expand, .pose])
         XCTAssertEqual(EnhancementOptionKind.visibleCases, [.pose])
