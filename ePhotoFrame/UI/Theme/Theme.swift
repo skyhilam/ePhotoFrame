@@ -25,6 +25,13 @@ enum Theme {
         )
     }
 
+    // Status foregrounds on the gallery canvas in both system appearances.
+    enum Status {
+        static let success = Color(red: 0.52, green: 0.88, blue: 0.72)
+        static let warning = Color(red: 1, green: 0.77, blue: 0.46)
+        static let danger = Color(red: 1, green: 0.60, blue: 0.58)
+    }
+
     enum Space {
         static let xs: CGFloat = 4
         static let sm: CGFloat = 8
@@ -44,6 +51,8 @@ enum Theme {
     }
 
     enum Typography {
+        static let status = Font.title2.bold()
+        static let body = Font.subheadline
         static let title = Font.title3.bold()
         static let action = Font.headline
         static let label = Font.subheadline.weight(.semibold)

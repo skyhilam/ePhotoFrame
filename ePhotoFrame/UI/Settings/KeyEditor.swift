@@ -6,7 +6,7 @@ struct KeyEditor: View {
     let connection: RouteSettings?
     private var check: KeyConnectionCheck? { connection?.check }
     @State private var draft = ""
-    @State private var suffix: String?
+    @State private var hasKey = false
     @State private var issue: String?
     @State private var confirmDelete = false
     @State private var deleted = false
@@ -22,20 +22,22 @@ struct KeyEditor: View {
             Label("Gemini API Key", systemImage: "key")
                 .font(Theme.Typography.action)
                 .accessibilityAddTraits(.isHeader)
-            if let suffix {
-                Label("已儲存 · •••• \(suffix)", systemImage: "checkmark.circle")
+            if hasKey {
+                Label("已儲存", systemImage: "checkmark.circle")
+                    .foregroundStyle(Theme.Status.success)
                     .font(Theme.Typography.label)
                     .privacySensitive()
             } else if deleted {
                 Label("已刪除 API Key", systemImage: "checkmark.circle")
             }
-            SecureField(suffix == nil ? "輸入 API Key" : "輸入新 Key 以更換", text: $draft)
+            SecureField(hasKey ? "輸入新 Key 以更換" : "輸入 API Key", text: $draft)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .privacySensitive()
                 .submitLabel(.done)
                 .onSubmit(save)
                 .padding(Theme.Space.md)
+                .frame(minHeight: Theme.Space.tap)
                 .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
             if let issue {
                 Label(issue, systemImage: "exclamationmark.triangle")
@@ -48,7 +50,7 @@ struct KeyEditor: View {
                 .buttonStyle(GoldButtonStyle())
                 .disabled(empty)
                 .opacity(empty ? 0.5 : 1)
-            if let connection, suffix != nil {
+            if let connection, hasKey {
                 Divider()
                 if let route = connection.checkRoute {
                     connectionSection(connection, route: route)
@@ -61,21 +63,23 @@ struct KeyEditor: View {
             }
             Link(destination: URL(string: "https://aistudio.google.com/apikey")!) {
                 Label("前往 Google AI Studio 取得 Key", systemImage: "arrow.up.right.square")
+                    .frame(minHeight: Theme.Space.tap)
             }
             .font(Theme.Typography.label)
-            .frame(minHeight: Theme.Space.tap)
-            if suffix != nil {
-                Button("刪除 Key", role: .destructive) { confirmDelete = true }
-                    .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
-                    .confirmationDialog("刪除此裝置的 API Key？", isPresented: $confirmDelete, titleVisibility: .visible) {
-                        Button("刪除 Key", role: .destructive) { delete() }
-                        Button("取消", role: .cancel) {}
-                    }
+            if hasKey {
+                Button(role: .destructive) { confirmDelete = true } label: {
+                    Text("刪除 Key").frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                }
+                .foregroundStyle(Theme.Status.danger)
+                .confirmationDialog("刪除此裝置的 API Key？", isPresented: $confirmDelete, titleVisibility: .visible) {
+                    Button("刪除 Key", role: .destructive) { delete() }
+                    Button("取消", role: .cancel) {}
+                }
             }
         }
         .padding(Theme.Space.gutter)
         .galleryPanel()
-        .onAppear { readSuffix() }
+        .onAppear { readStatus() }
         .onDisappear {
             draft = ""
             check?.keyChanged()
@@ -111,19 +115,19 @@ struct KeyEditor: View {
             .buttonStyle(.bordered)
             .tint(Theme.Accent.gold)
             .disabled(checking)
-            .accessibilityHint("\(copy.destination)。\(copy.check)")
+            .accessibilityHint(copy.checkHint)
             if state != .idle && !checking {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Label(state.title, systemImage: state == .success ? "checkmark.circle" : "exclamationmark.circle")
+                    Label(check.title, systemImage: state == .success ? "checkmark.circle" : "exclamationmark.circle")
                         .font(Theme.Typography.label)
-                        .foregroundStyle(state == .success ? Theme.Text.primary : Theme.Accent.gold)
+                        .foregroundStyle(state == .success ? Theme.Status.success : Theme.Status.warning)
                     Text(state.detail)
                         .font(.subheadline)
                         .foregroundStyle(Theme.Text.secondary)
                 }
                 .padding(.top, Theme.Space.xs)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(state.accessibilityLabel)
+                .accessibilityLabel(check.accessibilityLabel)
             }
             if case .failure(.rejected(.locationUnsupported, _)) = state {
                 Link(destination: GeminiErrorCategory.availableRegionsURL) {
@@ -135,18 +139,18 @@ struct KeyEditor: View {
         }
         .onChange(of: state) { _, newState in
             guard newState != .idle else { return }
-            AccessibilityNotification.Announcement(newState.accessibilityLabel).post()
+            AccessibilityNotification.Announcement(check.accessibilityLabel).post()
         }
     }
 
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    private func readSuffix() {
+    private func readStatus() {
         do {
-            suffix = try store.loadAPIKey().map { $0.count > 4 ? String($0.suffix(4)) : "" }
+            hasKey = try store.loadAPIKey()?.isEmpty == false
             issue = nil
         } catch {
-            suffix = nil
+            hasKey = false
             issue = "無法讀取 Keychain，請解鎖裝置後再試。"
         }
     }
@@ -158,8 +162,8 @@ struct KeyEditor: View {
             check?.keyChanged()
             draft = ""
             deleted = false
-            readSuffix()
-            if suffix != nil && issue == nil { onSave?() }
+            readStatus()
+            if hasKey && issue == nil { onSave?() }
         } catch {
             issue = "未能儲存 Key，請解鎖裝置後再試。"
         }
@@ -169,7 +173,7 @@ struct KeyEditor: View {
         do {
             try store.deleteAPIKey()
             check?.keyChanged()
-            suffix = nil
+            hasKey = false
             draft = ""
             issue = nil
             deleted = true

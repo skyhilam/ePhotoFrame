@@ -703,6 +703,28 @@ final class GeminiImageClientTests: XCTestCase {
         }
     }
 
+    func testHTTP400CheckAndEnhanceUseOnlyTheConfirmedRoute() async throws {
+        let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.invalid:8443/edge")
+        for route in [GeminiRoute.direct, .custom(base)] {
+            MockURLProtocol.setHandler { request, _ in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (response, Data(#"{"error":{"status":"INVALID_ARGUMENT"}}"#.utf8))
+            }
+            do {
+                try await client.checkModelAccess(apiKey: "mock-key", route: route)
+                XCTFail("Expected HTTP 400")
+            } catch AIError.rejected(status: 400, category: _) {}
+            await assertError(apiKey: "mock-key", route: route) { error in
+                guard case .rejected(status: 400, category: _) = error else {
+                    return XCTFail("Expected HTTP 400")
+                }
+            }
+            let requests = MockURLProtocol.requests().map(\.request)
+            XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST"])
+            XCTAssertEqual(requests.map(\.url), [route.modelURL(GeminiImageClient.modelName), route.interactionsURL])
+        }
+    }
+
     func testFailuresMakeSingleRequestWithoutCrossHostFallback() async throws {
         let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
         let routes: [GeminiRoute] = [.direct, .custom(customBase)]
