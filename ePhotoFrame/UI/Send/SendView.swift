@@ -34,6 +34,7 @@ struct SendView: View {
             }
         }
         .interactiveDismissDisabled(plan.step == .sending || plan.step == .processing)
+        .onChange(of: plan.step) { _, _ in editingKey = false }
         .task(id: plan.step) { [step = plan.step] in
             guard !Task.isCancelled else { return }
             switch step {
@@ -65,6 +66,16 @@ struct SendView: View {
         case .missingKey:
             heading("修圖需要 API Key", symbol: "key")
             Text(plan.issue)
+            Label(
+                "API Key 只存於本機 Keychain；如你同意修圖，Key 與相片會經第三方代理（\(GeminiImageClient.proxyHost)）轉交 Google。",
+                systemImage: "network"
+            )
+            .font(.subheadline)
+            .foregroundStyle(Theme.Text.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Space.gutter)
+            .galleryPanel()
             keyButton
             originalsButton
         case .consent:
@@ -72,7 +83,7 @@ struct SendView: View {
         case .processing:
             currentThumbnail
             progress("Google Gemini 正在修圖", done: plan.processed, total: plan.uploads.count)
-            Text("取消會停止餘下的修圖。已送出的請求仍可能收費。")
+            Text("正經第三方代理（\(GeminiImageClient.proxyHost)）轉交 Google 處理。取消會停止餘下的修圖，已送出的請求仍可能收費。")
                 .foregroundStyle(Theme.Text.secondary)
             Button("取消修圖", action: close)
                 .frame(minHeight: Theme.Space.tap)
@@ -81,16 +92,48 @@ struct SendView: View {
             heading(plan.checked < plan.photos.count ? "無法檢查相片" : "第 \(plan.processed + 1) 張修圖失敗",
                     symbol: "exclamationmark.triangle")
             Text(plan.issue)
+            if !plan.needsKey && (plan.issueSuggestion != nil || plan.issueCategory == .locationUnsupported) {
+                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    if let suggestion = plan.issueSuggestion {
+                        Label(suggestion, systemImage: "lightbulb")
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.Text.secondary)
+                    }
+                    if plan.issueCategory == .locationUnsupported {
+                        Link(destination: GeminiErrorCategory.availableRegionsURL) {
+                            Label("查看 Google 支援地區", systemImage: "arrow.up.right.square")
+                        }
+                        .font(Theme.Typography.label)
+                        .frame(minHeight: Theme.Space.tap)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(.leading)
+                .padding(Theme.Space.gutter)
+                .galleryPanel()
+            }
             if plan.needsKey { keyButton }
-            if plan.checked == plan.photos.count {
-                Text("重試會再次向 Google 提交這張相片，可能會收費。")
+            if plan.checked == plan.photos.count && plan.issueAllowsRetry {
+                Text("按「重試」會經第三方代理（\(GeminiImageClient.proxyHost)）將已儲存的 API Key 和這張相片再次轉交 Google，可能會收費。")
                     .font(.subheadline)
                     .foregroundStyle(Theme.Text.secondary)
             }
-            Button("重試", systemImage: "arrow.clockwise") { plan.resume(skipCurrent: false) }
-                .buttonStyle(GoldButtonStyle())
-            Button("這張改用原相") { plan.resume(skipCurrent: true) }
-                .frame(minHeight: Theme.Space.tap)
+            if plan.issueAllowsRetry {
+                if plan.issueRecommendsRetry && !plan.needsKey {
+                    Button("重試", systemImage: "arrow.clockwise") { plan.resume(skipCurrent: false) }
+                        .buttonStyle(GoldButtonStyle())
+                } else {
+                    Button("重試", systemImage: "arrow.clockwise") { plan.resume(skipCurrent: false) }
+                        .frame(minHeight: Theme.Space.tap)
+                }
+            }
+            if plan.needsKey || (plan.issueAllowsRetry && plan.issueRecommendsRetry) {
+                Button("這張改用原相") { plan.resume(skipCurrent: true) }
+                    .frame(minHeight: Theme.Space.tap)
+            } else {
+                Button("這張改用原相") { plan.resume(skipCurrent: true) }
+                    .buttonStyle(GoldButtonStyle())
+            }
             originalsButton
         case .review:
             ComparisonView(plan: plan)
@@ -124,7 +167,7 @@ struct SendView: View {
                 }
                 .multilineTextAlignment(.leading)
             } else {
-                Button("輸入 Key", systemImage: "key") { editingKey = true }
+                Button(plan.step == .missingKey ? "輸入 Key" : "更換 Key", systemImage: "key") { editingKey = true }
                     .buttonStyle(GoldButtonStyle())
             }
         }
@@ -166,12 +209,15 @@ struct SendView: View {
             .defaultScrollAnchor(.center, for: .alignment)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("將上傳的 \(plan.uploads.count) 張原相")
-            Text("同意後，會將 \(plan.uploads.count) 張原相上傳至 Google Gemini 處理。修圖完成後，你可以逐張比較，再選擇傳送版本。")
+            Text("修圖完成後，你可以逐張比較，再選擇傳送版本。")
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 Label("可能會使用你的 API 額度或產生費用。", systemImage: "creditcard")
                     .font(Theme.Typography.action)
                 Divider()
-                Label("已有 \(plan.edits.count) 張修圖設定不變，會重用本機版本，不會再次上傳或收費。", systemImage: "arrow.triangle.2.circlepath")
+                Label("同意後，第三方代理（\(GeminiImageClient.proxyHost)）會將你的 API Key 和這 \(plan.uploads.count) 張原相轉交 Google Gemini。Key 須列入代理白名單。失敗時不會自動重新提交。", systemImage: "network")
+                if !plan.edits.isEmpty {
+                    Label("另有 \(plan.edits.count) 張會重用本機版本，不會再次上傳或收費。", systemImage: "arrow.triangle.2.circlepath")
+                }
                 Label("請求設為 store: false，要求 Google 不儲存這次互動。原相會保留在裝置。", systemImage: "lock.shield")
             }
             .font(.subheadline)

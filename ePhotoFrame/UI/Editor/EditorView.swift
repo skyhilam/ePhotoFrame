@@ -114,10 +114,13 @@ struct EditorView: View {
     }
 
     private var privacyNote: some View {
-        Label("原相保留於裝置 · AI 修圖需上傳至 Google", systemImage: "checkmark.shield")
-            .font(Theme.Typography.detail)
-            .foregroundStyle(Theme.Text.secondary)
-            .multilineTextAlignment(.center)
+        Label(
+            "原相保留於裝置 · AI 修圖需同意並經第三方代理（\(GeminiImageClient.proxyHost)）將相片與 Key 轉交 Google",
+            systemImage: "checkmark.shield"
+        )
+        .font(Theme.Typography.detail)
+        .foregroundStyle(Theme.Text.secondary)
+        .multilineTextAlignment(.center)
     }
 
     private var sendButton: some View {
