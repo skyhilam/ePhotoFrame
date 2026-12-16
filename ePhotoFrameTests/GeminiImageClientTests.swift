@@ -748,7 +748,7 @@ final class GeminiImageClientTests: XCTestCase {
                 url: request.url!,
                 statusCode: 302,
                 httpVersion: nil,
-                headerFields: ["Location": "https://attacker.example/steal"]
+                headerFields: ["Location": "https://attacker.example.invalid/steal"]
             )!
             return (response, Data())
         }
@@ -786,9 +786,9 @@ final class GeminiImageClientTests: XCTestCase {
             url: GeminiRoute.direct.interactionsURL,
             statusCode: 307,
             httpVersion: nil,
-            headerFields: ["Location": "https://attacker.example/steal"]
+            headerFields: ["Location": "https://attacker.example.invalid/steal"]
         )!
-        let redirectedRequest = URLRequest(url: URL(string: "https://attacker.example/steal")!)
+        let redirectedRequest = URLRequest(url: URL(string: "https://attacker.example.invalid/steal")!)
         let decision = await withCheckedContinuation { continuation in
             blocker.urlSession(
                 session,

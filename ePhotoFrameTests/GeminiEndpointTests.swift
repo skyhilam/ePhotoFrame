@@ -160,7 +160,7 @@ final class GeminiEndpointTests: XCTestCase {
             ("https://proxy.example.invalid/v1beta#", .fragmentNotAllowed),
             ("https://proxy.example.invalid\\v1beta", .backslashNotAllowed),
             ("https://evil.invalid\\@proxy.example.invalid", .backslashNotAllowed),
-            ("https://proxy.example .invalid", .whitespaceOrControlCharacters),
+            ("https://proxy.example.invalid x.invalid", .whitespaceOrControlCharacters),
             ("https://proxy.example.invalid/v1 beta", .whitespaceOrControlCharacters),
             ("https://proxy.example.invalid/v1beta\u{0007}", .whitespaceOrControlCharacters),
             ("https://proxy.example.invalid/%761beta", .percentEncodingNotAllowed),
@@ -168,6 +168,8 @@ final class GeminiEndpointTests: XCTestCase {
             ("https://例子.invalid", .nonASCIIOrIDNNotAllowed),
             ("https://proxy.example.invalid/路徑", .nonASCIIOrIDNNotAllowed),
             ("https://xn--fsq.invalid", .nonASCIIOrIDNNotAllowed),
+            // 刻意的主機允許清單例外：localhost 與單段主機 proxy 僅用作拒絕驗證（.invalidHost），
+            // 驗證單段／本機名稱會被拒絕；並非真實主機，亦不會發出任何請求。
             ("https://localhost", .invalidHost),
             ("https://proxy", .invalidHost),
             ("https://proxy.example.invalid.", .invalidHost),
@@ -176,6 +178,11 @@ final class GeminiEndpointTests: XCTestCase {
             ("https://-proxy.example.invalid", .invalidHost),
             ("https://proxy-.example.invalid", .invalidHost),
             ("https://my_proxy.example.invalid", .invalidHost),
+            // 刻意的主機允許清單例外：以下 IP 位址與數字 TLD 僅用作拒絕驗證（.ipAddressNotAllowed），
+            // 屬 loopback（127.0.0.1、127.1、127.0.1、2130706433、0x7f…、0177…、[::1]、::1）、
+            // RFC 5737 TEST-NET-1（192.0.2.1、[::ffff:192.0.2.1]、::ffff:192.0.2.1）、
+            // RFC 3849 文件 IPv6（[2001:db8::1]）或數字 TLD（proxy.invalid.123）測試向量，
+            // 並非真實主機，亦不會發出任何請求。
             ("https://127.0.0.1", .ipAddressNotAllowed),
             ("https://192.0.2.1/v1beta", .ipAddressNotAllowed),
             ("https://127.1", .ipAddressNotAllowed),
@@ -192,7 +199,7 @@ final class GeminiEndpointTests: XCTestCase {
             ("https://[2001:db8::1]:8443/v1beta", .ipAddressNotAllowed),
             ("https://::1", .ipAddressNotAllowed),
             ("https://::ffff:192.0.2.1", .ipAddressNotAllowed),
-            ("https://proxy.example.123", .ipAddressNotAllowed),
+            ("https://proxy.invalid.123", .ipAddressNotAllowed),
             ("https://proxy.example.invalid:0", .invalidPort),
             ("https://proxy.example.invalid:65536", .invalidPort),
             ("https://proxy.example.invalid:abc", .invalidPort),
