@@ -122,7 +122,7 @@ public enum PoseStyle: String, CaseIterable, Codable, Sendable, Identifiable {
         case .sculpt:
             return "腰線更俐落、腿部修長、時尚人像比例，仍要自然可信。"
         case .arrange:
-            return "改善手腳位置、重心及拍照角度，保留場景構圖和動作意圖。"
+            return "微調手腳位置及重心，保留原有視角和動作意圖。"
         }
     }
 
