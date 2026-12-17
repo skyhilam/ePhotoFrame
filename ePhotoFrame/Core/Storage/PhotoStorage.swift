@@ -143,11 +143,18 @@ public protocol PhotoStoring: AnyObject, Sendable {
     func cleanupUnreferencedFiles(referencedOriginals: Set<String>, referencedProcessed: Set<String>)
 }
 
+public extension PhotoStoring {
+    var candidatesDirectory: URL {
+        baseDirectory.appendingPathComponent(PoseCandidateStore.candidatesDirectoryName, isDirectory: true)
+    }
+}
+
 /// 以 Application Support/ePhotoFrame/ 為基礎的原子落盤儲存實作。
 public final class PhotoStorage: PhotoStoring, @unchecked Sendable {
     public let baseDirectory: URL
     public let originalsDirectory: URL
     public let processedDirectory: URL
+    public let candidatesDirectory: URL
     public let libraryFileURL: URL
 
     private let fileManager: FileManager
@@ -168,6 +175,7 @@ public final class PhotoStorage: PhotoStoring, @unchecked Sendable {
         self.baseDirectory = baseDirectory
         self.originalsDirectory = baseDirectory.appendingPathComponent("originals", isDirectory: true)
         self.processedDirectory = baseDirectory.appendingPathComponent("processed", isDirectory: true)
+        self.candidatesDirectory = baseDirectory.appendingPathComponent(PoseCandidateStore.candidatesDirectoryName, isDirectory: true)
         self.libraryFileURL = baseDirectory.appendingPathComponent("library.json", isDirectory: false)
         self.fileManager = fileManager
 

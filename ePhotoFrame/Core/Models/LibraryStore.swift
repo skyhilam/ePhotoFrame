@@ -185,6 +185,7 @@ public final class LibraryStore {
         }
 
         persistAndCleanup()
+        PoseCandidateStore.discardRuns(forPhotoID: id, in: storage.baseDirectory)
     }
 
     public func removeSelected() {
@@ -246,6 +247,7 @@ public final class LibraryStore {
         recordUndoSnapshot()
         photos[index] = updated
         persistAndCleanup()
+        PoseCandidateStore.discardRuns(forPhotoID: id, in: storage.baseDirectory)
     }
 
     /// 設定單張相片的「自然修姿」開關及多選組合，並標記為已個別設定。若 styles 為空集則視同關閉並保留上一次非空組合。
@@ -266,6 +268,7 @@ public final class LibraryStore {
         recordUndoSnapshot()
         photos[index] = updated
         persistAndCleanup()
+        PoseCandidateStore.discardRuns(forPhotoID: id, in: storage.baseDirectory)
     }
 
     /// 設定單張相片的「自然修姿」開關及互斥意圖檔位，並標記為已個別設定。
@@ -281,6 +284,7 @@ public final class LibraryStore {
         recordUndoSnapshot()
         photos[index] = updated
         persistAndCleanup()
+        PoseCandidateStore.discardRuns(forPhotoID: id, in: storage.baseDirectory)
     }
 
     /// 批量套用單項修圖設定。預設只套用至未個別設定的相片，並回傳被略過的已個別設定相片數。
@@ -360,6 +364,11 @@ public final class LibraryStore {
             photos = updatedPhotos
             aiSettings = updatedSettings
             persistAndCleanup()
+            PoseCandidateStore.cleanupInvalidRuns(
+                validPhotos: photos,
+                masterEnabled: aiSettings.masterEnabled,
+                in: storage.baseDirectory
+            )
         }
 
         return skippedCount
@@ -382,6 +391,11 @@ public final class LibraryStore {
         recordUndoSnapshot()
         aiSettings.masterEnabled = enabled
         persistOnly()
+        PoseCandidateStore.cleanupInvalidRuns(
+            validPhotos: photos,
+            masterEnabled: aiSettings.masterEnabled,
+            in: storage.baseDirectory
+        )
     }
 
     // MARK: - AI 處理版本與同步接收寫回
@@ -466,6 +480,11 @@ public final class LibraryStore {
         }
         applySnapshot(previous)
         persistAndCleanup()
+        PoseCandidateStore.cleanupInvalidRuns(
+            validPhotos: photos,
+            masterEnabled: aiSettings.masterEnabled,
+            in: storage.baseDirectory
+        )
     }
 
     public func redo() {
@@ -477,6 +496,11 @@ public final class LibraryStore {
         }
         applySnapshot(next)
         persistAndCleanup()
+        PoseCandidateStore.cleanupInvalidRuns(
+            validPhotos: photos,
+            masterEnabled: aiSettings.masterEnabled,
+            in: storage.baseDirectory
+        )
     }
 
     // MARK: - 輔助方法

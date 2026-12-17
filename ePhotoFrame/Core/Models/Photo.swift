@@ -20,6 +20,19 @@ public enum ProtectedPoseSignature {
         let styleComponent = sortedStyles.isEmpty ? "none" : sortedStyles
         return "pipeline=v\(pipelineVersion)|pose:\(styleComponent)|pv=\(promptVersion)|\(model)|\(revision)"
     }
+
+    public static func make(
+        intent: PoseIntent,
+        pipelineVersion: Int = EnhancementCoordinator.pipelineVersion,
+        plannerModel: String = GeminiStructuredClient.defaultModelName,
+        planSchemaVersion: Int = PosePlanSchema.planSchemaVersion,
+        editorPromptVersion: Int = PoseEditPromptBuilder.promptVersion,
+        editorModel: String = GeminiImageClient.modelName,
+        judgeSchemaVersion: Int = PoseJudgeSchema.judgeSchemaVersion,
+        revision: String = GeminiImageClient.apiRevision
+    ) -> String {
+        "pipeline=v\(pipelineVersion)|intent=\(intent.rawValue)|planner=\(plannerModel):s\(planSchemaVersion)|epv=\(editorPromptVersion)|editor=\(editorModel)|judge=s\(judgeSchemaVersion)|\(revision)"
+    }
 }
 
 /// 相片庫內的單張相片模型，原相與處理後版本分開記錄。
@@ -89,12 +102,18 @@ public struct Photo: Codable, Identifiable, Equatable, Hashable, Sendable {
         case .received:
             return processedFilename
         case .protectedPose(let signature):
-            let activeStyles = options.activePoseStyles
-            guard !activeStyles.isEmpty,
-                  signature == ProtectedPoseSignature.make(styles: activeStyles) else {
-                return nil
+            if let activeIntent = options.activePoseIntent,
+               signature == ProtectedPoseSignature.make(intent: activeIntent) {
+                return processedFilename
             }
-            return processedFilename
+            if options.poseIntent == .posture {
+                let activeStyles = options.activePoseStyles
+                if !activeStyles.isEmpty,
+                   signature == ProtectedPoseSignature.make(styles: activeStyles) {
+                    return processedFilename
+                }
+            }
+            return nil
         case .legacyLocal, .none:
             return nil
         }
