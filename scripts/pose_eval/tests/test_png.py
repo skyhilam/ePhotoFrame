@@ -91,7 +91,10 @@ class PngTests(unittest.TestCase):
         with self.assertRaisesRegex(ImageDecodeError, "Interlaced"):
             decode_png_bytes(interlaced_png)
 
-    def test_non_png_sips_conversion_and_missing_sips(self) -> None:
+    def test_sips_conversion_roundtrip(self) -> None:
+        if not os.path.isfile(DEFAULT_SIPS_BIN) or not os.access(DEFAULT_SIPS_BIN, os.X_OK):
+            self.skipTest(f"sips binary unavailable at {DEFAULT_SIPS_BIN!r}")
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             src_png = tmp / "source.png"
@@ -99,26 +102,59 @@ class PngTests(unittest.TestCase):
             pixels = [0.25 if (i % 3 == 0) else 0.75 for i in range(w * h * 3)]
             encode_png(src_png, w, h, 3, pixels, bit_depth=8)
 
-            # Missing sips binary must fail explicitly as ImageDecodeError
             jpg_path = tmp / "converted.jpg"
-            if os.path.isfile(DEFAULT_SIPS_BIN):
+            try:
                 proc = subprocess.run(
-                    [DEFAULT_SIPS_BIN, "-s", "format", "jpeg", str(src_png), "--out", str(jpg_path)],
+                    [
+                        DEFAULT_SIPS_BIN,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        str(src_png),
+                        "--out",
+                        str(jpg_path),
+                    ],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                self.assertEqual(proc.returncode, 0)
-                img = load_image(jpg_path, sips_bin=DEFAULT_SIPS_BIN)
-                self.assertEqual((img.width, img.height), (w, h))
-            else:
-                jpg_path.write_bytes(b"fake-jpeg")
+            except OSError as exc:
+                self.skipTest(f"sips unavailable in this environment (oserror={exc})")
 
+            if proc.returncode != 0 or not jpg_path.is_file() or jpg_path.stat().st_size == 0:
+                stderr = (proc.stderr or "").strip()
+                detail = stderr or (proc.stdout or "").strip() or "no output produced"
+                self.skipTest(
+                    f"sips unavailable in this environment (exit={proc.returncode}): {detail}"
+                )
+
+            img = load_image(jpg_path, sips_bin=DEFAULT_SIPS_BIN)
+            self.assertEqual((img.width, img.height), (w, h))
+
+    def test_missing_sips_binary_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jpg_path = Path(tmpdir) / "fake.jpg"
+            jpg_path.write_bytes(b"fake-jpeg")
             with self.assertRaisesRegex(ImageDecodeError, "sips"):
                 load_image(jpg_path, sips_bin="/nonexistent/sips_binary")
 
-            # Corrupt .png without PNG signature must fail rather than passing
-            bad_png = tmp / "bad.png"
+    def test_failing_sips_binary_raises_decode_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_sips = tmp / "fake_sips"
+            fake_sips.write_text("#!/bin/sh\necho denied >&2\nexit 13\n", encoding="utf-8")
+            os.chmod(fake_sips, 0o755)
+
+            jpg_path = tmp / "sample.jpg"
+            jpg_path.write_bytes(b"fake-jpeg")
+            with self.assertRaisesRegex(ImageDecodeError, "sips") as ctx:
+                load_image(jpg_path, sips_bin=str(fake_sips))
+            self.assertIn("exit=13", str(ctx.exception))
+            self.assertIn("denied", str(ctx.exception))
+
+    def test_corrupt_png_without_signature_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_png = Path(tmpdir) / "bad.png"
             bad_png.write_bytes(b"not-a-png")
             with self.assertRaises(ImageDecodeError):
                 load_image(bad_png)
