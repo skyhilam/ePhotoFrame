@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The gallery uses a dark canvas even when the device is in light mode.
+/// Native Astryx tokens for the gallery. Both system appearances use the
+/// same dark canvas, system text styles, 4 pt spacing scale and gold accent.
 enum Theme {
     enum Surface {
         static let background = Color(red: 0.078, green: 0.075, blue: 0.071)
@@ -8,6 +9,7 @@ enum Theme {
         static let card = Color.white.opacity(0.045)
         static let inset = Color.black.opacity(0.24)
         static let selected = Color.white.opacity(0.13)
+        static let selectedOption = Accent.gold.opacity(0.10)
         static let border = Color.white.opacity(0.12)
     }
 
@@ -60,6 +62,7 @@ enum Theme {
         static let action = Font.headline
         static let label = Font.subheadline.weight(.semibold)
         static let detail = Font.caption
+        static let estimate = detail.monospacedDigit()
     }
 
     enum Elevation {

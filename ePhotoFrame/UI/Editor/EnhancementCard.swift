@@ -6,12 +6,22 @@ struct EditorEnhancementSelection {
     let scope: EnhanceSession.Scope?
     let title: String
     let disabledReason: String?
+    let maximumRequests: Int
 
     @MainActor
     init(library: LibraryStore, allPhotos: Bool) {
         let enabled = library.aiSettings.masterEnabled
         if allPhotos {
-            let count = enabled ? library.photos.count(where: { $0.options.hasAnyEnabled }) : 0
+            var count = 0
+            var requests = 0
+            if enabled {
+                for photo in library.photos {
+                    guard let intent = photo.options.activePoseIntent else { continue }
+                    count += 1
+                    requests += intent.maxRequestsPerPhoto
+                }
+            }
+            maximumRequests = requests
             scope = count > 0 ? .all : nil
             if count == 0 {
                 title = "開始修姿"
@@ -22,9 +32,11 @@ struct EditorEnhancementSelection {
             }
         } else {
             title = "開始修姿 · 這張相片"
-            if enabled, let photo = library.selectedPhoto, photo.options.hasAnyEnabled {
+            if enabled, let photo = library.selectedPhoto, let intent = photo.options.activePoseIntent {
+                maximumRequests = intent.maxRequestsPerPhoto
                 scope = .single(photo.id)
             } else {
+                maximumRequests = 0
                 scope = nil
             }
         }
@@ -47,8 +59,6 @@ struct EnhancementCard: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var allPhotos = false
     @State private var pending: BatchChange?
-    @State private var showingPoseStyles = false
-    @State private var submittedStyles: Set<PoseStyle>?
 
     let photo: Photo
     let wide: Bool
@@ -56,7 +66,7 @@ struct EnhancementCard: View {
 
     private enum BatchChange {
         case toggle(Bool)
-        case pose(Set<PoseStyle>)
+        case pose(PoseIntent)
     }
 
     private var options: EnhancementOptions {
@@ -81,6 +91,13 @@ struct EnhancementCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: wide ? Theme.Space.md : Theme.Space.sm) {
+            GallerySegments {
+                GallerySegment(title: "這張相片", selected: !allPhotos) { allPhotos = false }
+                    .accessibilityHint("只調整這張相片的設定")
+                GallerySegment(title: "全部 \(library.photos.count) 張", selected: allPhotos) { allPhotos = true }
+                    .accessibilityHint("按每張相片的設定批次修姿")
+            }
+
             ForEach(EnhancementOptionKind.visibleCases) { kind in
                 Toggle(isOn: poseEnabled) {
                     Label {
@@ -96,39 +113,28 @@ struct EnhancementCard: View {
                     : "只更改這張相片的修姿設定，不會自動上傳")
             }
 
-            GallerySegments {
-                GallerySegment(title: "這張相片", selected: !allPhotos) { allPhotos = false }
-                    .accessibilityHint("只調整這張相片的設定")
-                GallerySegment(title: "全部 \(library.photos.count) 張", selected: allPhotos) { allPhotos = true }
-                    .accessibilityHint("按每張相片的設定批次修姿")
-            }
-
             let startFirst = Self.leadsWithStart(wide: wide, typeSize: typeSize)
             if startFirst { startButton }
-            poseOptions
-                .disabled(!library.aiSettings.masterEnabled)
-            if allPhotos && library.photos.contains(where: \.isCustomized) {
-                Text("可保留個別設定。只會處理已開啟修姿的相片。")
-                    .font(Theme.Typography.detail)
+            if enabled {
+                PoseIntentPicker(selection: options.poseIntent) { intent in
+                    if allPhotos {
+                        requestBatchChange(.pose(intent))
+                    } else {
+                        edits.changePhotoPose(photo, intent: intent, in: library)
+                    }
+                }
+            } else {
+                Text("已保留 · \(options.poseIntent.title)")
+                    .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Text.secondary)
             }
-            if !startFirst { startButton }
 
-            Label("只修肩膊以下，保留原相頭面。預檢略過不收費。", systemImage: "checkmark.shield")
-                .font(Theme.Typography.detail)
-                .foregroundStyle(Theme.Text.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if !startFirst { startButton }
         }
         .padding(.horizontal, wide ? Theme.Space.lg : Theme.Space.gutter)
         .padding(.top, wide ? Theme.Space.lg : Theme.Space.sm)
         .padding(.bottom, Theme.Space.gutter)
         .galleryPanel()
-        .sheet(isPresented: $showingPoseStyles, onDismiss: applySubmittedStyles) {
-            PoseStyleSheet(
-                scope: allPhotos ? "全部 \(library.photos.count) 張" : "這張相片",
-                options: options
-            ) { submittedStyles = $0 }
-        }
         .alert(
             "另有 \(library.photos.filter(\.isCustomized).count) 張已個別設定，是否一併覆寫？",
             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
@@ -170,66 +176,24 @@ struct EnhancementCard: View {
             .accessibilityHint(selection.disabledReason ?? (allPhotos
                 ? "先在本機檢查已開啟修姿的相片，確認後才上傳"
                 : "先在本機檢查這張相片，確認後才上傳"))
-            if let reason = selection.disabledReason {
+            if selection.scope != nil {
+                let limit = allPhotos
+                    ? "整批最多 \(selection.maximumRequests) 次請求"
+                    : "最多 \(selection.maximumRequests) 次請求"
+                Label("\(limit)，可能收費。先在本機檢查，確認後才上傳。", systemImage: "lock.shield")
+                    .font(Theme.Typography.detail)
+                    .foregroundStyle(Theme.Text.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if allPhotos && library.photos.contains(where: \.isCustomized) {
+                    Text("已計入個別設定，只處理已開啟修姿的相片。")
+                        .font(Theme.Typography.detail)
+                        .foregroundStyle(Theme.Text.secondary)
+                }
+            } else if let reason = selection.disabledReason {
                 Text(reason)
                     .font(Theme.Typography.detail)
                     .foregroundStyle(Theme.Text.secondary)
             }
-        }
-    }
-
-    private var poseOptions: some View {
-        let styles = options.poseStyles
-        let names = PoseStyle.allCases.filter { styles.contains($0) }.map(\.title)
-        let selection = names.count == PoseStyle.allCases.count ? "全部 \(names.count) 項" : names.joined(separator: "、")
-        let summary = enabled ? selection : "已關閉"
-        let title = Text("修姿選項").font(Theme.Typography.label)
-        let detail = Text(summary).font(Theme.Typography.detail).foregroundStyle(Theme.Text.secondary)
-        return Button {
-            showingPoseStyles = true
-        } label: {
-            HStack(spacing: Theme.Space.sm) {
-                Image(systemName: "slider.horizontal.3")
-                    .foregroundStyle(Theme.Accent.gold)
-                ViewThatFits(in: .horizontal) {
-                    if !typeSize.isAccessibilitySize {
-                        HStack(spacing: Theme.Space.sm) {
-                            title.fixedSize()
-                            Spacer(minLength: 0)
-                            detail.fixedSize()
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        title
-                        detail
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Image(systemName: "chevron.forward")
-                    .font(Theme.Typography.detail.bold())
-                    .foregroundStyle(Theme.Text.secondary)
-            }
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, Theme.Space.md)
-            .padding(.vertical, Theme.Space.sm)
-            .frame(minHeight: Theme.Space.tap)
-            .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("修姿選項")
-        .accessibilityValue(enabled ? "已選\(selection)" : summary)
-        .accessibilityHint("可多選，套用後仍需按開始修姿")
-    }
-
-    // Present the batch alert only after the sheet finishes dismissing.
-    private func applySubmittedStyles() {
-        guard let styles = submittedStyles else { return }
-        submittedStyles = nil
-        if allPhotos {
-            requestBatchChange(.pose(styles))
-        } else {
-            edits.changePhotoPose(photo, styles: styles, in: library)
         }
     }
 
@@ -245,8 +209,108 @@ struct EnhancementCard: View {
         switch change {
         case let .toggle(enabled):
             edits.changeBatch(option: nil, enabled: enabled, override: override, in: library)
-        case let .pose(styles):
-            edits.changeBatchPose(styles: styles, override: override, in: library)
+        case let .pose(intent):
+            edits.changeBatchPose(intent: intent, override: override, in: library)
         }
+    }
+}
+
+extension PoseIntent {
+    var editorSummary: String {
+        switch self {
+        case .posture: "微調原有姿勢"
+        case .arrange: "按場景調整手腳"
+        case .redesign: "重設姿勢及構圖"
+        }
+    }
+
+    var editorEstimate: String {
+        "預計 \(candidateCount) 張候選"
+    }
+
+    var editorLimit: String {
+        "每張最多 \(maxRequestsPerPhoto) 次請求"
+    }
+}
+
+private struct PoseIntentPicker: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let selection: PoseIntent
+    let select: (PoseIntent) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack(spacing: Theme.Space.xs) {
+                    ForEach(PoseIntent.allCases) { intent in
+                        option(intent, stacked: false)
+                    }
+                }
+            }
+            VStack(spacing: Theme.Space.sm) {
+                ForEach(PoseIntent.allCases) { intent in
+                    option(intent, stacked: true)
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : Theme.Motion.fade, value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("修姿方式，單選")
+    }
+
+    private func option(_ intent: PoseIntent, stacked: Bool) -> some View {
+        let selected = intent == selection
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.element)
+        let mark = Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(Theme.Typography.action)
+            .foregroundStyle(selected ? Theme.Accent.gold : Theme.Text.secondary)
+        let title = Text(intent.title)
+            .font(Theme.Typography.label)
+            .foregroundStyle(selected ? Theme.Accent.gold : Theme.Text.primary)
+
+        return Button {
+            select(intent)
+        } label: {
+            Group {
+                if stacked {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        HStack(spacing: Theme.Space.sm) {
+                            title
+                            Spacer(minLength: 0)
+                            mark
+                        }
+                        Text(intent.editorSummary).font(Theme.Typography.body)
+                        Text("\(intent.editorEstimate) · \(intent.editorLimit)")
+                            .font(Theme.Typography.estimate)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .padding(.horizontal, Theme.Space.md)
+                } else {
+                    VStack(spacing: Theme.Space.xs) {
+                        mark
+                        title
+                        Text(intent.editorSummary).font(Theme.Typography.detail)
+                        Text(intent.editorEstimate).padding(.top, Theme.Space.xs)
+                        Text(intent.editorLimit)
+                    }
+                    .font(Theme.Typography.estimate)
+                    .fixedSize()
+                    .padding(.horizontal, Theme.Space.xs)
+                }
+            }
+            .foregroundStyle(Theme.Text.secondary)
+            .padding(.vertical, Theme.Space.md)
+            .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+            .background(selected ? Theme.Surface.selectedOption : Theme.Surface.inset, in: shape)
+            .overlay { shape.strokeBorder(selected ? Theme.Accent.gold : Theme.Surface.border) }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(intent.title)，\(intent.subtitle)")
+        .accessibilityValue("\(intent.editorEstimate)，\(intent.editorLimit)，可能收費")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint("選擇後只儲存設定，不會上傳")
     }
 }

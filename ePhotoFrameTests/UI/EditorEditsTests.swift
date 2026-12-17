@@ -17,6 +17,25 @@ final class EditorEditsTests: XCTestCase {
         edits.record()
     }
 
+    func testResumingOnePhotoDoesNotReactivateAnotherCustomIntent() {
+        library.setPoseIntent(photo: library.photos[1].id, enabled: true, intent: .redesign)
+        library.setMaster(false)
+        let paused = library.photos
+
+        edits.changePhoto(paused[0], option: nil, enabled: true, in: library)
+        XCTAssertEqual(library.photos[0].options.activePoseIntent, .posture)
+        XCTAssertNil(library.photos[1].options.activePoseIntent)
+        XCTAssertEqual(library.photos[1].options.poseIntent, .redesign)
+        XCTAssertEqual(EditorEnhancementSelection(library: library, allPhotos: true).title, "開始修姿 · 其中 1 張")
+
+        edits.undo(library)
+        XCTAssertFalse(library.aiSettings.masterEnabled)
+        XCTAssertEqual(library.photos, paused)
+        edits.redo(library)
+        XCTAssertTrue(library.aiSettings.masterEnabled)
+        XCTAssertNil(library.photos[1].options.activePoseIntent)
+    }
+
     func testStartButtonPrecedesEffectsOnlyOnNarrowScreensThroughLargeType() {
         XCTAssertTrue(EnhancementCard.leadsWithStart(wide: false, typeSize: .large))
         XCTAssertTrue(EnhancementCard.leadsWithStart(wide: false, typeSize: .medium))
@@ -30,13 +49,12 @@ final class EditorEditsTests: XCTestCase {
         let edits = try XCTUnwrap(edits)
         let keys = InMemoryAPIKeyStore(initialKey: UUID().uuidString)
         let routes = InMemoryGeminiEndpointStore()
-        let detector = RecordingPersonDetector(containsPerson: true)
-        let client = RecordingImageEnhancingClient(responses: [
-            EnhancedImageResult(imageData: TestFixtures.makeImageData(width: 80, height: 60), mimeType: "image/jpeg")
-        ])
+        let analyzer = ControllablePoseBodyAnalyzer(analysis: PoseAnalysisFixtures.makeAnalysis())
+        let client = RecordingImageEnhancingClient()
+        let structured = RecordingStructuredVisionClient { _, _ in throw AIError.consentRequired }
         let coordinator = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: keys, routeStore: routes,
-            planner: EnhancementPlanner(personDetector: detector), client: client
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer), client: client, structuredClient: structured
         )
         var opened: EnhanceSession?
         let editor = EditorView(
@@ -47,7 +65,10 @@ final class EditorEditsTests: XCTestCase {
             send: { XCTFail("傳送不應自動開始") }, resumeTitle: nil, resume: {}
         )
         let host = UIHostingController(rootView: editor.environment(library).environment(edits).environment(coordinator))
-        for size in [CGSize(width: 390, height: 844), CGSize(width: 375, height: 812), CGSize(width: 320, height: 568)] {
+        for size in [
+            CGSize(width: 390, height: 844), CGSize(width: 375, height: 812),
+            CGSize(width: 320, height: 568), CGSize(width: 1024, height: 768)
+        ] {
             host.view.frame = CGRect(origin: .zero, size: size)
             host.view.layoutIfNeeded()
             XCTAssertNil(opened)
@@ -56,7 +77,7 @@ final class EditorEditsTests: XCTestCase {
         library.select(id: added.id)
         host.view.layoutIfNeeded()
         edits.changePhoto(added, option: .quality, enabled: false, in: library)
-        edits.changePhotoPose(added, styles: [.posture, .arrange], in: library)
+        edits.changePhotoPose(added, intent: .redesign, in: library)
         edits.changeBatch(option: .expand, enabled: false, override: false, in: library)
         library.selectPrevious()
         host.view.layoutIfNeeded()
@@ -67,7 +88,7 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertNotNil(preview.original)
         XCTAssertNil(preview.processed)
         XCTAssertNil(opened)
-        XCTAssertTrue(detector.recordedInputs.isEmpty)
+        XCTAssertEqual(analyzer.callCount, 0)
         XCTAssertTrue(coordinator.inFlightPhotoIDs.isEmpty)
         let browsingCalls = await client.calls
         XCTAssertTrue(browsingCalls.isEmpty)
@@ -78,18 +99,18 @@ final class EditorEditsTests: XCTestCase {
         library.selectPrevious()
         XCTAssertEqual(session.photos, [selected])
         XCTAssertEqual(selected.id, added.id)
-        await session.run()
-        XCTAssertEqual(session.phase, .consent)
-        XCTAssertEqual(session.requestCount, 1)
-        let checkingCalls = await client.calls
-        XCTAssertTrue(checkingCalls.isEmpty)
-        session.consent(to: .direct)
-        await session.run()
-        let confirmedCalls = await client.calls
-        XCTAssertEqual(confirmedCalls.count, 1)
-        XCTAssertEqual(session.phase, .completed)
-        XCTAssertNotNil(library.photos.last?.processedFilename)
-        XCTAssertTrue(library.photos.dropLast().allSatisfy { $0.processedFilename == nil })
+        XCTAssertEqual(selected.options.activePoseIntent, .redesign)
+        let preflight = try await coordinator.preflightPose(photoID: selected.id)
+        XCTAssertEqual(preflight.intent, .redesign)
+        XCTAssertEqual(preflight.candidateCount, 2)
+        XCTAssertEqual(preflight.maxRequests, 5)
+        XCTAssertEqual(selection.maximumRequests, preflight.maxRequests)
+        XCTAssertEqual(analyzer.callCount, 1)
+        let imageCalls = await client.calls
+        let structuredCalls = await structured.calls
+        XCTAssertTrue(imageCalls.isEmpty)
+        XCTAssertTrue(structuredCalls.isEmpty)
+        XCTAssertTrue(library.photos.allSatisfy { $0.processedFilename == nil })
     }
 
     func testStartButtonCountsPerPhotoSettingsAndExplainsDisabledScopes() {
@@ -108,55 +129,58 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertNotNil(selection(all: true).disabledReason)
         edits.undo(library)
         edits.undo(library)
-        edits.changePhotoPose(library.photos[0], styles: [.slim], in: library)
+        edits.changePhotoPose(library.photos[0], intent: .redesign, in: library)
         edits.changeBatch(option: nil, enabled: false, override: false, in: library)
         XCTAssertFalse(library.aiSettings.batchOptions.hasAnyEnabled)
+        XCTAssertEqual(selection(all: true).maximumRequests, 5)
         XCTAssertEqual(selection(all: true).title, "開始修姿 · 其中 1 張")
         XCTAssertNotNil(selection(all: true).scope)
         library.setMaster(false)
         XCTAssertNil(selection(all: false).scope)
+        XCTAssertEqual(selection(all: true).maximumRequests, 0)
         XCTAssertNil(selection(all: true).scope)
         XCTAssertTrue(selection(all: true).disabledReason?.contains("已關閉") == true)
     }
 
-    func testPhotoPoseCombinationIsOneUndoAndRedo() {
-        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
-        let before = library.photos
+    func testSingleIntentReplacesPreviousChoiceAndUndoesOncePerChange() {
+        let original = library.photos
         let count = library.undoCount
-        let styles = Set(PoseStyle.allCases)
-        edits.changePhotoPose(before[1], styles: styles, in: library)
-        let after = library.photos
-        XCTAssertEqual(library.undoCount, count + 1)
-        XCTAssertEqual(after[0], before[0])
-        XCTAssertTrue(after[1].isCustomized)
-        XCTAssertEqual(after[1].options, EnhancementOptions(poseStyles: styles))
-        XCTAssertEqual(library.aiSettings.batchOptions, .default)
-
+        for intent in [PoseIntent.arrange, .redesign, .posture] {
+            edits.changePhotoPose(original[0], intent: intent, in: library)
+            XCTAssertEqual(library.photos[0].options.activePoseIntent, intent)
+            XCTAssertEqual(library.photos[1], original[1])
+            XCTAssertTrue(library.photos[0].isCustomized)
+            XCTAssertEqual(library.aiSettings.batchOptions, .default)
+        }
+        XCTAssertEqual(library.undoCount, count + 3)
         edits.undo(library)
-        XCTAssertEqual(library.photos, before)
+        XCTAssertEqual(library.photos[0].options.activePoseIntent, .redesign)
+        edits.undo(library)
+        XCTAssertEqual(library.photos[0].options.activePoseIntent, .arrange)
+        edits.undo(library)
+        XCTAssertEqual(library.photos, original)
         edits.redo(library)
-        XCTAssertEqual(library.photos, after)
+        XCTAssertEqual(library.photos[0].options.activePoseIntent, .arrange)
     }
 
     func testBatchPoseSkipsOrOverridesCustomPhotoAndNewPhotosInheritSelection() throws {
-        edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
-        edits.changePhotoPose(library.photos[0], styles: [.arrange], in: library)
+        edits.changePhotoPose(library.photos[0], intent: .redesign, in: library)
         let custom = library.photos[0]
-        let styles: Set<PoseStyle> = [.slim, .posture, .sculpt]
-        edits.changeBatchPose(styles: styles, override: false, in: library)
+        edits.changeBatchPose(intent: .arrange, override: false, in: library)
         XCTAssertEqual(library.photos[0], custom)
-        XCTAssertEqual(library.photos[1].options, EnhancementOptions(poseStyles: styles))
+        XCTAssertEqual(library.photos[1].options.activePoseIntent, .arrange)
         XCTAssertEqual(library.aiSettings.batchOptions, library.photos[1].options)
+        XCTAssertEqual(EditorEnhancementSelection(library: library, allPhotos: true).maximumRequests, 8)
         let added = try library.add(imageDataList: [TestFixtures.makeImageData(width: 64, height: 48)])
-        XCTAssertEqual(added.first?.options.activePoseStyles, styles)
+        XCTAssertEqual(added.first?.options.activePoseIntent, .arrange)
 
         let before = library.photos
         let count = library.undoCount
         // The batch already matches. Only the customized photo needs changing.
-        edits.changeBatchPose(styles: styles, override: true, in: library)
+        edits.changeBatchPose(intent: .arrange, override: true, in: library)
         let after = library.photos
         XCTAssertEqual(library.undoCount, count + 1)
-        XCTAssertEqual(after[0].options, EnhancementOptions(poseStyles: styles))
+        XCTAssertTrue(after.allSatisfy { $0.options.activePoseIntent == .arrange })
         XCTAssertTrue(after[0].isCustomized)
         edits.undo(library)
         XCTAssertEqual(library.photos, before)
@@ -164,54 +188,40 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertEqual(library.photos, after)
     }
 
-    func testClearingPoseAndTogglingBackOnKeepsLastCombination() {
-        let styles: Set<PoseStyle> = [.slim, .arrange]
-        edits.changeBatchPose(styles: styles, override: false, in: library)
-        edits.changePhotoPose(library.photos[0], styles: [], in: library)
-        XCTAssertEqual(library.photos[0].options, EnhancementOptions(pose: false, poseStyles: styles))
-        edits.changePhoto(library.photos[0], option: .pose, enabled: true, in: library)
-        XCTAssertEqual(library.photos[0].options.activePoseStyles, styles)
-
-        edits.changeBatchPose(styles: [], override: true, in: library)
-        XCTAssertTrue(library.photos.allSatisfy { !$0.options.pose && $0.options.poseStyles == styles })
-        edits.changeBatch(option: .pose, enabled: true, override: true, in: library)
-        XCTAssertEqual(library.aiSettings.batchOptions.activePoseStyles, styles)
-        XCTAssertTrue(library.photos.allSatisfy { $0.options.activePoseStyles == styles })
-    }
-
-    func testPhotoAndBatchMastersRestorePoseCombinations() {
-        let styles: Set<PoseStyle> = [.posture, .arrange]
-        edits.changeBatchPose(styles: styles, override: false, in: library)
+    func testSingleAndBatchSwitchesRememberEachIntentAcrossRelaunch() {
+        edits.changeBatchPose(intent: .arrange, override: false, in: library)
         edits.changeBatch(option: nil, enabled: false, override: false, in: library)
         edits.changeBatch(option: nil, enabled: true, override: false, in: library)
-        XCTAssertTrue(library.aiSettings.masterEnabled)
-        XCTAssertEqual(library.aiSettings.batchOptions.activePoseStyles, styles)
+        XCTAssertEqual(library.aiSettings.batchOptions.activePoseIntent, .arrange)
 
-        edits.changePhotoPose(library.photos[0], styles: [.sculpt], in: library)
-        let before = library.photos
-        edits.changePhoto(before[0], option: nil, enabled: false, in: library)
-        XCTAssertEqual(library.photos[0].options.poseStyles, [.sculpt])
-        edits.changePhoto(library.photos[0], option: nil, enabled: true, in: library)
-        XCTAssertEqual(library.photos, before)
+        let first = library.photos[0]
+        edits.changePhotoPose(first, intent: .redesign, in: library)
+        edits.changePhoto(first, option: nil, enabled: false, in: library)
+        XCTAssertNil(library.photos[0].options.activePoseIntent)
+        XCTAssertEqual(library.photos[0].options.poseIntent, .redesign)
+        edits.changePhoto(first, option: nil, enabled: true, in: library)
+        XCTAssertEqual(library.photos[0].options.activePoseIntent, .redesign)
 
-        edits.changeBatch(option: nil, enabled: false, override: false, in: library)
-        let paused = library.photos
-        XCTAssertEqual(paused[0], before[0])
-        XCTAssertFalse(paused[1].options.hasAnyEnabled)
-        XCTAssertEqual(paused[1].options.poseStyles, styles)
-        edits.changeBatch(option: nil, enabled: true, override: true, in: library)
-        XCTAssertTrue(library.photos.allSatisfy { $0.options.activePoseStyles == styles })
-        edits.undo(library)
-        XCTAssertEqual(library.photos, paused)
-        edits.redo(library)
-        XCTAssertTrue(library.photos.allSatisfy { $0.options.activePoseStyles == styles })
+        edits.changeBatch(option: nil, enabled: false, override: true, in: library)
+        let reopened = LibraryStore(storage: library.storage)
+        XCTAssertTrue(reopened.photos.allSatisfy { $0.options.activePoseIntent == nil })
+        XCTAssertEqual(reopened.photos.map(\.options.poseIntent), [.redesign, .arrange])
+        let reloadedEdits = EditorEdits()
+        reloadedEdits.changeBatch(option: nil, enabled: true, override: true, in: reopened)
+        XCTAssertEqual(reopened.photos.map(\.options.activePoseIntent), [.redesign, .arrange])
+        reloadedEdits.undo(reopened)
+        XCTAssertEqual(reopened.photos, library.photos)
+        reloadedEdits.redo(reopened)
+        XCTAssertEqual(reopened.photos.map(\.options.activePoseIntent), [.redesign, .arrange])
     }
 
     func testUnchangedPoseSelectionDoesNotSplitMasterUndo() {
         let before = library.photos
-        edits.changePhoto(before[0], option: nil, enabled: false, in: library)
-        edits.changePhotoPose(library.photos[0], styles: [], in: library)
-        edits.changeBatchPose(styles: [.posture], override: false, in: library)
+        edits.changePhotoPose(before[0], intent: .redesign, in: library)
+        let count = library.undoCount
+        edits.changePhotoPose(before[0], intent: .redesign, in: library)
+        edits.changeBatchPose(intent: .posture, override: false, in: library)
+        XCTAssertEqual(library.undoCount, count)
         edits.undo(library)
         XCTAssertEqual(library.photos, before)
     }
@@ -231,7 +241,7 @@ final class EditorEditsTests: XCTestCase {
         edits.changePhoto(library.photos[0], option: .pose, enabled: false, in: library)
         edits.changePhoto(library.photos[0], option: nil, enabled: false, in: library)
         edits.changePhoto(library.photos[0], option: nil, enabled: true, in: library)
-        XCTAssertEqual(library.photos[0].options, EnhancementOptions(pose: false))
+        XCTAssertEqual(library.photos[0].options, .default)
     }
 
     func testBatchMasterPreservesCustomizedPhotoUnlessOverrideConfirmed() {
@@ -303,7 +313,7 @@ final class EditorEditsTests: XCTestCase {
         let storage = library.storage
         let fingerprint = EnhancementCoordinator.makeFingerprint(
             originalData: try storage.loadOriginalData(filename: photo.originalFilename),
-            effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
+            effectiveOptions: .default
         )
         let filename = try storage.saveProcessed(
             data: TestFixtures.makeImageData(width: 80, height: 60),
@@ -313,7 +323,7 @@ final class EditorEditsTests: XCTestCase {
             photoID: photo.id,
             processedFilename: filename,
             fingerprint: fingerprint,
-            signature: ProtectedPoseSignature.make(styles: [.posture])
+            signature: ProtectedPoseSignature.make(intent: .posture)
         )
         let current = await EditorPreview.load(library.photos[0], masterEnabled: true, storage: storage)
         XCTAssertTrue(current.matchesSettings)
@@ -347,10 +357,10 @@ final class EditorEditsTests: XCTestCase {
 
     func testHistoryLimitNeverUndoesPartOfTruncatedMasterGesture() {
         edits.changeBatch(option: nil, enabled: false, override: false, in: library)
-        // Enabling photo 0 after global pause creates a 2-snapshot gesture (batch/other off + setMaster true).
+        // Enabling photo 0 after global pause creates three snapshots (batch off, photo on, master on).
         edits.changePhoto(library.photos[0], option: nil, enabled: true, in: library)
         let afterMaster = library.photos
-        // One of the master's two snapshots survives at the bottom of Core's stack.
+        // One of the master's three snapshots survives at the bottom of Core's stack.
         let singles = LibraryStore.maxUndoHistory - 1
         togglePose(on: 1, times: singles)
         XCTAssertEqual(library.undoCount, LibraryStore.maxUndoHistory)
@@ -487,7 +497,7 @@ final class EditorEditsTests: XCTestCase {
 
         let currentPoseFP = EnhancementCoordinator.makeFingerprint(
             originalData: origData,
-            steps: [.pose([.posture])]
+            effectiveOptions: .default
         )
         let proc0 = try storage.saveProcessed(data: editedData, photoID: idLegacy, fingerprint: currentPoseFP, fileExtension: "jpg")
         let proc1 = try storage.saveProcessed(data: editedData, photoID: idNilOrigin, fingerprint: currentPoseFP, fileExtension: "jpg")
@@ -517,7 +527,7 @@ final class EditorEditsTests: XCTestCase {
             processedFilename: proc2,
             processedFingerprint: "sync-sha",
             processedOrigin: .received,
-            options: EnhancementOptions(pose: false, poseStyles: [.posture]),
+            options: .allOff,
             isCustomized: false
         )
 
