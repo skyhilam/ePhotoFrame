@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 import json
 import math
+import random
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zlib
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -225,32 +228,43 @@ class ABBlindTestSuite(unittest.TestCase):
             make_ab_session(ds, "v1", "v2", sess2, key2, seed="99")
             make_ab_session(ds, "v1", "v2", sess3, key3, seed=100)
 
-            self.assertEqual(
-                (sess1 / "ballot.csv").read_text(encoding="utf-8"),
-                (sess2 / "ballot.csv").read_text(encoding="utf-8"),
-            )
-            self.assertEqual(
-                (sess1 / "index.html").read_text(encoding="utf-8"),
-                (sess2 / "index.html").read_text(encoding="utf-8"),
-            )
-            self.assertEqual(
-                (key1 / "unblind_key.json").read_text(encoding="utf-8"),
-                (key2 / "unblind_key.json").read_text(encoding="utf-8"),
-            )
-
             k1 = json.loads((key1 / "unblind_key.json").read_text(encoding="utf-8"))
+            k2 = json.loads((key2 / "unblind_key.json").read_text(encoding="utf-8"))
             k3 = json.loads((key3 / "unblind_key.json").read_text(encoding="utf-8"))
-            tokens1 = [p["pair_token"] for p in k1["pairs"]]
-            tokens3 = [p["pair_token"] for p in k3["pairs"]]
-            self.assertNotEqual(tokens1, tokens3)
 
-            # Check PNG bytes inside first token match identically between seed 99 runs
-            tok0 = tokens1[0]
-            for fn in ("orig.png", "left.png", "right.png"):
-                self.assertEqual(
-                    (sess1 / "pairs" / tok0 / fn).read_bytes(),
-                    (sess2 / "pairs" / tok0 / fn).read_bytes(),
-                )
+            self.assertEqual(k1["seed"], 99)
+            self.assertEqual(k2["seed"], 99)
+            self.assertEqual(k1["seed_source"], "explicit")
+            self.assertEqual(k2["seed_source"], "explicit")
+
+            seq1 = [
+                (p["order_index"], p["item_id"], p["left_version"], p["right_version"], p["swapped"])
+                for p in k1["pairs"]
+            ]
+            seq2 = [
+                (p["order_index"], p["item_id"], p["left_version"], p["right_version"], p["swapped"])
+                for p in k2["pairs"]
+            ]
+            self.assertEqual(seq1, seq2)
+
+            tokens1 = {p["pair_token"] for p in k1["pairs"]}
+            tokens2 = {p["pair_token"] for p in k2["pairs"]}
+            self.assertTrue(tokens1.isdisjoint(tokens2))
+
+            # Match each order_index through its own token and verify identical PNG bytes
+            by_order1 = {p["order_index"]: p["pair_token"] for p in k1["pairs"]}
+            by_order2 = {p["order_index"]: p["pair_token"] for p in k2["pairs"]}
+            for order_idx, tok1 in by_order1.items():
+                tok2 = by_order2[order_idx]
+                for fn in ("orig.png", "left.png", "right.png"):
+                    self.assertEqual(
+                        (sess1 / "pairs" / tok1 / fn).read_bytes(),
+                        (sess2 / "pairs" / tok2 / fn).read_bytes(),
+                    )
+
+            seq1_id_swap = [(p["item_id"], p["swapped"]) for p in k1["pairs"]]
+            seq3_id_swap = [(p["item_id"], p["swapped"]) for p in k3["pairs"]]
+            self.assertNotEqual(seq1_id_swap, seq3_id_swap)
 
     def test_large_batch_left_right_balance(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -373,15 +387,23 @@ class ABBlindTestSuite(unittest.TestCase):
             sess_b = tmp / "sess_b"
             key_b = tmp / "key_b"
 
-            make_ab_session(ds_a, "model_baseline_secret", "model_candidate_secret", sess_a, key_a, seed=55)
-            make_ab_session(ds_b, "model_baseline_secret", "model_candidate_secret", sess_b, key_b, seed=55)
+            long_seed = 123456789123456789
+            make_ab_session(ds_a, "model_baseline_secret", "model_candidate_secret", sess_a, key_a, seed=long_seed)
+            make_ab_session(ds_b, "model_baseline_secret", "model_candidate_secret", sess_b, key_b, seed=long_seed)
 
-            # Tokens and left/right flips depend ONLY on seed, NOT on item_id or filename
+            # Swaps by order_index depend on seed, while random tokens must differ across runs
             ka = json.loads((key_a / "unblind_key.json").read_text(encoding="utf-8"))
             kb = json.loads((key_b / "unblind_key.json").read_text(encoding="utf-8"))
+            ka_ordered = sorted(ka["pairs"], key=lambda p: p["order_index"])
+            kb_ordered = sorted(kb["pairs"], key=lambda p: p["order_index"])
             self.assertEqual(
-                [(p["pair_token"], p["swapped"]) for p in ka["pairs"]],
-                [(p["pair_token"], p["swapped"]) for p in kb["pairs"]],
+                [p["swapped"] for p in ka_ordered],
+                [p["swapped"] for p in kb_ordered],
+            )
+            self.assertTrue(
+                {p["pair_token"] for p in ka_ordered}.isdisjoint(
+                    {p["pair_token"] for p in kb_ordered}
+                )
             )
 
             # Verify zero leakage across EVERY path and file content in sess_a
@@ -399,6 +421,8 @@ class ABBlindTestSuite(unittest.TestCase):
                 "pose_optimize",
                 "smart_beauty",
                 "unblind_key",
+                "order_index",
+                str(long_seed),
             ]
             for path in sess_a.rglob("*"):
                 rel = str(path.relative_to(sess_a))
@@ -447,41 +471,36 @@ class ABBlindTestSuite(unittest.TestCase):
                 make_ab_session(ds, "v1", "v2", sess_inside, key_dir, seed=1)
             self.assertFalse(key_dir.exists())
 
-            # 4. Inside git repo outside scripts/pose_eval/out/ -> rejected
-            repo_tests_dir = Path(__file__).resolve().parent
-            bad_sess = repo_tests_dir / "forbidden_ab_sess"
-            bad_key = tmp / "ok_key"
+            # 4. Inside fake git repo outside scripts/pose_eval/out/ -> rejected
+            fake = tmp / "fake_repo"
+            (fake / ".git").mkdir(parents=True)
+            (fake / "scripts" / "pose_eval" / "out").mkdir(parents=True)
+
+            bad_sess = fake / "scripts" / "forbidden_ab_sess"
+            ok_key = tmp / "ok_key"
             with self.assertRaises(DatasetSecurityError):
-                make_ab_session(ds, "v1", "v2", bad_sess, bad_key, seed=1)
+                make_ab_session(ds, "v1", "v2", bad_sess, ok_key, seed=1)
             self.assertFalse(bad_sess.exists())
-            self.assertFalse(bad_key.exists())
+            self.assertFalse(ok_key.exists())
 
             ok_sess = tmp / "ok_sess"
-            bad_key2 = repo_tests_dir / "forbidden_ab_key"
+            bad_key2 = fake / "scripts" / "forbidden_ab_key"
             with self.assertRaises(DatasetSecurityError):
                 make_ab_session(ds, "v1", "v2", ok_sess, bad_key2, seed=1)
             self.assertFalse(ok_sess.exists())
             self.assertFalse(bad_key2.exists())
 
             # 5. Inside scripts/pose_eval/out/ (non-overlapping siblings) -> allowed
-            pose_eval_out = repo_tests_dir.parent / "out"
-            existed_before = pose_eval_out.exists()
-            try:
-                pose_eval_out.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=str(pose_eval_out)) as repo_out_tmp:
-                    out_base = Path(repo_out_tmp)
-                    make_ab_session(ds, "v1", "v2", out_base / "sess", out_base / "key", seed=1)
-                    self.assertTrue((out_base / "sess" / "index.html").is_file())
-                    self.assertTrue((out_base / "key" / "unblind_key.json").is_file())
-            finally:
-                if not existed_before and pose_eval_out.exists():
-                    pose_eval_out.rmdir()
+            out_base = fake / "scripts" / "pose_eval" / "out"
+            make_ab_session(ds, "v1", "v2", out_base / "sess", out_base / "key", seed=1)
+            self.assertTrue((out_base / "sess" / "index.html").is_file())
+            self.assertTrue((out_base / "key" / "unblind_key.json").is_file())
 
-            # 6. ab score --out inside git repo outside scripts/pose_eval/out/ -> rejected
-            make_ab_session(ds, "v1", "v2", ok_sess, bad_key, seed=1)
-            bad_score_out = repo_tests_dir / "forbidden_score_out"
+            # 6. ab score --out inside fake git repo outside scripts/pose_eval/out/ -> rejected
+            make_ab_session(ds, "v1", "v2", ok_sess, ok_key, seed=1)
+            bad_score_out = fake / "scripts" / "forbidden_score_out"
             with self.assertRaises(DatasetSecurityError):
-                score_ab_session(ok_sess, bad_key, ds, bad_score_out)
+                score_ab_session(ok_sess, ok_key, ds, bad_score_out)
             self.assertFalse(bad_score_out.exists())
 
             # 7. CLI ab make rejects overlapping KEY and SESSION with exit code 1
@@ -764,7 +783,10 @@ class ABBlindTestSuite(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_make.returncode, 0, msg=p_make.stderr)
+            self.assertIn("Warning:", p_make.stderr)
             make_info = json.loads(p_make.stdout)
+            self.assertNotIn("seed", make_info)
+            self.assertEqual(make_info["seed_source"], "explicit")
             self.assertEqual(make_info["total_pairs"], 12)
             self.assertTrue(make_info["synthetic"])
 
@@ -804,6 +826,171 @@ class ABBlindTestSuite(unittest.TestCase):
             self.assertEqual(score_summary["overall"]["n_total"], 12)
             self.assertTrue((out_dir / "ab_report.json").is_file())
             self.assertIn("SYNTHETIC DATA", (out_dir / "ab_report.md").read_text(encoding="utf-8"))
+
+    def test_tokens_not_reproducible_from_seed_and_swaps_not_inferable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds = _build_ab_fixture(tmp / "ds_200", n_items=200)
+            sess = tmp / "session"
+            key = tmp / "key"
+            make_ab_session(ds, "v1", "v2", sess, key, seed=2026)
+
+            key_data = json.loads((key / "unblind_key.json").read_text(encoding="utf-8"))
+            key_by_token = {p["pair_token"]: p for p in key_data["pairs"]}
+            actual_tokens = set(key_by_token.keys())
+            self.assertEqual(len(actual_tokens), 200)
+
+            # (a) Reconstruct the old seeded PRNG vulnerability and ensure zero tokens match
+            r_legacy = random.Random(2026)
+            dummy = list(range(200))
+            r_legacy.shuffle(dummy)
+            legacy_tokens = set()
+            for _ in dummy:
+                tok = f"{r_legacy.getrandbits(80):020x}"
+                while tok in legacy_tokens:
+                    tok = f"{r_legacy.getrandbits(80):020x}"
+                legacy_tokens.add(tok)
+                _ = r_legacy.getrandbits(1)
+            self.assertTrue(legacy_tokens.isdisjoint(actual_tokens))
+            for tok in legacy_tokens:
+                self.assertFalse((sess / "pairs" / tok).exists())
+
+            # (b) ballot.csv and index.html order MUST equal sorted(tokens), not order_index
+            with (sess / "ballot.csv").open("r", encoding="utf-8", newline="") as fh:
+                ballot_tokens = [row["pair_token"] for row in csv.DictReader(fh)]
+            expected_sorted = sorted(actual_tokens)
+            self.assertEqual(len(ballot_tokens), 200)
+            self.assertEqual(ballot_tokens, expected_sorted)
+            self.assertTrue(
+                all(len(t) == 20 and all(c in "0123456789abcdef" for c in t) for t in ballot_tokens)
+            )
+
+            html_text = (sess / "index.html").read_text(encoding="utf-8")
+            m = re.search(r"var TOKENS = (\[[^\n]*?\]);", html_text)
+            self.assertIsNotNone(m)
+            html_tokens = json.loads(m.group(1))
+            self.assertEqual(html_tokens, ballot_tokens)
+            self.assertEqual(html_tokens, expected_sorted)
+
+            # (c) An attacker who knows the seed still cannot infer ballot row swapped flags
+            attacker_rng = random.Random(2026)
+            attacker_list = list(range(200))
+            attacker_rng.shuffle(attacker_list)
+            attacker_guesses = [bool(attacker_rng.getrandbits(1)) for _ in range(200)]
+            actual_ballot_swapped = [key_by_token[tok]["swapped"] for tok in ballot_tokens]
+            hits = sum(
+                1 for guess, truth in zip(attacker_guesses, actual_ballot_swapped) if guess == truth
+            )
+            self.assertLess(hits / 200.0, 0.75)
+
+            # (d) Replacing secrets.token_hex does not change the swapped sequence for the same seed
+            ds_stub = _build_ab_fixture(tmp / "ds_stub", n_items=12)
+            swaps_by_run = []
+            tokens_by_run = []
+            for prefix in ("aaaa", "bbbb"):
+                counter = {"n": 0}
+
+                def _stub_token_hex(
+                    nbytes: int = 10, _p: str = prefix, _c: Dict[str, int] = counter
+                ) -> str:
+                    _c["n"] += 1
+                    return f"{_p}{_c['n']:016x}"[: nbytes * 2]
+
+                s_dir = tmp / f"stub_sess_{prefix}"
+                k_dir = tmp / f"stub_key_{prefix}"
+                with unittest.mock.patch(
+                    "poseeval.ab.secrets.token_hex", side_effect=_stub_token_hex
+                ):
+                    make_ab_session(ds_stub, "v1", "v2", s_dir, k_dir, seed=2026)
+
+                kd = json.loads((k_dir / "unblind_key.json").read_text(encoding="utf-8"))
+                ordered = sorted(kd["pairs"], key=lambda p: p["order_index"])
+                swaps_by_run.append(
+                    [(p["order_index"], p["item_id"], p["swapped"]) for p in ordered]
+                )
+                tokens_by_run.append([p["pair_token"] for p in ordered])
+
+            self.assertEqual(swaps_by_run[0], swaps_by_run[1])
+            self.assertNotEqual(tokens_by_run[0], tokens_by_run[1])
+
+    def test_default_seed_is_auto_high_entropy_and_only_in_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds = _build_ab_fixture(tmp / "ds", n_items=6)
+
+            sess1 = tmp / "sess1"
+            key1 = tmp / "key1"
+            sess2 = tmp / "sess2"
+            key2 = tmp / "key2"
+
+            info1 = make_ab_session(ds, "v1", "v2", sess1, key1)
+            info2 = make_ab_session(ds, "v1", "v2", sess2, key2)
+
+            for info, key_dir in ((info1, key1), (info2, key2)):
+                self.assertNotIn("seed", info)
+                self.assertEqual(info["seed_source"], "auto")
+                self.assertEqual(info["seed_recorded_in"], str(key_dir / "unblind_key.json"))
+
+            k1 = json.loads((key1 / "unblind_key.json").read_text(encoding="utf-8"))
+            k2 = json.loads((key2 / "unblind_key.json").read_text(encoding="utf-8"))
+
+            for k_data in (k1, k2):
+                self.assertIsInstance(k_data["seed"], int)
+                self.assertNotIsInstance(k_data["seed"], bool)
+                self.assertGreaterEqual(k_data["seed"], 2**64)
+                self.assertEqual(k_data["seed_source"], "auto")
+            self.assertNotEqual(k1["seed"], k2["seed"])
+
+            for s_dir, seed_val in ((sess1, k1["seed"]), (sess2, k2["seed"])):
+                seed_str = str(seed_val)
+                seed_bytes = seed_str.encode("utf-8")
+                for p in s_dir.rglob("*"):
+                    self.assertNotIn(seed_str, str(p.relative_to(s_dir)))
+                    if p.is_file():
+                        self.assertNotIn(seed_bytes, p.read_bytes())
+
+            # CLI ab make without --seed: exit 0, stdout never exposes seed, stderr has no explicit-seed warning
+            cli_sess = tmp / "cli_sess"
+            cli_key = tmp / "cli_key"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(POSE_EVAL_CLI),
+                    "ab",
+                    "make",
+                    "--dataset",
+                    str(ds),
+                    "--baseline",
+                    "v1",
+                    "--candidate",
+                    "v2",
+                    "--out",
+                    str(cli_sess),
+                    "--key-out",
+                    str(cli_key),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            cli_info = json.loads(proc.stdout)
+            self.assertNotIn("seed", cli_info)
+            self.assertEqual(cli_info["seed_source"], "auto")
+
+            cli_k = json.loads((cli_key / "unblind_key.json").read_text(encoding="utf-8"))
+            self.assertIsInstance(cli_k["seed"], int)
+            self.assertGreaterEqual(cli_k["seed"], 2**64)
+            self.assertEqual(cli_k["seed_source"], "auto")
+            self.assertNotIn(str(cli_k["seed"]), proc.stdout)
+            self.assertNotIn(str(cli_k["seed"]), proc.stderr)
+            cli_seed_str = str(cli_k["seed"])
+            cli_seed_bytes = cli_seed_str.encode("utf-8")
+            for p in cli_sess.rglob("*"):
+                self.assertNotIn(cli_seed_str, str(p.relative_to(cli_sess)))
+                if p.is_file():
+                    self.assertNotIn(cli_seed_bytes, p.read_bytes())
 
 
 if __name__ == "__main__":

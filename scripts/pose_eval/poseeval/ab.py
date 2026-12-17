@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -859,7 +860,7 @@ def make_ab_session(
     candidate: str,
     session_dir: Path,
     key_dir: Path,
-    seed: Union[int, str] = 42,
+    seed: Optional[Union[int, str]] = None,
     allow_synthetic: bool = False,
     sips_bin: str = DEFAULT_SIPS_BIN,
     split: Optional[str] = None,
@@ -874,7 +875,12 @@ def make_ab_session(
     if baseline == candidate:
         raise ValueError("baseline and candidate versions must be different")
 
-    norm_seed = _normalize_seed(seed)
+    if seed is None:
+        norm_seed: Union[int, str] = secrets.randbits(128)
+        seed_source = "auto"
+    else:
+        norm_seed = _normalize_seed(seed)
+        seed_source = "explicit"
     ensure_non_overlapping_ab_dirs(session_dir, key_dir)
 
     dataset = load_dataset(
@@ -932,12 +938,12 @@ def make_ab_session(
 
     used_tokens = set()
     key_entries: List[KeyPairEntry] = []
-    render_jobs: List[Tuple[str, DecodedImage, DecodedImage, DecodedImage]] = []
+    render_jobs: Dict[str, Tuple[DecodedImage, DecodedImage, DecodedImage]] = {}
 
     for order_idx, item in enumerate(shuffled_items):
-        token = f"{rng.getrandbits(80):020x}"
+        token = secrets.token_hex(10)
         while token in used_tokens:
-            token = f"{rng.getrandbits(80):020x}"
+            token = secrets.token_hex(10)
         used_tokens.add(token)
 
         swapped = bool(rng.getrandbits(1))
@@ -960,33 +966,35 @@ def make_ab_session(
                 swapped=swapped,
             )
         )
-        render_jobs.append((token, orig_img, left_img, right_img))
+        render_jobs[token] = (orig_img, left_img, right_img)
 
-    # Materialize SESSION cleanly (no version names, item IDs, or original filenames)
+    # Decouple SESSION presentation order from order_index so row position cannot leak swaps.
+    session_order = sorted(used_tokens)
+
+    # Materialize SESSION cleanly (no version names, item IDs, order_index, seed, or original filenames)
     pairs_root = session_dir / "pairs"
     if pairs_root.exists():
         shutil.rmtree(pairs_root)
     session_dir.mkdir(parents=True, exist_ok=True)
     pairs_root.mkdir(parents=True, exist_ok=True)
 
-    pair_tokens: List[str] = []
-    for token, orig_img, left_img, right_img in render_jobs:
+    for token in session_order:
+        orig_img, left_img, right_img = render_jobs[token]
         pair_dir = pairs_root / token
         pair_dir.mkdir(parents=True, exist_ok=True)
         _write_clean_png(pair_dir / "orig.png", orig_img)
         _write_clean_png(pair_dir / "left.png", left_img)
         _write_clean_png(pair_dir / "right.png", right_img)
-        pair_tokens.append(token)
 
     ballot_path = session_dir / "ballot.csv"
     with ballot_path.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh, lineterminator="\n")
         writer.writerow(list(BALLOT_COLUMNS))
-        for token in pair_tokens:
+        for token in session_order:
             writer.writerow([token, "", "", "", ""])
 
     index_path = session_dir / "index.html"
-    index_path.write_text(_render_index_html(pair_tokens), encoding="utf-8")
+    index_path.write_text(_render_index_html(session_order), encoding="utf-8")
 
     # Materialize KEY separately (unblind_key.json ONLY in KEY)
     key_dir.mkdir(parents=True, exist_ok=True)
@@ -998,6 +1006,7 @@ def make_ab_session(
         "baseline": baseline,
         "candidate": candidate,
         "seed": norm_seed,
+        "seed_source": seed_source,
         "synthetic": dataset.synthetic,
         "split_filter": split,
         "total_pairs": len(key_entries),
@@ -1024,7 +1033,8 @@ def make_ab_session(
         "key_file": str(key_file),
         "ballot_csv": str(ballot_path),
         "index_html": str(index_path),
-        "seed": norm_seed,
+        "seed_source": seed_source,
+        "seed_recorded_in": str(key_file),
         "synthetic": dataset.synthetic,
         "total_pairs": len(key_entries),
         "skipped_count": len(skipped_items),

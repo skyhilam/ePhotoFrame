@@ -107,8 +107,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_ab_make.add_argument(
         "--seed",
-        default="42",
-        help="PRNG seed for randomization (default: 42).",
+        default=None,
+        help=(
+            "可選。唔提供就自動產生 128-bit 高熵 seed，只寫入 KEY。"
+            "提供嘅話結果可重現，但 seed 必須保密並且要高熵，評分員知道 seed 就有機會削弱盲測。"
+        ),
     )
     p_ab_make.add_argument(
         "--split",
@@ -222,6 +225,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     sips_bin=args.sips_bin,
                     split=args.split,
                 )
+                if args.seed is not None:
+                    sys.stderr.write(
+                        "Warning: explicit --seed used; keep the seed secret and high-entropy "
+                        "because knowing the seed can weaken blind testing.\n"
+                    )
                 print(json.dumps(info, indent=2, ensure_ascii=False))
                 return EXIT_ACCEPTED
 

@@ -289,18 +289,20 @@ python3 scripts/pose_eval/pose_eval.py compare \
 
 ```bash
 # 1) 產生匿名盲測工作包（SESSION 與 KEY 必須分開且不可重疊）
+#    不帶 --seed 時預設自動產生 128-bit 高熵 seed，並只寫入 KEY/unblind_key.json；
+#    僅於需要重現時才手動傳入高熵 seed（例如 python3 -c 'import secrets;print(secrets.randbits(128))' 的輸出），
+#    且必須與 KEY 一同嚴格保密，不可讓評分員知道。
 python3 scripts/pose_eval/pose_eval.py ab make \
   --dataset "$TMP_SYNTH/ds" \
   --baseline v1 \
   --candidate v2 \
   --out "$TMP_SYNTH/ab_session" \
-  --key-out "$TMP_SYNTH/ab_key" \
-  --seed 42
+  --key-out "$TMP_SYNTH/ab_key"
 
 # 2) 本機用瀏覽器直接開啟 "$TMP_SYNTH/ab_session/index.html"（file://）評分並匯出 ballot.csv
 #    （或直接編輯 "$TMP_SYNTH/ab_session/ballot.csv"）
 
-# 3) 解盲統計（輸出 ab_report.json 與 ab_report.md）
+# 3) 解盲統計（輸出 ab_report.json 與 ab_report.md；解盲報告不可交給評分員）
 python3 scripts/pose_eval/pose_eval.py ab score \
   --ballots "$TMP_SYNTH/ab_session/ballot.csv" \
   --key "$TMP_SYNTH/ab_key" \
@@ -383,20 +385,21 @@ python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v
 ### 7.1 盲測流程（`ab make` -> 本機評分 -> `ab score`）
 
 1. **生成盲測會話（`ab make`）**：
-   - 參數：`--dataset`、`--baseline V1`、`--candidate V2`、`--out SESSION`、`--key-out KEY`、`--seed S`（另有可選 `--split calib|test` 與 `--allow-synthetic`）。
+   - 參數：`--dataset`、`--baseline V1`、`--candidate V2`、`--out SESSION`、`--key-out KEY`（另有可選 `--seed S`、`--split calib|test` 與 `--allow-synthetic`）。未提供 `--seed` 時預設自動產生 128-bit 高熵 seed，只寫入 `KEY/unblind_key.json`（不寫入 `SESSION`，亦不輸出於 CLI stdout）。
    - **安全邊界與不重疊規則**：`KEY` 與 `SESSION` 不得為同一目錄或互相包含；兩者皆不可位於任何 git repository 內（除非位於 `.gitignore` 已忽略的 `scripts/pose_eval/out/` 之下）。
    - **去識別與重編碼保證**：
-     - 每一對以 `--seed` 產生的隨機 20 字元 hex `pair_token` 命名，**絕不由 `item_id` 或原檔名推導**，呈現順序亦隨 `--seed` 洗牌。
-     - 左右位置（baseline vs candidate）依 `--seed` 以公平隨機（50/50）決定。
+     - 每一對以 `secrets.token_hex(10)` 產生的加密學隨機 20 字元 hex `pair_token` 命名，**與 `seed`、`item_id` 或原檔名完全無關**，絕無法由任何外部資訊重現或推導。
+     - `seed` 只用於洗牌（決定 `order_index`）及公平隨機（50/50）決定左右位置（baseline vs candidate）；若手動傳入 `--seed` 供重現，必須使用高熵值並與 `KEY` 一同保密。
+     - `SESSION` 內的呈現次序（`pairs/<pair_token>/` 建立順序、`ballot.csv` 列順序與 `index.html` 題目順序）一律依隨機 `pair_token` 排序，**不會透露 `order_index`**。
      - 輸出 `SESSION/pairs/<pair_token>/orig.png`、`left.png`、`right.png` 時，一律經純 PNG 解碼／重新編碼（非 PNG 會先經 `/usr/bin/sips` 轉檔），**只保留 `IHDR`/`IDAT`/`IEND` 區塊，徹底清除所有 EXIF / `tEXt` / `iTXt` / `zTXt` / `eXIf` metadata**。
-     - `SESSION` 目錄內（含檔名、`ballot.csv`、`index.html` 與 PNG 位元組）絕不出現版本名、原檔名或 `item_id`；`unblind_key.json` **只會寫入 `KEY` 目錄**。
+     - `SESSION` 目錄內（含檔名、`ballot.csv`、`index.html` 與 PNG 位元組）絕不出現版本名、原檔名、`item_id`、`order_index` 或 `seed`；`unblind_key.json` **只會寫入 `KEY` 目錄**。
 2. **本機評分（無伺服器、無外部資源）**：
    - 直接以 macOS 瀏覽器（Safari / Chrome）開啟 `SESSION/index.html`（`file://` 協定即可），無須啟動任何 HTTP 伺服器，亦不載入任何外部網路字型、腳本或樣式。
-   - 評分員只應拿到 `SESSION` 目錄，**不可接觸 `KEY/unblind_key.json` 或 `dataset/manifest.json`**。
+   - 評分員只應拿到 `SESSION` 目錄，**不可接觸 `KEY/unblind_key.json`、`dataset/manifest.json` 或任何 `seed`**。
    - 介面支援並排 3 格對照（原圖 / 左圖 / 右圖）與閃爍切換（按住顯示原圖）、自動暫存 `localStorage`、匯入／匯出 `ballot.csv`。亦可直接以編輯器填寫 `SESSION/ballot.csv`。
 3. **解盲與統計（`ab score`）**：
    - 參數：`--ballots`（填妥的 `ballot.csv` 或含該檔的目錄）、`--key`（`unblind_key.json` 或 `KEY` 目錄）、`--dataset`、`--out`（同樣受 repo 輸出邊界檢查保護）。
-   - 輸出 `ab_report.json` 與 `ab_report.md`。
+   - 輸出 `ab_report.json` 與 `ab_report.md`（解盲報告含版本勝率與 `seed` 紀錄，**不可交給仍在進行盲測的評分員**）。
 
 ### 7.2 評分指引（`ballot.csv` 欄位與 1–5 分尺度）
 
@@ -431,7 +434,7 @@ python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v
 
 | 驗證項目 | 工具跑通（合成／夾具測試） | 真實圖片與真人盲測驗收 |
 | --- | --- | --- |
-| Python 單元測試（Python 3.14.2） | **已執行通過**：`python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v` -> 28 tests OK（涵蓋 `[1/2]` 20 項指標／門檻／洩漏測試與 `[2/2]` `test_ab.py` 8 項測試：同 seed 可重現、200 對左右平衡、解盲還原與 PNG metadata 清除、SESSION 零名稱洩漏與無外連、KEY/SESSION 重疊及 repo 邊界拒絕、勝率／平手／無效／拒收與 Wilson 95% CI 及自然度已知值、左右偏差檢定、異常 ballot 處理、`synth -> ab make -> ab score` CLI 端到端） | **尚未進行**：需使用真實外部授權黃金集與真人獨立盲測重新驗證，單元測試 fixture 不代表真實相片畫質或真人自然度 |
-| macOS 系統 Python 3.9 相容測試 | **已執行通過**：`/usr/bin/python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v`（Python 3.9.6）-> 28 tests OK | **尚未進行**：需在持有者本機以外部黃金集實際跑一次 `validate`、`compare` 與真人盲測 |
-| `synth` -> `compare` CLI 端到端實跑 | **已執行通過**：以 `--n 24 --seed 42` 產生幾何火柴人資料集並執行 `compare --baseline v1 --candidate v2`，正確輸出 `report.json` 及 `report.md`，頂部標示 `未驗收 NOT_ACCEPTED` 與 `SYNTHETIC DATA` 警告，exit code `3` | **未驗收（NOT_ACCEPTED）**：目前 repo 外尚無 100–300 張獲授權真人黃金集、真實人臉／衣著模型向量、COCO-17 關節與 VLM/人工 6 欄否決標註，亦未完成各模式校準門檻 |
-| `synth` -> `ab make` -> `ab score` CLI 實跑 | **已執行通過**：以 `--n 12 --seed 42` 產生合成集並執行 `ab make` 與 `ab score`，正確產生無洩漏之 `SESSION`、獨立 `KEY/unblind_key.json`、`ab_report.json` 及 `ab_report.md`（含 `SYNTHETIC DATA` 警告與非自然度驗收聲明） | **未驗收**：**盲測工具跑通不等於真人自然度驗收**；尚未在真實授權黃金集上進行真人雙盲評分與統計檢定 |
+| Python 單元測試（Python 3.14.2） | **已執行通過**：`python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v` -> 33 tests OK（涵蓋 `[1/2]` 23 項指標／門檻／PNG／洩漏／合成報表測試與 `[2/2]` `test_ab.py` 10 項測試：同 seed 僅重現洗牌與左右調換、200 對左右平衡、解盲還原與 PNG metadata 清除、SESSION 零名稱與零 seed／order_index 洩漏及無外連、token 不可由 seed 重現且呈現次序依 sorted(token) 與 order_index 脫鈎、預設自動產生 128-bit 高熵 seed 且只寫入 KEY、假 repo 內 KEY/SESSION 重疊及邊界拒絕、勝率／平手／無效／拒收與 Wilson 95% CI 及自然度已知值、左右偏差檢定、異常 ballot 處理、`synth -> ab make -> ab score` CLI 端到端） | **尚未進行**：需使用真實外部授權黃金集與真人獨立盲測重新驗證，單元測試 fixture 不代表真實相片畫質或真人自然度 |
+| macOS 系統 Python 3.9 相容測試 | **已執行通過**：`/usr/bin/python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v`（Python 3.9.6）-> 33 tests OK | **尚未進行**：需在持有者本機以外部黃金集實際跑一次 `validate`、`compare` 與真人盲測 |
+| `synth` -> `compare` CLI 端到端實跑 | **已執行通過**：以 `--n 12 --seed 42` 產生幾何火柴人資料集並執行 `compare --baseline v1 --candidate v2`，正確輸出 `report.json` 及 `report.md`，狀態標示 `NOT_ACCEPTED` 與 `synthetic_dataset_not_for_real_acceptance`，exit code `3` | **未驗收（NOT_ACCEPTED）**：目前 repo 外尚無 100–300 張獲授權真人黃金集、真實人臉／衣著模型向量、COCO-17 關節與 VLM/人工 6 欄否決標註，亦未完成各模式校準門檻 |
+| `synth` -> `ab make` -> `ab score` CLI 實跑 | **已執行通過**：以 `--n 12 --seed 42` 產生合成集並執行不帶 `--seed` 之 `ab make`（回傳 `seed_source: "auto"`，stdout 與 `SESSION` 均無 seed）及 `ab score`，正確產生無洩漏之 `SESSION`、獨立 `KEY/unblind_key.json`、`ab_report.json` 及 `ab_report.md`（含 `SYNTHETIC DATA` 警告與非自然度驗收聲明），exit code `0` | **未驗收**：**盲測工具跑通不等於真人自然度驗收**；尚未在真實授權黃金集上進行真人雙盲評分與統計檢定 |
