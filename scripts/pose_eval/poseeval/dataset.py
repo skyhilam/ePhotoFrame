@@ -47,6 +47,8 @@ VETO_FIELDS: Tuple[str, ...] = (
     "micro_expression",
 )
 VETO_VALUES: Tuple[str, ...] = ("pass", "fail", "unknown")
+# Defined locally rather than importing synth.py to avoid circular imports.
+SYNTHETIC_EMBEDDING_MODELS: Tuple[str, ...] = ("synthetic-random-v0",)
 
 
 class DatasetSecurityError(ValueError):
@@ -146,6 +148,7 @@ class DatasetLoadResult:
     cross_split_leakage: List[Dict[str, Any]] = field(default_factory=list)
     duplicate_sha256_leakage: List[Dict[str, Any]] = field(default_factory=list)
     ahash_near_duplicates: List[Dict[str, Any]] = field(default_factory=list)
+    synthetic_embedding_refs: List[Dict[str, Any]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     decoded_images: Dict[Path, DecodedImage] = field(default_factory=dict)
     decode_failures: Dict[Path, str] = field(default_factory=dict)
@@ -865,6 +868,22 @@ def load_dataset(
                         raw_emb_cands.get(ver),
                         f"embeddings.candidates.{ver}",
                         iv,
+                    )
+
+        embedding_groups: List[Tuple[str, Dict[str, EmbeddingRecord]]] = [
+            ("embeddings.original", emb_orig)
+        ]
+        for ver, pair in emb_cands.items():
+            embedding_groups.append((f"embeddings.candidates.{ver}", pair))
+        for prefix, pair in embedding_groups:
+            for kind, rec in pair.items():
+                if isinstance(rec.model, str) and rec.model.strip().lower() in SYNTHETIC_EMBEDDING_MODELS:
+                    result.synthetic_embedding_refs.append(
+                        {
+                            "item_id": item_id,
+                            "field": f"{prefix}.{kind}",
+                            "model": rec.model.strip(),
+                        }
                     )
 
         # Veto
