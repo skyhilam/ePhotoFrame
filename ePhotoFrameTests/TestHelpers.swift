@@ -1066,3 +1066,547 @@ final class ControllablePoseBodyAnalyzer: PoseBodyAnalyzing, @unchecked Sendable
         return try currentHandler(uprightImage, focalLength35mm)
     }
 }
+
+/// 供 `PosePipelineTests` 使用的可控結構化多模態假客戶端。
+actor RecordingStructuredVisionClient: StructuredVisionClient {
+    struct Call: Sendable {
+        let images: [ImageInput]
+        let prompt: String
+        let schema: JSONValue
+        let responseTypeName: String
+        let apiKey: String
+        let route: GeminiRoute
+    }
+
+    typealias Handler = @Sendable (Int, Call) async throws -> Any
+
+    private(set) var calls: [Call] = []
+    private let handler: Handler
+
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    func generateStructured<T: Decodable & Sendable>(
+        images: [ImageInput],
+        prompt: String,
+        schema: JSONValue,
+        responseType: T.Type,
+        apiKey: String,
+        route: GeminiRoute
+    ) async throws -> T {
+        let index = calls.count
+        let call = Call(
+            images: images,
+            prompt: prompt,
+            schema: schema,
+            responseTypeName: String(describing: responseType),
+            apiKey: apiKey,
+            route: route
+        )
+        calls.append(call)
+        let raw = try await handler(index, call)
+        guard let typed = raw as? T else {
+            throw AIError.structuredResponseInvalid
+        }
+        return typed
+    }
+}
+
+/// 供 `PosePipelineTests` 建立可通過真實 `PoseFidelityEvaluator` 及 `AlignedFaceCompositor` 之合成人像與 Gemini JSON 信封。
+enum PosePipelineFixtures {
+    struct SyntheticPortraitSpec {
+        var width: Int = 480
+        var height: Int = 640
+        var faceCenter: CGPoint = CGPoint(x: 0.50, y: 0.83)
+        var faceWidth: CGFloat = 0.14
+        var faceHeight: CGFloat = 0.11
+        var faceRollDegrees: Double = 0.0
+        var faceYawDegrees: Double = 0.0
+        var facePitchDegrees: Double = 0.0
+        var mouthOpenness: CGFloat = 0.25
+        var eyeOpenness: CGFloat = 0.42
+        var pupilHorizontalOffset: CGFloat = 0.0
+        var eyebrowLift: CGFloat = 0.0
+        var swapFaceAppearance: Bool = false
+        var joints: [VNHumanBodyPoseObservation.JointName: AnalyzedJoint] = PoseAnalysisFixtures.makeStandingJoints()
+        var hands: [AnalyzedHandPose]? = [PoseAnalysisFixtures.makeHand()]
+        var warpBackgroundLines: Bool = false
+        var globalColorTint: (r: CGFloat, g: CGFloat, b: CGFloat)? = nil
+        var globalColorTintAlpha: CGFloat = 0.32
+        var sittingHint: Bool = false
+    }
+
+    static func renderSyntheticPortrait(_ spec: SyntheticPortraitSpec = SyntheticPortraitSpec()) throws -> (analyzed: PoseAnalyzedImage, pngData: Data) {
+        let width = spec.width
+        let height = spec.height
+        let bytesPerRow = width * 4
+        var rgba = Data(count: bytesPerRow * height)
+
+        let drawn = rgba.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: OrientedImageCodec.srgbColorSpace,
+                      bitmapInfo: OrientedImageCodec.rgbaBitmapInfo.rawValue
+                  ) else {
+                return false
+            }
+
+            let w = CGFloat(width)
+            let h = CGFloat(height)
+
+            ctx.setFillColor(red: 0.86, green: 0.88, blue: 0.91, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+            // 建築牆面垂直線條、非週期性窗框橫線與地面線（供背景配準與保留區一致性檢查）
+            ctx.setStrokeColor(red: 0.28, green: 0.34, blue: 0.42, alpha: 1.0)
+            ctx.setLineWidth(5.0)
+            for fracX in [0.08, 0.20, 0.80, 0.91] as [CGFloat] {
+                let x = fracX * w
+                ctx.beginPath()
+                if spec.warpBackgroundLines {
+                    ctx.move(to: CGPoint(x: x, y: h * 0.12))
+                    ctx.addCurve(
+                        to: CGPoint(x: x, y: h * 0.92),
+                        control1: CGPoint(x: x + w * 0.08, y: h * 0.38),
+                        control2: CGPoint(x: x - w * 0.08, y: h * 0.66)
+                    )
+                } else {
+                    ctx.move(to: CGPoint(x: x, y: h * 0.12))
+                    ctx.addLine(to: CGPoint(x: x, y: h * 0.92))
+                }
+                ctx.strokePath()
+            }
+            for fracY in [0.22, 0.47, 0.81] as [CGFloat] {
+                let y = fracY * h
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: 0.04 * w, y: y))
+                ctx.addLine(to: CGPoint(x: 0.23 * w, y: y))
+                ctx.move(to: CGPoint(x: 0.77 * w, y: y))
+                ctx.addLine(to: CGPoint(x: 0.96 * w, y: y))
+                ctx.strokePath()
+            }
+            ctx.setFillColor(red: 0.42, green: 0.48, blue: 0.56, alpha: 1.0)
+            ctx.fill(CGRect(x: 0.06 * w, y: 0.58 * h, width: 0.07 * w, height: 0.08 * h))
+            ctx.fill(CGRect(x: 0.85 * w, y: 0.30 * h, width: 0.08 * w, height: 0.09 * h))
+
+            ctx.setStrokeColor(red: 0.35, green: 0.30, blue: 0.28, alpha: 1.0)
+            ctx.setLineWidth(5.0)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: 0.04 * w, y: 0.10 * h))
+            ctx.addLine(to: CGPoint(x: 0.96 * w, y: 0.10 * h))
+            ctx.strokePath()
+
+            func px(_ pt: CGPoint) -> CGPoint {
+                CGPoint(x: pt.x * w, y: pt.y * h)
+            }
+
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            if let ls = spec.joints[.leftShoulder]?.location,
+               let rs = spec.joints[.rightShoulder]?.location,
+               let lh = spec.joints[.leftHip]?.location,
+               let rh = spec.joints[.rightHip]?.location {
+                if let neck = spec.joints[.neck]?.location {
+                    ctx.setStrokeColor(red: 0.88, green: 0.72, blue: 0.60, alpha: 1.0)
+                    ctx.setLineWidth(w * 0.045)
+                    ctx.beginPath()
+                    ctx.move(to: px(neck))
+                    ctx.addLine(to: px(spec.faceCenter))
+                    ctx.strokePath()
+                }
+                ctx.setFillColor(red: 0.22, green: 0.44, blue: 0.68, alpha: 1.0)
+                ctx.beginPath()
+                ctx.move(to: px(ls))
+                ctx.addLine(to: px(rs))
+                ctx.addLine(to: px(rh))
+                ctx.addLine(to: px(lh))
+                ctx.closePath()
+                ctx.fillPath()
+            }
+
+            let limbPairs: [(VNHumanBodyPoseObservation.JointName, VNHumanBodyPoseObservation.JointName, CGFloat)] = [
+                (.leftShoulder, .leftElbow, 0.032),
+                (.leftElbow, .leftWrist, 0.026),
+                (.rightShoulder, .rightElbow, 0.032),
+                (.rightElbow, .rightWrist, 0.026),
+                (.leftHip, .leftKnee, 0.038),
+                (.leftKnee, .leftAnkle, 0.030),
+                (.rightHip, .rightKnee, 0.038),
+                (.rightKnee, .rightAnkle, 0.030)
+            ]
+            for (a, b, relWidth) in limbPairs {
+                guard let pa = spec.joints[a]?.location, let pb = spec.joints[b]?.location else { continue }
+                ctx.setStrokeColor(red: 0.20, green: 0.26, blue: 0.36, alpha: 1.0)
+                ctx.setLineWidth(w * relWidth)
+                ctx.beginPath()
+                ctx.move(to: px(pa))
+                ctx.addLine(to: px(pb))
+                ctx.strokePath()
+            }
+
+            // 臉部結構
+            let fcx = spec.faceCenter.x * w
+            let fcy = spec.faceCenter.y * h
+            let fw = spec.faceWidth * w
+            let fh = spec.faceHeight * h
+
+            ctx.saveGState()
+            ctx.translateBy(x: fcx, y: fcy)
+            ctx.rotate(by: CGFloat(spec.faceRollDegrees * .pi / 180.0))
+
+            if spec.swapFaceAppearance {
+                ctx.setFillColor(red: 0.56, green: 0.38, blue: 0.30, alpha: 1.0)
+            } else {
+                ctx.setFillColor(red: 0.94, green: 0.78, blue: 0.66, alpha: 1.0)
+            }
+            ctx.fillEllipse(in: CGRect(x: -fw * 0.5, y: -fh * 0.5, width: fw, height: fh))
+
+            ctx.setStrokeColor(red: 0.16, green: 0.12, blue: 0.10, alpha: 1.0)
+            ctx.setLineWidth(max(2.0, fh * 0.04))
+            let browY = fh * (0.24 + spec.eyebrowLift)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: -fw * 0.26, y: browY))
+            ctx.addLine(to: CGPoint(x: -fw * 0.06, y: browY + fh * 0.02))
+            ctx.move(to: CGPoint(x: fw * 0.06, y: browY + fh * 0.02))
+            ctx.addLine(to: CGPoint(x: fw * 0.26, y: browY))
+            ctx.strokePath()
+
+            let eyeY = fh * 0.12
+            let eyeH = fh * max(0.06, spec.eyeOpenness * 0.18)
+            for side in [-1.0, 1.0] as [CGFloat] {
+                let ex = side * fw * 0.15
+                if spec.swapFaceAppearance {
+                    ctx.setFillColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0)
+                    ctx.fill(CGRect(x: ex - fw * 0.11, y: eyeY - eyeH * 0.8, width: fw * 0.22, height: eyeH * 1.6))
+                } else {
+                    ctx.setFillColor(red: 0.98, green: 0.98, blue: 0.98, alpha: 1.0)
+                    ctx.fillEllipse(in: CGRect(x: ex - fw * 0.08, y: eyeY - eyeH * 0.5, width: fw * 0.16, height: eyeH))
+                    ctx.setFillColor(red: 0.12, green: 0.10, blue: 0.09, alpha: 1.0)
+                    let pxOff = spec.pupilHorizontalOffset * fw * 0.08
+                    ctx.fillEllipse(in: CGRect(x: ex + pxOff - fw * 0.035, y: eyeY - eyeH * 0.4, width: fw * 0.07, height: eyeH * 0.8))
+                }
+            }
+
+            if spec.swapFaceAppearance {
+                ctx.setFillColor(red: 0.95, green: 0.85, blue: 0.30, alpha: 1.0)
+                ctx.fill(CGRect(x: -fw * 0.08, y: -fh * 0.12, width: fw * 0.16, height: fh * 0.16))
+            } else {
+                ctx.setFillColor(red: 0.78, green: 0.58, blue: 0.46, alpha: 1.0)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: 0, y: fh * 0.06))
+                ctx.addLine(to: CGPoint(x: -fw * 0.06, y: -fh * 0.10))
+                ctx.addLine(to: CGPoint(x: fw * 0.06, y: -fh * 0.10))
+                ctx.closePath()
+                ctx.fillPath()
+            }
+
+            let mouthY = -fh * 0.25
+            let mouthH = fh * max(0.04, spec.mouthOpenness * 0.22)
+            if spec.swapFaceAppearance {
+                ctx.setFillColor(red: 0.12, green: 0.25, blue: 0.82, alpha: 1.0)
+                ctx.fill(CGRect(x: -fw * 0.15, y: mouthY - mouthH * 0.6, width: fw * 0.30, height: mouthH * 1.2))
+            } else {
+                ctx.setFillColor(red: 0.76, green: 0.26, blue: 0.28, alpha: 1.0)
+                ctx.fillEllipse(in: CGRect(x: -fw * 0.14, y: mouthY - mouthH * 0.5, width: fw * 0.28, height: mouthH))
+            }
+            ctx.restoreGState()
+
+            if let tint = spec.globalColorTint {
+                ctx.setFillColor(red: tint.r, green: tint.g, blue: tint.b, alpha: spec.globalColorTintAlpha)
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            return true
+        }
+        guard drawn else {
+            throw OrientedImageCodecError.renderFailed
+        }
+
+        let cgImage = try OrientedImageCodec.makeCGImage(from: rgba, width: width, height: height)
+        let upright = UprightRGBAImage(
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            rgbaBytes: rgba,
+            cgImage: cgImage,
+            sourceTypeIdentifier: UTType.png.identifier
+        )
+        let pngData = try OrientedImageCodec.encodeLosslessPNG(cgImage: cgImage)
+
+        let aspect = Double(width) / Double(height)
+        let landmarks = buildRotatedFaceLandmarks(
+            faceCenter: spec.faceCenter,
+            faceWidth: spec.faceWidth,
+            faceHeight: spec.faceHeight,
+            rollDegrees: spec.faceRollDegrees,
+            aspectRatio: aspect,
+            mouthOpenness: spec.mouthOpenness,
+            eyeOpenness: spec.eyeOpenness,
+            pupilOffset: spec.pupilHorizontalOffset,
+            eyebrowLift: spec.eyebrowLift
+        )
+        let faceBox = CGRect(
+            x: spec.faceCenter.x - spec.faceWidth * 0.5,
+            y: spec.faceCenter.y - spec.faceHeight * 0.5,
+            width: spec.faceWidth,
+            height: spec.faceHeight
+        )
+        let face = AnalyzedFace(
+            boundingBox: faceBox,
+            confidence: 0.96,
+            roll: spec.faceRollDegrees * .pi / 180.0,
+            yaw: spec.faceYawDegrees * .pi / 180.0,
+            pitch: spec.facePitchDegrees * .pi / 180.0,
+            landmarks: landmarks
+        )
+
+        var pts = spec.joints.values.map(\.location)
+        pts.append(CGPoint(x: faceBox.minX, y: faceBox.minY))
+        pts.append(CGPoint(x: faceBox.maxX, y: faceBox.maxY))
+        let maskRect = CGRect(
+            x: max(0.0, (pts.map(\.x).min() ?? 0.30) - 0.03),
+            y: max(0.0, (pts.map(\.y).min() ?? 0.06) - 0.03),
+            width: min(1.0, (pts.map(\.x).max() ?? 0.70) + 0.03) - max(0.0, (pts.map(\.x).min() ?? 0.30) - 0.03),
+            height: min(1.0, (pts.map(\.y).max() ?? 0.92) + 0.03) - max(0.0, (pts.map(\.y).min() ?? 0.06) - 0.03)
+        )
+
+        let analysis = PoseBodyAnalysis(
+            imageDimensions: ImageDimensions(width: width, height: height),
+            focalLength35mm: 35.0,
+            faces: [face],
+            bodies: [AnalyzedBodyPose(joints: spec.joints, confidence: 0.95)],
+            hands: spec.hands,
+            personMask: PoseAnalysisFixtures.makeMask(foregroundRect: maskRect),
+            sharpness: PoseAnalysisFixtures.defaultSharpness,
+            sittingSupportHint: spec.sittingHint
+        )
+        return (PoseAnalyzedImage(analysis: analysis, image: upright), pngData)
+    }
+
+    private static func buildRotatedFaceLandmarks(
+        faceCenter: CGPoint,
+        faceWidth: CGFloat,
+        faceHeight: CGFloat,
+        rollDegrees: Double,
+        aspectRatio: Double,
+        mouthOpenness: CGFloat,
+        eyeOpenness: CGFloat,
+        pupilOffset: CGFloat,
+        eyebrowLift: CGFloat
+    ) -> AnalyzedFaceLandmarks {
+        let rad = rollDegrees * .pi / 180.0
+        let cosA = cos(rad)
+        let sinA = sin(rad)
+
+        func pt(_ rx: CGFloat, _ ry: CGFloat) -> AnalyzedLandmarkPoint {
+            let dxIso = Double(rx * faceWidth) * aspectRatio
+            let dyIso = Double(ry * faceHeight)
+            let rotX = dxIso * cosA - dyIso * sinA
+            let rotY = dxIso * sinA + dyIso * cosA
+            return AnalyzedLandmarkPoint(
+                location: CGPoint(
+                    x: faceCenter.x + CGFloat(rotX / aspectRatio),
+                    y: faceCenter.y + CGFloat(rotY)
+                ),
+                confidence: 0.96
+            )
+        }
+
+        let eyeHalfH = max(0.02, eyeOpenness * 0.09)
+        let mouthHalfH = max(0.02, mouthOpenness * 0.11)
+        let browY = 0.24 + eyebrowLift
+
+        return AnalyzedFaceLandmarks(
+            leftEye: [pt(-0.23, 0.12), pt(-0.15, 0.12 + eyeHalfH), pt(-0.07, 0.12), pt(-0.15, 0.12 - eyeHalfH)],
+            rightEye: [pt(0.07, 0.12), pt(0.15, 0.12 + eyeHalfH), pt(0.23, 0.12), pt(0.15, 0.12 - eyeHalfH)],
+            leftPupil: [pt(-0.15 + pupilOffset * 0.07, 0.12)],
+            rightPupil: [pt(0.15 + pupilOffset * 0.07, 0.12)],
+            leftEyebrow: [pt(-0.25, browY), pt(-0.15, browY + 0.02), pt(-0.06, browY)],
+            rightEyebrow: [pt(0.06, browY), pt(0.15, browY + 0.02), pt(0.25, browY)],
+            nose: [pt(-0.06, -0.09), pt(0.0, -0.06), pt(0.06, -0.09)],
+            noseCrest: [pt(0.0, 0.08), pt(0.0, 0.0), pt(0.0, -0.08)],
+            outerLips: [pt(-0.14, -0.25), pt(0.0, -0.25 + mouthHalfH), pt(0.14, -0.25), pt(0.0, -0.25 - mouthHalfH)],
+            innerLips: [pt(-0.10, -0.25), pt(0.0, -0.25 + mouthHalfH * 0.6), pt(0.10, -0.25), pt(0.0, -0.25 - mouthHalfH * 0.6)],
+            faceContour: [pt(-0.42, 0.05), pt(-0.28, -0.28), pt(0.0, -0.44), pt(0.28, -0.28), pt(0.42, 0.05)],
+            confidence: 0.96
+        )
+    }
+
+    static func makePlanDictionary(
+        postureIssues: [String] = ["shoulder_tilt"],
+        noClearImprovement: Bool = false,
+        proposals: [[String: Any]]? = nil
+    ) -> [String: Any] {
+        let resolvedProposals: [[String: Any]] = proposals ?? [
+            [
+                "joint_targets": [
+                    ["joint": "left_shoulder", "direction": "down", "amplitude": 0.03],
+                    ["joint": "right_shoulder", "direction": "up", "amplitude": 0.03]
+                ],
+                "summary": "雙肩水平回正並自然帶動頭頸。"
+            ]
+        ]
+        return [
+            "scene": ["environment": "indoor", "scene_type": "home_interior"],
+            "posture_issues": postureIssues,
+            "body_support": "standing",
+            "supports": [
+                [
+                    "type": "ground",
+                    "position": ["x": 0.50, "y": 0.09],
+                    "contact_joints": ["left_ankle", "right_ankle"]
+                ]
+            ],
+            "held_objects": [],
+            "occlusions": [],
+            "lighting": ["direction": "front", "quality": "soft"],
+            "movable_joints": [
+                "neck", "left_shoulder", "right_shoulder",
+                "left_elbow", "left_wrist", "right_elbow", "right_wrist",
+                "nose", "left_eye", "right_eye", "left_ear", "right_ear"
+            ],
+            "fixed_joints": ["left_hip", "right_hip", "root", "left_knee", "right_knee", "left_ankle", "right_ankle"],
+            "no_clear_improvement": noClearImprovement,
+            "proposals": resolvedProposals
+        ]
+    }
+
+    static func makeJudgeDictionary(
+        identitySame: Bool = true,
+        expressionSame: Bool = true,
+        poseChanged: Bool = true,
+        poseImproved: Bool = true,
+        confidence: Double = 0.92,
+        rejectReasons: [String] = []
+    ) -> [String: Any] {
+        [
+            "identity_same": identitySame,
+            "expression_same": expressionSame,
+            "gaze_same": true,
+            "body_shape_same": true,
+            "head_body_ratio_ok": true,
+            "hands_ok": true,
+            "feet_grounded": true,
+            "supports_continuous": true,
+            "held_objects_intact": true,
+            "clothing_logo_intact": true,
+            "background_lines_ok": true,
+            "occlusion_fill_ok": true,
+            "lighting_shadow_ok": true,
+            "pose_changed": poseChanged,
+            "pose_improved": poseImproved,
+            "confidence": confidence,
+            "reject_reasons": rejectReasons
+        ]
+    }
+
+    static func makeStructuredEnvelopeData(payloadObject: [String: Any]) throws -> Data {
+        let payloadData = try JSONSerialization.data(withJSONObject: payloadObject, options: [.sortedKeys])
+        let payloadText = String(decoding: payloadData, as: UTF8.self)
+        let envelope: [String: Any] = [
+            "status": "completed",
+            "steps": [
+                [
+                    "type": "model_output",
+                    "content": [
+                        ["type": "text", "text": payloadText]
+                    ]
+                ]
+            ]
+        ]
+        return try JSONSerialization.data(withJSONObject: envelope, options: [])
+    }
+
+    static func makeImageEnvelopeData(imageData: Data, mimeType: String = "image/png") throws -> Data {
+        let envelope: [String: Any] = [
+            "status": "completed",
+            "steps": [
+                [
+                    "type": "model_output",
+                    "content": [
+                        [
+                            "type": "image",
+                            "data": imageData.base64EncodedString(),
+                            "mime_type": mimeType
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        return try JSONSerialization.data(withJSONObject: envelope, options: [])
+    }
+
+    static func makePassingJudge(confidence: Double = 0.92) -> PoseJudge {
+        PoseJudge(
+            identitySame: true,
+            expressionSame: true,
+            gazeSame: true,
+            bodyShapeSame: true,
+            headBodyRatioOK: true,
+            handsOK: true,
+            feetGrounded: true,
+            supportsContinuous: true,
+            heldObjectsIntact: true,
+            clothingLogoIntact: true,
+            backgroundLinesOK: true,
+            occlusionFillOK: true,
+            lightingShadowOK: true,
+            poseChanged: true,
+            poseImproved: true,
+            confidence: confidence,
+            rejectReasons: []
+        )
+    }
+
+    static func makeMatchingAnalyzer(
+        _ entries: [(image: CGImage, analysis: PoseBodyAnalysis)],
+        fallback: PoseBodyAnalysis
+    ) -> ControllablePoseBodyAnalyzer {
+        let sampledEntries = entries.map { (sample: thumbnailSample(of: $0.image), analysis: $0.analysis) }
+        return ControllablePoseBodyAnalyzer { image, _ in
+            let targetSample = thumbnailSample(of: image)
+            var bestAnalysis: PoseBodyAnalysis?
+            var bestDiff = Int.max
+            for entry in sampledEntries where entry.sample.count == targetSample.count {
+                var diff = 0
+                for idx in 0..<targetSample.count {
+                    diff += abs(Int(targetSample[idx]) - Int(entry.sample[idx]))
+                }
+                if diff < bestDiff {
+                    bestDiff = diff
+                    bestAnalysis = entry.analysis
+                }
+            }
+            return bestAnalysis ?? fallback
+        }
+    }
+
+    private static func thumbnailSample(of image: CGImage) -> [UInt8] {
+        let width = 48
+        let height = 64
+        let bytesPerRow = width * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+        bytes.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress,
+               let ctx = CGContext(
+                   data: base,
+                   width: width,
+                   height: height,
+                   bitsPerComponent: 8,
+                   bytesPerRow: bytesPerRow,
+                   space: OrientedImageCodec.srgbColorSpace,
+                   bitmapInfo: OrientedImageCodec.rgbaBitmapInfo.rawValue
+               ) {
+                ctx.interpolationQuality = .medium
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+        }
+        return bytes
+    }
+}
