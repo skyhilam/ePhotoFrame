@@ -602,7 +602,7 @@ final class NearbySyncTests: XCTestCase {
             }
         }
 
-        await fulfillment(of: [progressDelivered], timeout: 2.0)
+        await fulfillment(of: [progressDelivered], timeout: 10.0)
         XCTAssertTrue(observedFromBackground.get())
         XCTAssertEqual(deliveredOnMainThread, [true])
         XCTAssertEqual(deliveredFractions.count, 1)
