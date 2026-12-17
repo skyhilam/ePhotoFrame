@@ -215,7 +215,30 @@ final class DefaultVersionPolicyTests: XCTestCase {
             expectedSkippedReasons: [.masterDisabled]
         )
 
-        // 2. .protectedPose v4 簽名相符：masterEnabled=true 且 pose 開時採用；masterEnabled=false 時退回原相
+        // 2. .protectedPose v4 簽名相符（涵蓋三種檔位）：masterEnabled=true 且 pose 開時採用；masterEnabled=false 時退回原相
+        for intent in PoseIntent.allCases {
+            let matchingOptions = EnhancementOptions(
+                quality: false,
+                expand: false,
+                pose: true,
+                poseIntent: intent
+            )
+            let matchingSig = ProtectedPoseSignature.make(intent: intent)
+            let protectedMatch = try makePhoto(origin: .protectedPose(signature: matchingSig), options: matchingOptions)
+            try await assertDefaultSelection(
+                for: protectedMatch.photo,
+                masterEnabled: true,
+                expectProcessedDefault: true,
+                expectedPreviewResult: .reusedCached
+            )
+            try await assertDefaultSelection(
+                for: protectedMatch.photo,
+                masterEnabled: false,
+                expectProcessedDefault: false,
+                expectedPreviewResult: .stale,
+                expectedSkippedReasons: [.masterDisabled]
+            )
+        }
         let matchingOptions = EnhancementOptions(
             quality: false,
             expand: false,
@@ -223,20 +246,6 @@ final class DefaultVersionPolicyTests: XCTestCase {
             poseIntent: .posture
         )
         let matchingSig = ProtectedPoseSignature.make(intent: .posture)
-        let protectedMatch = try makePhoto(origin: .protectedPose(signature: matchingSig), options: matchingOptions)
-        try await assertDefaultSelection(
-            for: protectedMatch.photo,
-            masterEnabled: true,
-            expectProcessedDefault: true,
-            expectedPreviewResult: .reusedCached
-        )
-        try await assertDefaultSelection(
-            for: protectedMatch.photo,
-            masterEnabled: false,
-            expectProcessedDefault: false,
-            expectedPreviewResult: .stale,
-            expectedSkippedReasons: [.masterDisabled]
-        )
 
         // 3. .protectedPose 簽名不符（舊 v3 樣式、不同意圖、pipeline、planner/editor 模型、schema/prompt 或 revision 任一改變）-> 不預設採用
         let mismatchedSignatures = [
@@ -510,6 +519,93 @@ final class DefaultVersionPolicyTests: XCTestCase {
                 intent: try XCTUnwrap(reopenedUpgraded.photos[0].options.activePoseIntent)
             ),
             upgradedFP
+        )
+    }
+
+    func testUnselectedAndDiscardedPoseCandidatesNeverLeakIntoDefaultVersionPolicies() async throws {
+        let candidateStore = PoseCandidateStore(baseDirectory: tempDir)
+        let candidateBytes = TestFixtures.makeImageData(width: 120, height: 90, color: .systemRed, format: .png)
+        let origDigest = EnhancementCoordinator.sha256Hex(for: originalBytes)
+
+        // Photo A: 未正式選用（有未選候選暫存）-> 所有預設消費者都只見原相 (64px)
+        let idA = UUID()
+        let origA = try storage.saveOriginal(data: originalBytes, preferredExtension: "png", id: idA)
+        let photoA = Photo(id: idA, originalFilename: origA, options: .default)
+        let runA = UUID()
+        let candA = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: runA,
+            candidateID: candA,
+            proposalIndex: 0,
+            photoID: idA,
+            intent: .posture,
+            originalFilename: origA,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: .default,
+            route: .direct,
+            pngData: candidateBytes
+        )
+        XCTAssertTrue(candidateStore.candidateExists(runID: runA, candidateID: candA))
+        try await assertDefaultSelection(
+            for: photoA,
+            masterEnabled: true,
+            expectProcessedDefault: false,
+            expectedPreviewResult: .usedOriginal([])
+        )
+
+        // Photo B: 已有正式採用的 v4 修圖 (96px)，其後產生但未選用的新候選暫存 (120px) -> 仍只見已採用版本
+        let builtB = try makePhoto(
+            origin: .protectedPose(signature: ProtectedPoseSignature.make(intent: .posture)),
+            options: .default
+        )
+        let runB = UUID()
+        let candB = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: runB,
+            candidateID: candB,
+            proposalIndex: 0,
+            photoID: builtB.photo.id,
+            intent: .posture,
+            originalFilename: builtB.originalFilename,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: .default,
+            route: .direct,
+            pngData: candidateBytes
+        )
+        try await assertDefaultSelection(
+            for: builtB.photo,
+            masterEnabled: true,
+            expectProcessedDefault: true,
+            expectedPreviewResult: .reusedCached
+        )
+
+        // Photo C: 曾產生候選暫存後被捨棄 -> 仍只見原相 (64px)
+        let idC = UUID()
+        let origC = try storage.saveOriginal(data: originalBytes, preferredExtension: "png", id: idC)
+        let photoC = Photo(id: idC, originalFilename: origC, options: .default)
+        let runC = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: runC,
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: idC,
+            intent: .posture,
+            originalFilename: origC,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: .default,
+            route: .direct,
+            pngData: candidateBytes
+        )
+        candidateStore.discard(runID: runC)
+        XCTAssertNil(candidateStore.metadata(for: runC))
+        try await assertDefaultSelection(
+            for: photoC,
+            masterEnabled: true,
+            expectProcessedDefault: false,
+            expectedPreviewResult: .usedOriginal([])
         )
     }
 }

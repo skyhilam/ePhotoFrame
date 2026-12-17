@@ -2,7 +2,7 @@
 
 ePhotoFrame 是原生 SwiftUI iOS / iPadOS 相框，採用香港繁體中文。匯入後原相保留在本機，可用 iCloud 私有文件同步或附近裝置加密傳送到相框，再由相框輪播。詳見[同步機制與真機設定指南](docs/SYNC.md)。
 
-**匯入、同步、傳送及輪播毋須開啟 AI 或設定 Key。** 相片頁只保留可選的「自然修姿」，「畫質修復」及「智能擴圖」暫時收起並停用。只有完成本機檢查並經你明確同意上傳及請求上限後，才會上傳相關資料。
+**匯入、同步、傳送及輪播毋須開啟 AI 或設定 Key，同步與傳送協議維持不變。** 相片頁只保留可選的「自然修姿」，「畫質修復」及「智能擴圖」暫時收起並停用。只有完成本機檢查並經你明確同意上傳及請求上限後，才會上傳相關資料。
 
 ---
 
@@ -83,9 +83,9 @@ xcodebuild test \
   - 合法的標準域名基址可選擇性附帶連接埠（`1–65535`，不可有前導零）、安全路徑前綴、結尾斜線及結尾 `/v1beta`；系統會自動正規化為單一 `/v1beta` 結尾，不會重複疊加 `/v1beta`。
   - 一律拒絕以下輸入：留空、非 `https://` 協定（如 `http://`）、缺少主機名稱、帳號或密碼（`@`）、查詢參數（`?`）、片段識別符（`#`）、反斜線（`\`）、空白或控制字元、百分號編碼（`%`）、非 ASCII 字元或國際化域名（IDN／`xn--`）、IP 位址或數字／十六進位混淆寫法、單段或不合規域名（含開首點、結尾點或連續點）、無效連接埠、不安全路徑（如 `//`、`.`、`..`），以及重複或置於路徑中段的 `/v1beta`。
 - 每次發出請求前都會即時讀取已確認的連線路線，並相對於該正規化基址組裝端點，絕不自動 fallback 至另一主機，亦阻止跨站 HTTP 重新導向（`3xx`，回傳 `GEM-REDIRECT-BLOCKED`）以防洩漏相片與金鑰：
-  - 自然修姿：規劃（`gemini-3.8-flash`，`response_format` `type: "text"`、`mime_type: "application/json"`）、圖像編輯（`gemini-nano-banana-3`）及視覺驗收（`gemini-3.8-flash`）皆走相對路徑 `POST interactions`（接續於已確認的 `/v1beta` 基址之後；附 `x-goog-api-key`、`Api-Revision: 2026-05-20`、`X-Ios-Bundle-Identifier`），全部設定 `store: false`。
+  - 自然修姿：規劃（`gemini-3.8-flash`，`response_format` `type: "text"`、`mime_type: "application/json"`）、圖像編輯（`gemini-nano-banana-3`）及視覺驗收（`gemini-3.8-flash`）**經同一條已確認路線及同一把 API Key** 走相對路徑 `POST interactions`（接續於已確認的 `/v1beta` 基址之後；附 `x-goog-api-key`、`Api-Revision: 2026-05-20`、`X-Ios-Bundle-Identifier`），全部設定 `store: false`，**絕不另傳第三方服務，亦絕不靜默 fallback 至其他模型或主機**。
   - 手動檢查連線：相對路徑 `GET models/gemini-nano-banana-3`（接續於已確認的 `/v1beta` 基址之後；附 `x-goog-api-key`、`X-Ios-Bundle-Identifier`）。App 會驗證回應中的模型名稱，拒絕網頁、錯誤訊息或其他模型的資料。
-- 傳送本機原相或已有版本不會讀取 Key 或修姿路線，亦不會呼叫 Gemini。
+- 匯入、輪播及傳送本機原相或已有版本不會讀取 Key 或修姿路線，亦不會呼叫 Gemini，同步與傳送協議維持不變。
 
 ### 自然修姿、本機閘門與啟發式保真驗收
 
@@ -128,6 +128,12 @@ xcodebuild test \
 | 附近裝置同步（Bonjour / 區域網絡） | 完整支援（`Info.plist` 已含 `_epf-sync._tcp` / `_epf-sync._udp`） | 模擬器受限於虛擬網卡與 Bonjour 探索限制，需以實體機跨機驗證 |
 | Vision 臉部關鍵點、骨架及人物偵測 | 使用系統預設加速 | 真實 Vision 在支援時選用 CPU，偵測失敗會安全略過。單元測試以合成圖、注入的偵測器及假回圖驗證方向、五官幾何及拒收規則 |
 | Gemini AI API (`gemini-nano-banana-3` / `gemini-3.8-flash`) | 需使用者於裝置輸入個人有效 API Key | **CI 與單元測試全面使用 `URLProtocol` mock**，絕不實際呼叫收費 API |
+
+### 未驗證範圍
+- **真實 API Key 與實網請求**：所有自動化測試及 CI 僅以 `URLProtocol` mock 及注入式回應驗證協定與錯誤處理，未使用真實 Google Gemini API Key 連線至正式端點。
+- **真實相片修圖效果**：測試只採用合成人像及幾何／像素測試圖驗證流程與閘門，未以真實人物相片於實機評估實際生成畫質、姿勢自然度與外觀表現。
+- **實際計費與配額扣費**：本機與 CI 不會產生真實賬單或 API 收費，請求次數上限（`3`／`3`／`5`）及停止／失敗扣減僅透過模擬預算器與測試樁驗證。
+- **實機效能與硬件加速**：模擬器上的 Vision 分析在支援時強制或優先選用 CPU，尚未於實體 iPhone／iPad 量測 Neural Engine／GPU 推論耗時、記憶體峰值與發熱，亦未跨實體機實測 Bonjour 或 iCloud 同步。
 
 ---
 

@@ -462,4 +462,144 @@ final class SyncPayloadTests: XCTestCase {
             XCTAssertEqual(error as? SyncError, .missingLocalFile(proc5))
         }
     }
+
+    func testSyncPayloadIgnoresUnselectedAndDiscardedCandidatesAndMatchesAllV4Intents() async throws {
+        let sentinelKey = "AIza-SYNC-CANDIDATE-ISOLATION-KEY"
+        let keyStore = InMemoryAPIKeyStore(initialKey: sentinelKey)
+        let routeStore = InMemoryGeminiEndpointStore()
+        try routeStore.saveCustom(try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/private"))
+        XCTAssertEqual(try keyStore.loadAPIKey(), sentinelKey)
+
+        let origData = TestFixtures.makeImageData(width: 200, height: 150, color: .systemBlue, format: .png)
+        let arrangeData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemYellow, format: .png)
+        let redesignData = TestFixtures.makeImageData(width: 260, height: 195, color: .systemGreen, format: .png)
+        let receivedData = TestFixtures.makeImageData(width: 220, height: 165, color: .systemTeal, format: .png)
+        let candidateData = TestFixtures.makeImageData(width: 300, height: 225, color: .systemRed, format: .png)
+        let origDigest = EnhancementCoordinator.sha256Hex(for: origData)
+
+        let added = try libraryStore.add(imageDataList: Array(repeating: origData, count: 5))
+        let candidateStore = PoseCandidateStore(baseDirectory: tempDir)
+
+        // p0: 未選用之暫存候選 -> 只傳原相
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: added[0].id,
+            intent: .posture,
+            originalFilename: added[0].originalFilename,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: .default,
+            route: .direct,
+            pngData: candidateData
+        )
+
+        // p1: 已正式採用 .arrange v4 + 另有未選暫存候選 -> 只傳已採用 arrangeData
+        libraryStore.setPoseIntent(photo: added[1].id, enabled: true, intent: .arrange)
+        let fpArrange = EnhancementCoordinator.makePoseFingerprint(originalData: origData, intent: .arrange)
+        let procArrange = try storage.saveProcessed(data: arrangeData, photoID: added[1].id, fingerprint: fpArrange, fileExtension: "png")
+        libraryStore.attachProtectedPoseResult(
+            photoID: added[1].id,
+            processedFilename: procArrange,
+            fingerprint: fpArrange,
+            signature: ProtectedPoseSignature.make(intent: .arrange)
+        )
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: added[1].id,
+            intent: .arrange,
+            originalFilename: added[1].originalFilename,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: libraryStore.photos[1].options,
+            route: .direct,
+            pngData: candidateData
+        )
+
+        // p2: 已正式採用 .redesign v4 + 已放棄暫存候選 -> 只傳已採用 redesignData
+        libraryStore.setPoseIntent(photo: added[2].id, enabled: true, intent: .redesign)
+        let fpRedesign = EnhancementCoordinator.makePoseFingerprint(originalData: origData, intent: .redesign)
+        let procRedesign = try storage.saveProcessed(data: redesignData, photoID: added[2].id, fingerprint: fpRedesign, fileExtension: "png")
+        libraryStore.attachProtectedPoseResult(
+            photoID: added[2].id,
+            processedFilename: procRedesign,
+            fingerprint: fpRedesign,
+            signature: ProtectedPoseSignature.make(intent: .redesign)
+        )
+        let discardedRun2 = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: discardedRun2,
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: added[2].id,
+            intent: .redesign,
+            originalFilename: added[2].originalFilename,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: libraryStore.photos[2].options,
+            route: .direct,
+            pngData: candidateData
+        )
+        candidateStore.discard(runID: discardedRun2)
+
+        // p3: 未修圖 + 已放棄暫存候選 -> 只傳原相
+        let discardedRun3 = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: discardedRun3,
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: added[3].id,
+            intent: .posture,
+            originalFilename: added[3].originalFilename,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: .default,
+            route: .direct,
+            pngData: candidateData
+        )
+        candidateStore.discard(runID: discardedRun3)
+
+        // p4: .received（即使 pose=false）+ 未選暫存候選 -> 只傳 receivedData
+        let procReceived = try storage.saveProcessed(data: receivedData, photoID: added[4].id, fingerprint: "sync-rx", fileExtension: "png")
+        libraryStore.attachProcessedResult(photoID: added[4].id, processedFilename: procReceived, fingerprint: "sync-rx")
+        libraryStore.setOption(photo: added[4].id, option: .pose, value: false)
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: added[4].id,
+            intent: .posture,
+            originalFilename: added[4].originalFilename,
+            originalDigest: origDigest,
+            masterEnabled: true,
+            options: .default,
+            route: .direct,
+            pngData: candidateData
+        )
+
+        let syncBatch = try SyncPayloadBuilder.prepareBatch(from: libraryStore, senderDeviceName: "iPhone")
+        let asyncBatch = try await SyncPayloadBuilder.prepareBatchAsync(from: libraryStore, senderDeviceName: "iPhone")
+
+        for batch in [syncBatch, asyncBatch] {
+            XCTAssertEqual(batch.payload.items.map(\.variant), [.original, .processed, .processed, .original, .processed])
+            XCTAssertEqual(
+                batch.payload.items.map(\.sha256),
+                [
+                    SyncPayload.sha256Hex(for: origData),
+                    SyncPayload.sha256Hex(for: arrangeData),
+                    SyncPayload.sha256Hex(for: redesignData),
+                    SyncPayload.sha256Hex(for: origData),
+                    SyncPayload.sha256Hex(for: receivedData)
+                ]
+            )
+            XCTAssertFalse(batch.stagedPhotos.contains { $0.fileURL.path.contains(PoseCandidateStore.candidatesDirectoryName) })
+            let encoded = try XCTUnwrap(String(data: try batch.payload.encodedJSONData(), encoding: .utf8))
+            XCTAssertFalse(encoded.contains(sentinelKey))
+            XCTAssertFalse(encoded.contains("proxy.example.invalid"))
+            XCTAssertFalse(encoded.contains(PoseCandidateStore.candidatesDirectoryName))
+        }
+    }
 }

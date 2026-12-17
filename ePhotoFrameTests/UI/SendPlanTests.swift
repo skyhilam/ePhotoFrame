@@ -604,4 +604,126 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(pausedPlan.usingExistingEdits)
         XCTAssertEqual(Set(pausedPlan.selectedEdits.keys), [p1.id, p2.id, p4.id])
     }
+
+    func testSendPlanIgnoresUnselectedAndDiscardedPoseCandidatesAcrossVersionsAndReview() async throws {
+        let candidateStore = PoseCandidateStore(baseDirectory: library.storage.baseDirectory)
+        let candidateBytes = TestFixtures.makeImageData(width: 140, height: 105, color: .systemRed, format: .png)
+
+        let p0 = library.photos[0]
+        let orig0 = try library.storage.loadOriginalData(filename: p0.originalFilename)
+        let run0 = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: run0,
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: p0.id,
+            intent: .posture,
+            originalFilename: p0.originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: orig0),
+            masterEnabled: true,
+            options: p0.options,
+            route: .direct,
+            pngData: candidateBytes
+        )
+
+        // 僅有未選暫存候選時：SendPlan 應直接前往選擇目的地且修圖張數為 0
+        let uneditedPlan = makePlan()
+        XCTAssertEqual(uneditedPlan.step, .destination)
+        XCTAssertTrue(uneditedPlan.existingEdits.isEmpty)
+        XCTAssertEqual(uneditedPlan.destinationSummary, "原相 1 張 · 修圖 0 張")
+
+        // 加入第 2 張（已採用 .arrange v4 修圖 + 另有未選暫存候選）、第 3 張（未修圖 + 已放棄候選）、第 4 張（舊 v3 簽名 + 未選暫存候選）
+        let origExtra = TestFixtures.makeImageData(width: 64, height: 36, color: .systemTeal, format: .png)
+        let added = try library.add(imageDataList: [origExtra, origExtra, origExtra])
+        let p1 = added[0]
+        let p2 = added[1]
+        let p3 = added[2]
+
+        library.setPoseIntent(photo: p1.id, enabled: true, intent: .arrange)
+        let adoptedBytes = TestFixtures.makeImageData(width: 96, height: 72, color: .systemYellow, format: .png)
+        let fp1 = EnhancementCoordinator.makePoseFingerprint(originalData: origExtra, intent: .arrange)
+        let proc1Name = try library.storage.saveProcessed(data: adoptedBytes, photoID: p1.id, fingerprint: fp1, fileExtension: "png")
+        library.attachProtectedPoseResult(
+            photoID: p1.id,
+            processedFilename: proc1Name,
+            fingerprint: fp1,
+            signature: ProtectedPoseSignature.make(intent: .arrange)
+        )
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: p1.id,
+            intent: .arrange,
+            originalFilename: p1.originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: origExtra),
+            masterEnabled: true,
+            options: library.photos[1].options,
+            route: .direct,
+            pngData: candidateBytes
+        )
+
+        let discardedRun2 = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: discardedRun2,
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: p2.id,
+            intent: .posture,
+            originalFilename: p2.originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: origExtra),
+            masterEnabled: true,
+            options: p2.options,
+            route: .direct,
+            pngData: candidateBytes
+        )
+        candidateStore.discard(runID: discardedRun2)
+
+        let legacyBytes = TestFixtures.makeImageData(width: 80, height: 60, color: .systemPurple, format: .png)
+        let proc3Name = try library.storage.saveProcessed(data: legacyBytes, photoID: p3.id, fingerprint: "fp-v3-legacy", fileExtension: "png")
+        library.attachProtectedPoseResult(
+            photoID: p3.id,
+            processedFilename: proc3Name,
+            fingerprint: "fp-v3-legacy",
+            signature: ProtectedPoseSignature.make(styles: [.arrange])
+        )
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: p3.id,
+            intent: .posture,
+            originalFilename: p3.originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: origExtra),
+            masterEnabled: true,
+            options: p3.options,
+            route: .direct,
+            pngData: candidateBytes
+        )
+
+        let plan = makePlan()
+        XCTAssertEqual(plan.step, .versions)
+        await plan.loadVersions()
+        XCTAssertEqual(plan.matchingCount, 1)
+        XCTAssertEqual(plan.oldCount, 1)
+        XCTAssertEqual(plan.reviewPhotos.map(\.id), [p1.id, p3.id])
+
+        plan.review()
+        let p1Preview = await EditorPreview.load(library.photos[1], masterEnabled: true, storage: library.storage)
+        XCTAssertEqual(p1Preview.processed?.width, 96)
+        plan.acceptPreview(p1Preview)
+        XCTAssertTrue(plan.usesEdit(p1.id))
+        XCTAssertFalse(plan.usesEdit(p3.id))
+
+        let p3Preview = await EditorPreview.load(library.photos[3], masterEnabled: true, storage: library.storage)
+        XCTAssertEqual(p3Preview.result, .stale)
+        plan.acceptPreview(p3Preview)
+        XCTAssertFalse(plan.usesEdit(p3.id))
+        XCTAssertEqual(plan.resultTitle(for: p3.id), "原相")
+
+        plan.selectEdit(true, for: p3.id)
+        XCTAssertEqual(plan.resultTitle(for: p3.id), "舊修圖（已明確選用）")
+        XCTAssertEqual(plan.selectedEdits[p1.id]?.processedFilename, proc1Name)
+        XCTAssertEqual(plan.selectedEdits[p3.id]?.processedFilename, proc3Name)
+    }
 }
