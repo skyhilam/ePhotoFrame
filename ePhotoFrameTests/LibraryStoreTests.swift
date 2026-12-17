@@ -176,10 +176,11 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(store.photos[0].options.pose)
         XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
 
-        // 持久化後重開仍保留 pose 開關與記憶中嘅 poseStyles
+        // 持久化後重開保留 pose 開關；依相容編碼規格，poseStyles 一律寫回 ["posture"]
         let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
         XCTAssertFalse(reopened.photos[0].options.pose)
-        XCTAssertEqual(reopened.photos[0].options.poseStyles, [.slim, .arrange])
+        XCTAssertEqual(reopened.photos[0].options.poseStyles, [.posture])
+        XCTAssertEqual(reopened.photos[0].options.poseIntent, .posture)
         XCTAssertTrue(reopened.photos[0].isCustomized)
     }
 
@@ -470,5 +471,252 @@ final class LibraryStoreTests: XCTestCase {
         await loaded.waitForLegacyClassification()
         XCTAssertEqual(loaded.photos[0].processedFilename, newProc)
         XCTAssertEqual(loaded.photos[0].processedOrigin, .protectedPose(signature: sig))
+    }
+
+    func testLegacyPoseStylesManifestDowngradesToPostureAndWritesPoseIntentOnResave() throws {
+        let photoID = UUID()
+        let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemIndigo)
+        let origName = try storage.saveOriginal(data: img, preferredExtension: "jpg", id: photoID)
+
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": true,
+            "batchOptions": {
+              "quality": true,
+              "expand": true,
+              "pose": true,
+              "poseStyles": ["arrange", "slim", "sculpt"]
+            }
+          },
+          "photos": [
+            {
+              "id": "\(photoID.uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(origName)",
+              "options": {
+                "quality": true,
+                "expand": true,
+                "pose": true,
+                "poseStyles": ["arrange", "slim", "sculpt"]
+              },
+              "isCustomized": true
+            }
+          ]
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
+
+        let legacyStore = LibraryStore(storage: storage)
+        legacyStore.setMaster(false)
+
+        let savedData = try Data(contentsOf: storage.libraryFileURL)
+        let savedJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: savedData) as? [String: Any])
+        let aiSettings = try XCTUnwrap(savedJSON["aiSettings"] as? [String: Any])
+        let batchOptions = try XCTUnwrap(aiSettings["batchOptions"] as? [String: Any])
+        XCTAssertEqual(batchOptions["poseIntent"] as? String, "posture")
+        XCTAssertEqual(batchOptions["poseStyles"] as? [String], ["posture"])
+
+        let photos = try XCTUnwrap(savedJSON["photos"] as? [[String: Any]])
+        let photoOptions = try XCTUnwrap(photos.first?["options"] as? [String: Any])
+        XCTAssertEqual(photoOptions["poseIntent"] as? String, "posture")
+        XCTAssertEqual(photoOptions["poseStyles"] as? [String], ["posture"])
+    }
+
+    func testSetPoseIntentSingleStepUndoRedoNoOpSkipAndPersistence() throws {
+        let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemTeal)
+        let added = try store.add(imageDataList: [img])
+        let photoID = added[0].id
+        let initialUndoCount = store.undoCount
+
+        // 同預設完全一樣（enabled=true, intent=.posture）不產生 undo snapshot 亦不標記自訂
+        store.setPoseIntent(photo: photoID, enabled: true, intent: .posture)
+        XCTAssertEqual(store.undoCount, initialUndoCount)
+        XCTAssertFalse(store.photos[0].isCustomized)
+
+        // 改為 .redesign：標記為已自訂並只記 1 個 snapshot
+        store.setPoseIntent(photo: photoID, enabled: true, intent: .redesign)
+        XCTAssertEqual(store.undoCount, initialUndoCount + 1)
+        XCTAssertTrue(store.photos[0].isCustomized)
+        XCTAssertTrue(store.photos[0].options.pose)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .redesign)
+        XCTAssertEqual(store.photos[0].options.activePoseIntent, .redesign)
+
+        // 重複設定相同狀態不額外記錄 snapshot
+        store.setPoseIntent(photo: photoID, enabled: true, intent: .redesign)
+        XCTAssertEqual(store.undoCount, initialUndoCount + 1)
+
+        // 關閉開關同時保留所選檔位，activePoseIntent 回傳 nil
+        store.setPoseIntent(photo: photoID, enabled: false, intent: .redesign)
+        XCTAssertEqual(store.undoCount, initialUndoCount + 2)
+        XCTAssertFalse(store.photos[0].options.pose)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .redesign)
+        XCTAssertNil(store.photos[0].options.activePoseIntent)
+        XCTAssertFalse(store.photos[0].options.hasAnyEnabled)
+
+        // Undo / Redo 單步還原
+        store.undo()
+        XCTAssertTrue(store.photos[0].options.pose)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .redesign)
+
+        store.undo()
+        XCTAssertTrue(store.photos[0].options.pose)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .posture)
+        XCTAssertFalse(store.photos[0].isCustomized)
+
+        store.redo()
+        XCTAssertTrue(store.photos[0].options.pose)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .redesign)
+
+        store.redo()
+        XCTAssertFalse(store.photos[0].options.pose)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .redesign)
+
+        // 持久化重開後保留開關及所選意圖
+        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertFalse(reopened.photos[0].options.pose)
+        XCTAssertEqual(reopened.photos[0].options.poseIntent, .redesign)
+        XCTAssertNil(reopened.photos[0].options.activePoseIntent)
+        XCTAssertTrue(reopened.photos[0].isCustomized)
+    }
+
+    func testApplyPoseIntentToAllSkipsCustomizedOverridesWhenConfirmedAndInheritsOnAdd() throws {
+        let img1 = TestFixtures.makeImageData(width: 200, height: 150, color: .red)
+        let img2 = TestFixtures.makeImageData(width: 200, height: 150, color: .blue)
+        let added = try store.add(imageDataList: [img1, img2])
+
+        store.setPoseIntent(photo: added[1].id, enabled: true, intent: .redesign)
+        let undoBeforeBatch = store.undoCount
+
+        // 與現況一致不記錄 snapshot，仍準確回傳略過數
+        let noOpSkipped = store.applyPoseIntentToAll(enabled: true, intent: .posture, overrideCustomized: false)
+        XCTAssertEqual(noOpSkipped, 1)
+        XCTAssertEqual(store.undoCount, undoBeforeBatch)
+
+        // 批量套用：保留已個別設定第 2 張，更新第 1 張與 batchOptions
+        let skipped = store.applyPoseIntentToAll(enabled: true, intent: .arrange, overrideCustomized: false)
+        XCTAssertEqual(skipped, 1)
+        XCTAssertEqual(store.undoCount, undoBeforeBatch + 1)
+        XCTAssertEqual(store.photos[0].options.poseIntent, .arrange)
+        XCTAssertFalse(store.photos[0].isCustomized)
+        XCTAssertEqual(store.photos[1].options.poseIntent, .redesign)
+        XCTAssertTrue(store.photos[1].isCustomized)
+        XCTAssertTrue(store.aiSettings.batchOptions.pose)
+        XCTAssertEqual(store.aiSettings.batchOptions.poseIntent, .arrange)
+
+        // 新匯入相片繼承 batchOptions.poseIntent
+        let img3 = TestFixtures.makeImageData(width: 200, height: 150, color: .green)
+        let added3 = try store.add(imageDataList: [img3])
+        XCTAssertTrue(added3[0].options.pose)
+        XCTAssertEqual(added3[0].options.poseIntent, .arrange)
+        XCTAssertFalse(added3[0].isCustomized)
+
+        // 確認覆寫：全部相片更新為關閉 + .posture，只記 1 個 snapshot
+        let undoBeforeOverride = store.undoCount
+        let overrideSkipped = store.applyPoseIntentToAll(enabled: false, intent: .posture, overrideCustomized: true)
+        XCTAssertEqual(overrideSkipped, 0)
+        XCTAssertEqual(store.undoCount, undoBeforeOverride + 1)
+        XCTAssertTrue(store.photos.allSatisfy { !$0.options.pose && $0.options.poseIntent == .posture })
+        XCTAssertFalse(store.aiSettings.batchOptions.pose)
+        XCTAssertEqual(store.aiSettings.batchOptions.poseIntent, .posture)
+
+        // Undo / Redo 同時還原全部相片與 batchOptions
+        store.undo()
+        XCTAssertEqual(store.photos[0].options.poseIntent, .arrange)
+        XCTAssertEqual(store.photos[1].options.poseIntent, .redesign)
+        XCTAssertEqual(store.photos[2].options.poseIntent, .arrange)
+        XCTAssertTrue(store.photos.allSatisfy { $0.options.pose })
+        XCTAssertTrue(store.aiSettings.batchOptions.pose)
+        XCTAssertEqual(store.aiSettings.batchOptions.poseIntent, .arrange)
+
+        store.redo()
+        XCTAssertTrue(store.photos.allSatisfy { !$0.options.pose && $0.options.poseIntent == .posture })
+        XCTAssertFalse(store.aiSettings.batchOptions.pose)
+
+        // 重開驗證落盤
+        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertTrue(reopened.photos.allSatisfy { !$0.options.pose && $0.options.poseIntent == .posture })
+        XCTAssertEqual(reopened.aiSettings.batchOptions.poseIntent, .posture)
+    }
+
+    func testLegacyManifestWithVariousPoseStylesAndDormantOptionsMapsToPostureAndNeverRevivesDisabled() throws {
+        let ids = [UUID(), UUID(), UUID(), UUID()]
+        let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemBrown)
+        let origNames = try ids.map { try storage.saveOriginal(data: img, preferredExtension: "jpg", id: $0) }
+
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": true,
+            "batchOptions": {
+              "quality": true,
+              "expand": true,
+              "pose": true,
+              "poseStyles": ["arrange", "sculpt"]
+            }
+          },
+          "photos": [
+            {
+              "id": "\(ids[0].uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(origNames[0])",
+              "options": { "quality": true, "expand": false, "pose": false },
+              "isCustomized": true
+            },
+            {
+              "id": "\(ids[1].uuidString)",
+              "createdAt": "2026-01-01T00:00:01Z",
+              "originalFilename": "\(origNames[1])",
+              "options": { "quality": false, "expand": true, "pose": false, "poseStyles": ["arrange"] },
+              "isCustomized": true
+            },
+            {
+              "id": "\(ids[2].uuidString)",
+              "createdAt": "2026-01-01T00:00:02Z",
+              "originalFilename": "\(origNames[2])",
+              "options": { "quality": true, "expand": true, "pose": true, "poseStyles": ["slim", "arrange"] },
+              "isCustomized": false
+            },
+            {
+              "id": "\(ids[3].uuidString)",
+              "createdAt": "2026-01-01T00:00:03Z",
+              "originalFilename": "\(origNames[3])",
+              "options": { "quality": false, "expand": false, "pose": true, "poseStyles": [] },
+              "isCustomized": false
+            }
+          ]
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
+
+        let loaded = LibraryStore(storage: storage)
+        XCTAssertEqual(loaded.aiSettings.batchOptions.poseIntent, .posture)
+        XCTAssertEqual(loaded.photos[0].options.pose, false)
+        XCTAssertNil(loaded.photos[0].options.activePoseIntent)
+        XCTAssertFalse(loaded.photos[0].options.hasAnyEnabled)
+        XCTAssertEqual(loaded.photos[1].options.pose, false)
+        XCTAssertNil(loaded.photos[1].options.activePoseIntent)
+        XCTAssertFalse(loaded.photos[1].options.hasAnyEnabled)
+        XCTAssertEqual(loaded.photos[2].options.poseIntent, .posture)
+        XCTAssertEqual(loaded.photos[2].options.activePoseIntent, .posture)
+        XCTAssertEqual(loaded.photos[3].options.poseIntent, .posture)
+
+        // 新匯入相片繼承最低檔 .posture，不可繼承舊 arrange
+        let newAdded = try loaded.add(imageDataList: [img])
+        XCTAssertEqual(newAdded[0].options.poseIntent, .posture)
+
+        // 切換總開關不復活舊關閉（高清/擴圖）相片
+        loaded.setMaster(false)
+        loaded.setMaster(true)
+        XCTAssertFalse(loaded.photos[0].options.pose)
+        XCTAssertFalse(loaded.photos[1].options.pose)
+
+        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertFalse(reopened.photos[0].options.pose)
+        XCTAssertFalse(reopened.photos[1].options.pose)
+        XCTAssertEqual(reopened.photos[2].options.poseIntent, .posture)
+        XCTAssertEqual(reopened.aiSettings.batchOptions.poseIntent, .posture)
     }
 }
