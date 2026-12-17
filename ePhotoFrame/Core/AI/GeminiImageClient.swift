@@ -1,5 +1,15 @@
 import Foundation
 
+public struct ImageInput: Equatable, Sendable {
+    public let data: Data
+    public let mimeType: String
+
+    public init(data: Data, mimeType: String) {
+        self.data = data
+        self.mimeType = mimeType
+    }
+}
+
 public struct EnhancedImageResult: Equatable, Sendable {
     public let imageData: Data
     public let mimeType: String
@@ -19,6 +29,34 @@ public protocol ImageEnhancingClient: Sendable {
         apiKey: String,
         route: GeminiRoute
     ) async throws -> EnhancedImageResult
+
+    func enhanceImage(
+        images: [ImageInput],
+        prompt: String,
+        apiKey: String,
+        route: GeminiRoute
+    ) async throws -> EnhancedImageResult
+}
+
+public extension ImageEnhancingClient {
+    func enhanceImage(
+        images: [ImageInput],
+        prompt: String,
+        apiKey: String,
+        route: GeminiRoute
+    ) async throws -> EnhancedImageResult {
+        guard let primary = images.first else {
+            throw AIError.invalidResponse
+        }
+        return try await enhanceImage(
+            imageData: primary.data,
+            mimeType: primary.mimeType,
+            prompt: prompt,
+            expandToFourByThree: false,
+            apiKey: apiKey,
+            route: route
+        )
+    }
 }
 
 public protocol GeminiModelChecking: Sendable {
@@ -35,27 +73,17 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
     public let bundleIdentifier: String?
 
     public static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        return configuration
+        GeminiHTTPTransport.makeDefaultSessionConfiguration()
     }
 
-    public static let defaultSession = URLSession(
-        configuration: makeDefaultSessionConfiguration(),
-        delegate: RedirectBlockingDelegate(),
-        delegateQueue: nil
-    )
+    public static let defaultSession = GeminiHTTPTransport.defaultSession
 
     public init(
         session: URLSession = GeminiImageClient.defaultSession,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier
     ) {
         self.session = session
-        let trimmedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.bundleIdentifier = (trimmedBundleID?.isEmpty == false) ? trimmedBundleID : nil
+        self.bundleIdentifier = GeminiHTTPTransport.normalizeBundleIdentifier(bundleIdentifier)
     }
 
     public func enhanceImage(
@@ -66,17 +94,51 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         apiKey: String,
         route: GeminiRoute
     ) async throws -> EnhancedImageResult {
-        let trimmedKey = try validateAPIKey(apiKey)
-        try checkCancelled()
+        try await enhanceImage(
+            images: [ImageInput(data: imageData, mimeType: mimeType)],
+            prompt: prompt,
+            expandToFourByThree: expandToFourByThree,
+            apiKey: apiKey,
+            route: route
+        )
+    }
 
-        let requestBody = GeminiInteractionRequest(
+    public func enhanceImage(
+        images: [ImageInput],
+        prompt: String,
+        apiKey: String,
+        route: GeminiRoute
+    ) async throws -> EnhancedImageResult {
+        try await enhanceImage(
+            images: images,
+            prompt: prompt,
+            expandToFourByThree: false,
+            apiKey: apiKey,
+            route: route
+        )
+    }
+
+    public func enhanceImage(
+        images: [ImageInput],
+        prompt: String,
+        expandToFourByThree: Bool,
+        apiKey: String,
+        route: GeminiRoute
+    ) async throws -> EnhancedImageResult {
+        let trimmedKey = try GeminiHTTPTransport.validateAPIKey(apiKey)
+        try GeminiHTTPTransport.checkCancelled()
+        guard !images.isEmpty else {
+            throw AIError.invalidResponse
+        }
+
+        let inputItems: [GeminiInteractionInputItem] = [.text(prompt)] + images.map {
+            .image(data: $0.data.base64EncodedString(), mimeType: $0.mimeType)
+        }
+        let requestBody = GeminiImageInteractionRequest(
             model: Self.modelName,
             store: false,
-            input: [
-                .text(prompt),
-                .image(data: imageData.base64EncodedString(), mimeType: mimeType)
-            ],
-            response_format: GeminiInteractionRequest.ResponseFormat(
+            input: inputItems,
+            response_format: GeminiImageInteractionRequest.ResponseFormat(
                 type: "image",
                 mime_type: Self.outputMimeType,
                 aspect_ratio: expandToFourByThree ? "4:3" : nil
@@ -90,133 +152,46 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
             throw AIError.invalidResponse
         }
 
-        var request = makeBaseRequest(url: route.interactionsURL, method: "POST", apiKey: trimmedKey)
-        request.setValue(Self.apiRevision, forHTTPHeaderField: "Api-Revision")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = bodyData
+        let request = GeminiHTTPTransport.makeJSONInteractionRequest(
+            route: route,
+            apiKey: trimmedKey,
+            bundleIdentifier: bundleIdentifier,
+            apiRevision: Self.apiRevision,
+            body: bodyData
+        )
 
-        let (data, httpResponse) = try await performRequest(request)
+        let (data, httpResponse) = try await GeminiHTTPTransport.performRequest(request, session: session)
 
         if (200...299).contains(httpResponse.statusCode) {
             return try Self.parseImageResponse(data)
         }
-        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data, route: route)
+        throw GeminiHTTPTransport.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data, route: route)
     }
 
     /// 僅發送唯讀 GET 查詢模型資料（無相片、無 prompt、不建立 interaction），並驗證模型 metadata。
     public func checkModelAccess(apiKey: String, route: GeminiRoute) async throws {
-        let trimmedKey = try validateAPIKey(apiKey)
-        try checkCancelled()
+        let trimmedKey = try GeminiHTTPTransport.validateAPIKey(apiKey)
+        try GeminiHTTPTransport.checkCancelled()
 
-        let request = makeBaseRequest(url: route.modelURL(Self.modelName), method: "GET", apiKey: trimmedKey)
-        let (data, httpResponse) = try await performRequest(request)
+        let request = GeminiHTTPTransport.makeBaseRequest(
+            url: route.modelURL(Self.modelName),
+            method: "GET",
+            apiKey: trimmedKey,
+            bundleIdentifier: bundleIdentifier
+        )
+        let (data, httpResponse) = try await GeminiHTTPTransport.performRequest(request, session: session)
 
         if (200...299).contains(httpResponse.statusCode) {
             try Self.validateModelMetadataResponse(data, statusCode: httpResponse.statusCode, route: route)
             return
         }
-        throw Self.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data, route: route)
-    }
-
-    private func validateAPIKey(_ apiKey: String) throws -> String {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
-            throw AIError.missingKey
-        }
-        return trimmedKey
-    }
-
-    private func makeBaseRequest(url: URL, method: String, apiKey: String) -> URLRequest {
-        var request = URLRequest(
-            url: url,
-            cachePolicy: .reloadIgnoringLocalCacheData,
-            timeoutInterval: 60
-        )
-        request.httpMethod = method
-        request.httpShouldHandleCookies = false
-        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        if let bundleIdentifier {
-            request.setValue(bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
-        }
-        return request
-    }
-
-    private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try checkCancelled()
-        let coordinator = RequestTaskCoordinator()
-        let (data, httpResponse): (Data, HTTPURLResponse) = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: request)
-                let delegate = RequestTaskDelegate { result in
-                    coordinator.finish()
-                    continuation.resume(with: result)
-                }
-                task.delegate = delegate
-                coordinator.start(task: task, delegate: delegate)
-            }
-        } onCancel: {
-            coordinator.cancel()
-        }
-
-        try checkCancelled()
-        return (data, httpResponse)
-    }
-
-    private func checkCancelled() throws {
-        if Task.isCancelled {
-            throw AIError.cancelled
-        }
-    }
-
-    private static func mapURLError(_ error: URLError) -> AIError {
-        switch error.code {
-        case .cancelled:
-            return .cancelled
-        case .notConnectedToInternet,
-             .networkConnectionLost,
-             .dataNotAllowed,
-             .internationalRoamingOff,
-             .cannotFindHost,
-             .cannotConnectToHost,
-             .dnsLookupFailed,
-             .timedOut:
-            return .offline
-        default:
-            return .offline
-        }
-    }
-
-    fileprivate static func mapTransportError(_ error: any Error) -> AIError {
-        if error is CancellationError {
-            return .cancelled
-        }
-        if let urlError = error as? URLError {
-            return mapURLError(urlError)
-        }
-        return .offline
-    }
-
-    private static func mapHTTPFailure(statusCode: Int, data: Data, route: GeminiRoute) -> AIError {
-        switch statusCode {
-        case 401:
-            return .unauthorized
-        case 429:
-            return .rateLimited
-        case 400, 403, 404, 413:
-            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
-            return .rejected(status: statusCode, category: category)
-        case 300...399:
-            return .server(status: statusCode, message: "GEM-REDIRECT-BLOCKED")
-        default:
-            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
-            return .server(status: statusCode, message: category.code)
-        }
+        throw GeminiHTTPTransport.mapHTTPFailure(statusCode: httpResponse.statusCode, data: data, route: route)
     }
 
     static func parseImageResponse(_ data: Data) throws -> EnhancedImageResult {
-        let decoded: GeminiInteractionResponse
+        let decoded: GeminiImageInteractionResponse
         do {
-            decoded = try JSONDecoder().decode(GeminiInteractionResponse.self, from: data)
+            decoded = try JSONDecoder().decode(GeminiImageInteractionResponse.self, from: data)
         } catch {
             throw AIError.invalidResponse
         }
@@ -307,6 +282,150 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
         }
         return identifier.allSatisfy { character in
             character.isASCII && (character.isLetter || character.isNumber || character == "." || character == "_" || character == "-")
+        }
+    }
+}
+
+// MARK: - Shared Gemini HTTP Transport
+
+/// 共用的無快取、不跟隨重新導向、支援任務取消的 Gemini HTTP 傳輸元件。
+internal enum GeminiHTTPTransport {
+    static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        return configuration
+    }
+
+    static let defaultSession = URLSession(
+        configuration: makeDefaultSessionConfiguration(),
+        delegate: RedirectBlockingDelegate(),
+        delegateQueue: nil
+    )
+
+    static func normalizeBundleIdentifier(_ bundleIdentifier: String?) -> String? {
+        let trimmedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmedBundleID?.isEmpty == false) ? trimmedBundleID : nil
+    }
+
+    static func validateAPIKey(_ apiKey: String) throws -> String {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw AIError.missingKey
+        }
+        return trimmedKey
+    }
+
+    static func checkCancelled() throws {
+        if Task.isCancelled {
+            throw AIError.cancelled
+        }
+    }
+
+    static func makeBaseRequest(
+        url: URL,
+        method: String,
+        apiKey: String,
+        bundleIdentifier: String?
+    ) -> URLRequest {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 60
+        )
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        if let bundleIdentifier {
+            request.setValue(bundleIdentifier, forHTTPHeaderField: "X-Ios-Bundle-Identifier")
+        }
+        return request
+    }
+
+    static func makeJSONInteractionRequest(
+        route: GeminiRoute,
+        apiKey: String,
+        bundleIdentifier: String?,
+        apiRevision: String,
+        body: Data
+    ) -> URLRequest {
+        var request = makeBaseRequest(
+            url: route.interactionsURL,
+            method: "POST",
+            apiKey: apiKey,
+            bundleIdentifier: bundleIdentifier
+        )
+        request.setValue(apiRevision, forHTTPHeaderField: "Api-Revision")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        return request
+    }
+
+    static func performRequest(_ request: URLRequest, session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        try checkCancelled()
+        let coordinator = RequestTaskCoordinator()
+        let (data, httpResponse): (Data, HTTPURLResponse) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                let delegate = RequestTaskDelegate { result in
+                    coordinator.finish()
+                    continuation.resume(with: result)
+                }
+                task.delegate = delegate
+                coordinator.start(task: task, delegate: delegate)
+            }
+        } onCancel: {
+            coordinator.cancel()
+        }
+
+        try checkCancelled()
+        return (data, httpResponse)
+    }
+
+    static func mapURLError(_ error: URLError) -> AIError {
+        switch error.code {
+        case .cancelled:
+            return .cancelled
+        case .notConnectedToInternet,
+             .networkConnectionLost,
+             .dataNotAllowed,
+             .internationalRoamingOff,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .dnsLookupFailed,
+             .timedOut:
+            return .offline
+        default:
+            return .offline
+        }
+    }
+
+    static func mapTransportError(_ error: any Error) -> AIError {
+        if error is CancellationError {
+            return .cancelled
+        }
+        if let urlError = error as? URLError {
+            return mapURLError(urlError)
+        }
+        return .offline
+    }
+
+    static func mapHTTPFailure(statusCode: Int, data: Data, route: GeminiRoute) -> AIError {
+        switch statusCode {
+        case 401:
+            return .unauthorized
+        case 429:
+            return .rateLimited
+        case 400, 403, 404, 413:
+            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
+            return .rejected(status: statusCode, category: category)
+        case 300...399:
+            return .server(status: statusCode, message: "GEM-REDIRECT-BLOCKED")
+        default:
+            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
+            return .server(status: statusCode, message: category.code)
         }
     }
 }
@@ -410,7 +529,7 @@ private final class RequestTaskDelegate: RedirectBlockingDelegate, @unchecked Se
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         if let error {
-            finish(with: .failure(GeminiImageClient.mapTransportError(error)))
+            finish(with: .failure(GeminiHTTPTransport.mapTransportError(error)))
             return
         }
 
@@ -432,38 +551,38 @@ private final class RequestTaskDelegate: RedirectBlockingDelegate, @unchecked Se
     }
 }
 
-// MARK: - Request / Response DTOs
+// MARK: - Shared & Image Request / Response DTOs
 
-private struct GeminiInteractionRequest: Encodable {
-    let model: String
-    let store: Bool
-    let input: [InputItem]
-    let response_format: ResponseFormat
+internal enum GeminiInteractionInputItem: Encodable {
+    case text(String)
+    case image(data: String, mimeType: String)
 
-    enum InputItem: Encodable {
-        case text(String)
-        case image(data: String, mimeType: String)
+    enum CodingKeys: String, CodingKey {
+        case type
+        case text
+        case data
+        case mime_type
+    }
 
-        enum CodingKeys: String, CodingKey {
-            case type
-            case text
-            case data
-            case mime_type
-        }
-
-        func encode(to encoder: any Encoder) throws {
-            var container = encoder.container(keyedBy: CodingKeys.self)
-            switch self {
-            case .text(let text):
-                try container.encode("text", forKey: .type)
-                try container.encode(text, forKey: .text)
-            case .image(let data, let mimeType):
-                try container.encode("image", forKey: .type)
-                try container.encode(data, forKey: .data)
-                try container.encode(mimeType, forKey: .mime_type)
-            }
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .text(let text):
+            try container.encode("text", forKey: .type)
+            try container.encode(text, forKey: .text)
+        case .image(let data, let mimeType):
+            try container.encode("image", forKey: .type)
+            try container.encode(data, forKey: .data)
+            try container.encode(mimeType, forKey: .mime_type)
         }
     }
+}
+
+private struct GeminiImageInteractionRequest: Encodable {
+    let model: String
+    let store: Bool
+    let input: [GeminiInteractionInputItem]
+    let response_format: ResponseFormat
 
     struct ResponseFormat: Encodable {
         let type: String
@@ -472,7 +591,7 @@ private struct GeminiInteractionRequest: Encodable {
     }
 }
 
-private struct GeminiInteractionResponse: Decodable {
+private struct GeminiImageInteractionResponse: Decodable {
     let steps: [Step]?
 
     struct Step: Decodable {
