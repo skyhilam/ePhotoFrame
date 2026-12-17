@@ -541,16 +541,14 @@ final class GeminiStructuredClientTests: XCTestCase {
         // Pre-cancelled Task -> AIError.cancelled, 0 requests
         MockURLProtocol.reset()
         let localClient = try XCTUnwrap(client)
+        let schema = GeminiStructuredClientTests.simpleSchema
         let (gateStream, gateContinuation) = AsyncStream<Void>.makeStream()
-        let preCancelledTask = Task { () -> SimpleResult in
-            for await _ in gateStream { break }
-            return try await localClient.generateStructured(
-                images: [ImageInput(data: Data([1]), mimeType: "image/jpeg")],
-                prompt: "p",
-                schema: Self.simpleSchema,
-                responseType: SimpleResult.self,
+        let preCancelledTask = Task { () throws -> SimpleResult in
+            try await GeminiStructuredClientTests.runCancellableStructured(
+                client: localClient,
+                schema: schema,
                 apiKey: "AIza-CANCEL",
-                route: .direct
+                gate: gateStream
             )
         }
         preCancelledTask.cancel()
@@ -580,14 +578,12 @@ final class GeminiStructuredClientTests: XCTestCase {
                 delegateQueue: nil
             )
         )
-        let inFlightTask = Task {
-            try await hangingClient.generateStructured(
-                images: [ImageInput(data: Data([1]), mimeType: "image/jpeg")],
-                prompt: "p",
-                schema: Self.simpleSchema,
-                responseType: SimpleResult.self,
+        let inFlightTask = Task { () throws -> SimpleResult in
+            try await GeminiStructuredClientTests.runCancellableStructured(
+                client: hangingClient,
+                schema: schema,
                 apiKey: "AIza-CANCEL-MID",
-                route: .direct
+                gate: nil
             )
         }
         await fulfillment(of: [requestStarted], timeout: 2.0)
@@ -690,6 +686,25 @@ final class GeminiStructuredClientTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private static func runCancellableStructured(
+        client: GeminiStructuredClient,
+        schema: JSONValue,
+        apiKey: String,
+        gate: AsyncStream<Void>?
+    ) async throws -> SimpleResult {
+        if let gate {
+            for await _ in gate { break }
+        }
+        return try await client.generateStructured(
+            images: [ImageInput(data: Data([1]), mimeType: "image/jpeg")],
+            prompt: "p",
+            schema: schema,
+            responseType: SimpleResult.self,
+            apiKey: apiKey,
+            route: .direct
+        )
+    }
 
     private static func makeInteractionsJSON(status: String, steps: [[String: Any]]) throws -> Data {
         let obj: [String: Any] = [
