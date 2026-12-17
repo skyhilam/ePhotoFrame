@@ -82,6 +82,21 @@ final class EnhanceSessionTests: XCTestCase {
         XCTAssertEqual(images.count + analyses.count, expected, line: line)
     }
 
+    func testChangedLaterPhotoInvalidatesWholeBatchBeforeFirstUpload() async throws {
+        let photos = try library.add(imageDataList: [original, original])
+        let session = makeSession()
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.requestCount, 6)
+        library.setPoseIntent(photo: photos[1].id, enabled: true, intent: .redesign)
+        session.consent(to: .direct)
+        await session.run()
+        XCTAssertEqual(session.issue?.error, .settingsChanged)
+        XCTAssertEqual(session.issue?.photo.id, photos[1].id)
+        await assertRequestCount(0)
+        XCTAssertTrue(enhancer.candidateStore.storedRunIDs().isEmpty)
+    }
+
     func testPostureRequiresThreeRequestConsentBeforeAnyUpload() async throws {
         try library.add(imageDataList: [TestFixtures.makePortraitSceneData(width: 64, height: 48)])
         let session = makeSession()
