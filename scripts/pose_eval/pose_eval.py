@@ -13,6 +13,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from poseeval.ab import make_ab_session, score_ab_session  # noqa: E402
 from poseeval.dataset import DatasetSecurityError, ensure_safe_output_dir  # noqa: E402
 from poseeval.gates import build_default_config  # noqa: E402
 from poseeval.png import DEFAULT_SIPS_BIN  # noqa: E402
@@ -84,6 +85,72 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cfg.add_argument("--out", required=True, type=Path, help="Target config JSON file path.")
 
+    p_ab = sub.add_parser(
+        "ab",
+        help="Anonymous randomized A/B blind-test session generation and scoring.",
+    )
+    ab_sub = p_ab.add_subparsers(dest="ab_subcommand", required=True)
+
+    p_ab_make = ab_sub.add_parser(
+        "make",
+        help="Generate an anonymous randomized A/B blind-test session and separate unblind key.",
+    )
+    p_ab_make.add_argument("--dataset", required=True, type=Path, help="External dataset directory.")
+    p_ab_make.add_argument("--baseline", required=True, help="Baseline candidate version key.")
+    p_ab_make.add_argument("--candidate", required=True, help="Candidate version key to compare.")
+    p_ab_make.add_argument("--out", required=True, type=Path, help="Output SESSION directory.")
+    p_ab_make.add_argument(
+        "--key-out",
+        required=True,
+        type=Path,
+        help="Separate output KEY directory for unblind_key.json (must not overlap SESSION).",
+    )
+    p_ab_make.add_argument(
+        "--seed",
+        default="42",
+        help="PRNG seed for randomization (default: 42).",
+    )
+    p_ab_make.add_argument(
+        "--split",
+        choices=("calib", "test"),
+        default=None,
+        help="Optional dataset split filter.",
+    )
+    p_ab_make.add_argument(
+        "--allow-synthetic",
+        action="store_true",
+        help="Allow synthetic dataset directories inside git repo.",
+    )
+    p_ab_make.add_argument(
+        "--sips-bin",
+        default=DEFAULT_SIPS_BIN,
+        help=f"Path to sips binary (default: {DEFAULT_SIPS_BIN}).",
+    )
+
+    p_ab_score = ab_sub.add_parser(
+        "score",
+        help="Unblind ballot.csv with unblind_key.json and output stratified statistics.",
+    )
+    p_ab_score.add_argument(
+        "--ballots",
+        required=True,
+        type=Path,
+        help="Path to scored ballot.csv (or SESSION directory containing ballot.csv).",
+    )
+    p_ab_score.add_argument(
+        "--key",
+        required=True,
+        type=Path,
+        help="Path to unblind_key.json (or KEY directory containing unblind_key.json).",
+    )
+    p_ab_score.add_argument("--dataset", required=True, type=Path, help="External dataset directory.")
+    p_ab_score.add_argument("--out", required=True, type=Path, help="Output directory for ab_report.json & ab_report.md.")
+    p_ab_score.add_argument(
+        "--allow-synthetic",
+        action="store_true",
+        help="Allow synthetic dataset directories inside git repo.",
+    )
+
     return parser
 
 
@@ -141,6 +208,50 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             print(json.dumps({"config": str(out_file)}, indent=2, ensure_ascii=False))
             return EXIT_ACCEPTED
+
+        if args.subcommand == "ab":
+            if args.ab_subcommand == "make":
+                info = make_ab_session(
+                    dataset_dir=args.dataset,
+                    baseline=args.baseline,
+                    candidate=args.candidate,
+                    session_dir=args.out,
+                    key_dir=args.key_out,
+                    seed=args.seed,
+                    allow_synthetic=args.allow_synthetic,
+                    sips_bin=args.sips_bin,
+                    split=args.split,
+                )
+                print(json.dumps(info, indent=2, ensure_ascii=False))
+                return EXIT_ACCEPTED
+
+            if args.ab_subcommand == "score":
+                report = score_ab_session(
+                    ballots_path=args.ballots,
+                    key_path=args.key,
+                    dataset_dir=args.dataset,
+                    out_dir=args.out,
+                    allow_synthetic=args.allow_synthetic,
+                )
+                summary = {
+                    "schema_version": report["schema_version"],
+                    "synthetic": report["synthetic"],
+                    "baseline": report["baseline"],
+                    "candidate": report["candidate"],
+                    "overall": report["overall"],
+                    "completeness": report["completeness"],
+                    "position_bias": {
+                        "chose_left_count": report["position_bias"]["chose_left_count"],
+                        "chose_right_count": report["position_bias"]["chose_right_count"],
+                        "binomial_p_value_two_sided": report["position_bias"]["binomial_p_value_two_sided"],
+                        "bias_detected": report["position_bias"]["bias_detected"],
+                    },
+                    "warnings": report["warnings"],
+                    "ab_report_json": str(args.out / "ab_report.json"),
+                    "ab_report_md": str(args.out / "ab_report.md"),
+                }
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
+                return EXIT_ACCEPTED
 
     except (DatasetSecurityError, ValueError, FileNotFoundError) as exc:
         sys.stderr.write(f"Error: {exc}\n")

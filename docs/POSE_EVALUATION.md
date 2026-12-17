@@ -4,7 +4,7 @@
 
 本工具只依賴 macOS 系統 Python 3（相容 Python 3.9+）標準庫及本機 `/usr/bin/sips`，不需伺服器、不聯網、不上傳相片、不依賴 App / Xcode / 外部套件或模型權重，可與 App 本體開發完全並行。
 
-> **目前階段範圍**：本文件對應 `[1/2]` 驗收階段（黃金集驗證、真實計算指標、一票否決門檻及基準與候選離線批量比較）。匿名隨機 A/B 盲測與人工自然度評分統計將由後續 `[2/2]` 子任務補上。
+> **目前階段範圍**：本文件涵蓋 `[1/2]`（黃金集驗證、真實計算指標、一票否決門檻及基準與候選離線批量比較）與 `[2/2]`（本機匿名隨機 A/B 盲測與解盲統計）。**注意：兩階段離線工具跑通僅代表驗證管線正確，不等於真實相片驗收或真人自然度驗收。**
 
 ---
 
@@ -285,7 +285,30 @@ python3 scripts/pose_eval/pose_eval.py compare \
   --out "$TMP_SYNTH/out"
 ```
 
-### 步驟 E：執行單元測試（Python 3.14 / macOS `/usr/bin/python3` 3.9）
+### 步驟 E：建立與評分本機匿名隨機 A/B 盲測會話（`ab make` / `ab score`）
+
+```bash
+# 1) 產生匿名盲測工作包（SESSION 與 KEY 必須分開且不可重疊）
+python3 scripts/pose_eval/pose_eval.py ab make \
+  --dataset "$TMP_SYNTH/ds" \
+  --baseline v1 \
+  --candidate v2 \
+  --out "$TMP_SYNTH/ab_session" \
+  --key-out "$TMP_SYNTH/ab_key" \
+  --seed 42
+
+# 2) 本機用瀏覽器直接開啟 "$TMP_SYNTH/ab_session/index.html"（file://）評分並匯出 ballot.csv
+#    （或直接編輯 "$TMP_SYNTH/ab_session/ballot.csv"）
+
+# 3) 解盲統計（輸出 ab_report.json 與 ab_report.md）
+python3 scripts/pose_eval/pose_eval.py ab score \
+  --ballots "$TMP_SYNTH/ab_session/ballot.csv" \
+  --key "$TMP_SYNTH/ab_key" \
+  --dataset "$TMP_SYNTH/ds" \
+  --out "$TMP_SYNTH/ab_report"
+```
+
+### 步驟 F：執行單元測試（Python 3.14 / macOS `/usr/bin/python3` 3.9）
 
 ```bash
 python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v
@@ -294,9 +317,9 @@ python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v
 
 ### Exit Code 定義
 
-- `0`：`ACCEPTED`（或 `synth`／`init-config` 成功完成）。
-- `1`：輸入錯誤、Schema 錯誤或安全邊界拒絕（例如資料目錄在 git repo 內、出現絕對路徑或 `..`、輸出目錄在未忽略的 repo 路徑）。
-- `3`：驗證或比較已執行並完成報表，但狀態為 **未驗收 `NOT_ACCEPTED`**（例如 `test` 少於 100 項、門檻未校準、缺失標註、偵測到資料洩漏、情境覆蓋不足或合成資料）。
+- `0`：`ACCEPTED`（或 `synth`／`init-config`／`ab make`／`ab score` 成功完成）。
+- `1`：輸入錯誤、Schema 錯誤或安全邊界拒絕（例如資料目錄在 git repo 內、出現絕對路徑或 `..`、輸出目錄在未忽略的 repo 路徑、`KEY` 與 `SESSION` 重疊）。
+- `3`：`validate` 或 `compare` 已執行並完成報表，但狀態為 **未驗收 `NOT_ACCEPTED`**（例如 `test` 少於 100 項、門檻未校準、缺失標註、偵測到資料洩漏、情境覆蓋不足或合成資料）。
 
 ---
 
@@ -352,12 +375,63 @@ python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v
 
 ---
 
-## 7. 測試紀錄表
+## 7. 本機匿名隨機 A/B 盲測流程、評分指引與統計解讀
 
-> 下表清楚區分「工具跑通（合成／假資料測試）」與「真實圖片黃金集驗收」，兩者不可混淆。
+> **核心原則：盲測工具跑通不等於真人自然度驗收。**
+> 工具能順利產生 `index.html`、`ballot.csv` 與 `ab_report.md` 僅證明隨機化、去識別化與解盲統計管線正常運作；唯有使用獲授權的真實黃金集，由未接觸解盲金鑰的真人評測員完成獨立評分，且無顯著左右偏好時，統計結果方可視為真人自然度驗收依據。
 
-| 驗證項目 | 工具跑通（合成） | 真實圖片驗收 |
+### 7.1 盲測流程（`ab make` -> 本機評分 -> `ab score`）
+
+1. **生成盲測會話（`ab make`）**：
+   - 參數：`--dataset`、`--baseline V1`、`--candidate V2`、`--out SESSION`、`--key-out KEY`、`--seed S`（另有可選 `--split calib|test` 與 `--allow-synthetic`）。
+   - **安全邊界與不重疊規則**：`KEY` 與 `SESSION` 不得為同一目錄或互相包含；兩者皆不可位於任何 git repository 內（除非位於 `.gitignore` 已忽略的 `scripts/pose_eval/out/` 之下）。
+   - **去識別與重編碼保證**：
+     - 每一對以 `--seed` 產生的隨機 20 字元 hex `pair_token` 命名，**絕不由 `item_id` 或原檔名推導**，呈現順序亦隨 `--seed` 洗牌。
+     - 左右位置（baseline vs candidate）依 `--seed` 以公平隨機（50/50）決定。
+     - 輸出 `SESSION/pairs/<pair_token>/orig.png`、`left.png`、`right.png` 時，一律經純 PNG 解碼／重新編碼（非 PNG 會先經 `/usr/bin/sips` 轉檔），**只保留 `IHDR`/`IDAT`/`IEND` 區塊，徹底清除所有 EXIF / `tEXt` / `iTXt` / `zTXt` / `eXIf` metadata**。
+     - `SESSION` 目錄內（含檔名、`ballot.csv`、`index.html` 與 PNG 位元組）絕不出現版本名、原檔名或 `item_id`；`unblind_key.json` **只會寫入 `KEY` 目錄**。
+2. **本機評分（無伺服器、無外部資源）**：
+   - 直接以 macOS 瀏覽器（Safari / Chrome）開啟 `SESSION/index.html`（`file://` 協定即可），無須啟動任何 HTTP 伺服器，亦不載入任何外部網路字型、腳本或樣式。
+   - 評分員只應拿到 `SESSION` 目錄，**不可接觸 `KEY/unblind_key.json` 或 `dataset/manifest.json`**。
+   - 介面支援並排 3 格對照（原圖 / 左圖 / 右圖）與閃爍切換（按住顯示原圖）、自動暫存 `localStorage`、匯入／匯出 `ballot.csv`。亦可直接以編輯器填寫 `SESSION/ballot.csv`。
+3. **解盲與統計（`ab score`）**：
+   - 參數：`--ballots`（填妥的 `ballot.csv` 或含該檔的目錄）、`--key`（`unblind_key.json` 或 `KEY` 目錄）、`--dataset`、`--out`（同樣受 repo 輸出邊界檢查保護）。
+   - 輸出 `ab_report.json` 與 `ab_report.md`。
+
+### 7.2 評分指引（`ballot.csv` 欄位與 1–5 分尺度）
+
+`ballot.csv` 固定欄位為：`pair_token,choice,naturalness_left,naturalness_right,notes`。
+
+| 欄位 | 允許值 | 評分指引 |
 | --- | --- | --- |
-| Python 單元測試（Python 3.14.2） | **已執行通過**：`python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v` -> 20 tests OK（PNG 8/16-bit 5 filters 往返、sips 轉換／缺 sips 報錯、PSNR 已知值與遮罩隔離、cosine NaN/零向量/dim/model、PCK/OKS 已知值、支撐漂移、veto/null 拒收、color_only、洩漏與近重複、路徑與 repo 邊界拒絕、100/305 項合成測試、synth 端到端） | **尚未進行**：需使用真實外部授權黃金集重新評估，單元測試 fixture 不代表真實相片畫質或模型能力 |
-| macOS 系統 Python 3.9 相容測試 | **已執行通過**：`/usr/bin/python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v`（Python 3.9.6）-> 20 tests OK | **尚未進行**：需在持有者本機以外部黃金集實際跑一次 `validate` 與 `compare` |
+| `pair_token` | 不可修改之隨機 token | 對應 `SESSION/pairs/<pair_token>/`。 |
+| `choice` | `left` / `right` / `tie` / `both_bad` / `invalid` | 綜合姿勢改善、身份／衣著保留、背景一致與物理自然度選擇較佳者；兩者皆可且無顯著優劣選 `tie`；兩者皆出現明顯崩壞／違背物理或修壞選 `both_bad`；圖片裁切錯誤／無法判讀選 `invalid`。 |
+| `naturalness_left` / `naturalness_right` | `1`–`5` 整數（`invalid` 時可留空） | **1** 嚴重解剖或背景失真；**2** 明顯瑕疵（多指、浮空、鬼影、強光影錯位）；**3** 整體尚可但有輕微修圖痕跡；**4** 自然協調、細節穩定；**5** 完全自然且無破綻。 |
+| `notes` | 自由文字 | 記錄異常細節（例如：右手多指、腳底懸空、背景欄杆彎曲、強側光邊緣光暈）。 |
+
+### 7.3 統計解讀與異常票處理規則
+
+1. **異常票一律計為 `invalid`，絕不當作勝出**：
+   - `choice` 不在 `left/right/tie/both_bad/invalid`（含空白）、`naturalness_left` 或 `naturalness_right` 超出 `1–5` 整數範圍（例如 `0`、`6`、`-1`、`3.5`、非數字）、`pair_token` 在 `unblind_key.json` 中找不到、同一 `pair_token` 在 `ballot.csv` 重複出現，或 CSV 欄位損毀，整筆投票一律計為 `invalid`；**絕不計入任一版本勝場，亦不計入自然度平均**。
+2. **分層口徑（按版本 × 模式 × 情境）**：
+   - `win_rate`、`tie_rate`、`both_bad_rate`、`invalid_rate` 皆以該分層總票數 `n_total` 為分母（使 `baseline勝率 + candidate勝率 + 平手率 + 拒收率 + 無效率 = 1.0`），並同時報告排除無效票後的 `win_rate_valid` 與決勝局勝率 `win_rate_decisive`（`wins / (wins + losses)`）。
+   - 所有比率皆附 **Wilson 95% 信賴區間**（小樣本下仍嚴格位於 `[0, 1]`，當樣本數不足時應留意寬大的區間下界）。
+   - `naturalness_mean` 與 `naturalness_n` 按版本統計各自收到的有效 `1–5` 評分。
+3. **左右位置偏好檢查（`position_bias`）**：
+   - 工具會核對左右呈現分佈（左=candidate vs 左=baseline）、有效左右勝出次數比例與 Wilson 95% CI、**雙尾二項檢定（$H_0: p=0.5$）`p-value`**、左右自然度均差，以及 candidate 在左／右兩側時的勝率。
+   - 若有效左右勝出樣本 `>= 10` 且 `p < 0.05`，報告會標示 `left_right_position_bias_detected` 警告，提示可能存在評分員慣性點擊單側或呈現偏差，須重新檢視盲測結果。
+4. **完整度檢查（`completeness`）**：
+   - 若 `ballot.csv` 遺漏 `unblind_key.json` 中的配對，報告會列出 `missing_pair_tokens` 並發出警告。
+
+---
+
+## 8. 測試紀錄表
+
+> 下表清楚區分「工具跑通（合成／假資料測試）」與「真實圖片黃金集驗收／真人盲測驗收」，兩者不可混淆。
+
+| 驗證項目 | 工具跑通（合成／夾具測試） | 真實圖片與真人盲測驗收 |
+| --- | --- | --- |
+| Python 單元測試（Python 3.14.2） | **已執行通過**：`python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v` -> 28 tests OK（涵蓋 `[1/2]` 20 項指標／門檻／洩漏測試與 `[2/2]` `test_ab.py` 8 項測試：同 seed 可重現、200 對左右平衡、解盲還原與 PNG metadata 清除、SESSION 零名稱洩漏與無外連、KEY/SESSION 重疊及 repo 邊界拒絕、勝率／平手／無效／拒收與 Wilson 95% CI 及自然度已知值、左右偏差檢定、異常 ballot 處理、`synth -> ab make -> ab score` CLI 端到端） | **尚未進行**：需使用真實外部授權黃金集與真人獨立盲測重新驗證，單元測試 fixture 不代表真實相片畫質或真人自然度 |
+| macOS 系統 Python 3.9 相容測試 | **已執行通過**：`/usr/bin/python3 -m unittest discover -s scripts/pose_eval/tests -t scripts/pose_eval -v`（Python 3.9.6）-> 28 tests OK | **尚未進行**：需在持有者本機以外部黃金集實際跑一次 `validate`、`compare` 與真人盲測 |
 | `synth` -> `compare` CLI 端到端實跑 | **已執行通過**：以 `--n 24 --seed 42` 產生幾何火柴人資料集並執行 `compare --baseline v1 --candidate v2`，正確輸出 `report.json` 及 `report.md`，頂部標示 `未驗收 NOT_ACCEPTED` 與 `SYNTHETIC DATA` 警告，exit code `3` | **未驗收（NOT_ACCEPTED）**：目前 repo 外尚無 100–300 張獲授權真人黃金集、真實人臉／衣著模型向量、COCO-17 關節與 VLM/人工 6 欄否決標註，亦未完成各模式校準門檻 |
+| `synth` -> `ab make` -> `ab score` CLI 實跑 | **已執行通過**：以 `--n 12 --seed 42` 產生合成集並執行 `ab make` 與 `ab score`，正確產生無洩漏之 `SESSION`、獨立 `KEY/unblind_key.json`、`ab_report.json` 及 `ab_report.md`（含 `SYNTHETIC DATA` 警告與非自然度驗收聲明） | **未驗收**：**盲測工具跑通不等於真人自然度驗收**；尚未在真實授權黃金集上進行真人雙盲評分與統計檢定 |
