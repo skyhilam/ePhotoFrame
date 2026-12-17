@@ -1247,6 +1247,100 @@ enum PosePipelineFixtures {
         )
     }
 
+    static func renderPostureImprovementPair(
+        width: Int = 240,
+        height: Int = 320
+    ) throws -> (original: (analyzed: PoseAnalyzedImage, pngData: Data), candidate: (analyzed: PoseAnalyzedImage, pngData: Data)) {
+        let orig = try renderSyntheticPortrait(
+            SyntheticPortraitSpec(
+                width: width,
+                height: height,
+                faceCenter: CGPoint(x: 0.43, y: 0.82),
+                joints: PoseAnalysisFixtures.makeStandingJoints(overrides: [
+                    .leftShoulder: CGPoint(x: 0.61, y: 0.74),
+                    .rightShoulder: CGPoint(x: 0.39, y: 0.68),
+                    .neck: CGPoint(x: 0.45, y: 0.74),
+                    .nose: CGPoint(x: 0.43, y: 0.82)
+                ])
+            )
+        )
+        let cand = try renderSyntheticPortrait(
+            SyntheticPortraitSpec(
+                width: width,
+                height: height,
+                faceCenter: CGPoint(x: 0.50, y: 0.85),
+                faceRollDegrees: 3.0,
+                joints: PoseAnalysisFixtures.makeStandingJoints(overrides: [
+                    .leftShoulder: CGPoint(x: 0.61, y: 0.71),
+                    .rightShoulder: CGPoint(x: 0.39, y: 0.71),
+                    .neck: CGPoint(x: 0.50, y: 0.75),
+                    .nose: CGPoint(x: 0.50, y: 0.85)
+                ])
+            )
+        )
+        return (orig, cand)
+    }
+
+    static func makeArrangePlanDictionary() -> [String: Any] {
+        makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.12]
+                    ],
+                    "summary": "輕抬左手臂令站姿更舒展自然。"
+                ]
+            ]
+        )
+    }
+
+    static func makeArrangePlan() -> PosePlan {
+        makeValidPlan(
+            postureIssues: [.none],
+            proposals: [
+                .init(
+                    jointTargets: [.init(joint: .leftWrist, direction: .upRight, amplitude: 0.12)],
+                    summary: "輕抬左手臂令站姿更舒展自然。"
+                )
+            ]
+        )
+    }
+
+    static func renderArrangeCandidate(
+        from originalAnalysis: PoseBodyAnalysis,
+        width: Int = 240,
+        height: Int = 320
+    ) throws -> (analyzed: PoseAnalyzedImage, pngData: Data) {
+        let origBody = originalAnalysis.primaryBody ?? AnalyzedBodyPose(joints: PoseAnalysisFixtures.makeStandingJoints())
+        let plan = makeArrangePlan()
+        let aspect = Double(width) / Double(max(1, height))
+        let target = PoseTargetSkeleton.compute(
+            from: origBody,
+            plan: plan,
+            proposalIndex: 0,
+            intent: .arrange,
+            aspectRatio: aspect
+        )
+        var joints = origBody.confidentJoints()
+        for (jointName, point) in target.joints {
+            if let existing = joints[jointName] {
+                joints[jointName] = AnalyzedJoint(location: point, confidence: existing.confidence)
+            }
+        }
+        let faceBox = originalAnalysis.primaryFace?.boundingBox ?? CGRect(x: 0.43, y: 0.765, width: 0.14, height: 0.11)
+        return try renderSyntheticPortrait(
+            SyntheticPortraitSpec(
+                width: width,
+                height: height,
+                faceCenter: CGPoint(x: faceBox.midX, y: faceBox.midY),
+                faceWidth: faceBox.width,
+                faceHeight: faceBox.height,
+                joints: joints
+            )
+        )
+    }
+
     static func makePlanDictionary(
         postureIssues: [String] = ["shoulder_tilt"],
         noClearImprovement: Bool = false,
@@ -1431,7 +1525,7 @@ enum PosePipelineFixtures {
             heldObjects: [],
             occlusions: [],
             lighting: .init(direction: .front, quality: .soft),
-            movableJoints: [.leftShoulder, .rightShoulder, .neck, .nose],
+            movableJoints: [.leftShoulder, .rightShoulder, .leftElbow, .leftWrist, .rightElbow, .rightWrist, .neck, .nose],
             fixedJoints: [.leftHip, .rightHip, .root, .leftAnkle, .rightAnkle],
             noClearImprovement: noClearImprovement,
             proposals: proposals ?? [

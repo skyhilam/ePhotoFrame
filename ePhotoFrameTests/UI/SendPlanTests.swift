@@ -26,7 +26,7 @@ final class SendPlanTests: XCTestCase {
         let digest = EnhancementCoordinator.sha256Hex(for: data)
         let merged = "\(digest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
         let fingerprint = legacy ? EnhancementCoordinator.sha256Hex(for: Data(merged.utf8))
-            : EnhancementCoordinator.makeFingerprint(originalData: data, steps: [.pose([.posture])])
+            : EnhancementCoordinator.makePoseFingerprint(originalData: data, intent: .posture)
         let name = try library.storage.saveProcessed(
             data: data, photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
         )
@@ -37,7 +37,7 @@ final class SendPlanTests: XCTestCase {
                 photoID: photo.id,
                 processedFilename: name,
                 fingerprint: fingerprint,
-                signature: ProtectedPoseSignature.make(styles: [.posture])
+                signature: ProtectedPoseSignature.make(intent: .posture)
             )
             return library.photos[index]
         }
@@ -143,7 +143,7 @@ final class SendPlanTests: XCTestCase {
         XCTAssertTrue(plan.usesEdit(photo.id))
         plan.chooseDestination()
         XCTAssertNil(plan.outdatedReviewIndex)
-        library.setPose(photo: photo.id, enabled: true, styles: [.slim])
+        library.setPoseIntent(photo: photo.id, enabled: true, intent: .arrange)
         XCTAssertEqual(plan.outdatedReviewIndex, 0)
         plan.startSending()
         XCTAssertEqual(plan.step, .destination)
@@ -514,10 +514,11 @@ final class SendPlanTests: XCTestCase {
         try library.add(imageDataList: [
             TestFixtures.makeImageData(width: 64, height: 36, color: .systemTeal),
             TestFixtures.makeImageData(width: 64, height: 36, color: .systemPink),
-            TestFixtures.makeImageData(width: 64, height: 36, color: .systemPurple)
+            TestFixtures.makeImageData(width: 64, height: 36, color: .systemPurple),
+            TestFixtures.makeImageData(width: 64, height: 36, color: .systemIndigo)
         ])
 
-        // p0: .protectedPose 簽名相符
+        // p0: .protectedPose v4 簽名相符
         let p0 = try await saveEdit(at: 0, legacy: false)
 
         // p1: .received（即使本機關閉 pose，masterEnabled=true 時仍視為符合預設）
@@ -530,49 +531,64 @@ final class SendPlanTests: XCTestCase {
 
         // p2: 舊版未標記來源的相片，重載後由 LibraryStore 分類為 .legacyLocal（即使指紋與目前設定一致仍屬 stale）
         let p2Orig = try library.storage.loadOriginalData(filename: library.photos[2].originalFilename)
-        let p2FP = EnhancementCoordinator.makeFingerprint(originalData: p2Orig, steps: [.pose([.posture])])
+        let p2FP = EnhancementCoordinator.makePoseFingerprint(originalData: p2Orig, intent: .posture)
         let p2Proc = try library.storage.saveProcessed(data: p1Edited, photoID: library.photos[2].id, fingerprint: p2FP, fileExtension: "jpg")
         _ = try await attachLegacyLocalEdit(at: 2, processedFilename: p2Proc, fingerprint: p2FP, origin: nil)
         await library.waitForLegacyClassification()
         let p2 = library.photos[2]
         XCTAssertEqual(p2.processedOrigin, .legacyLocal)
 
-        // p3: .protectedPose 但簽名不符目前選項（儲存時為 slim，目前為 posture）
+        // p3: .protectedPose v4 但簽名不符目前檔位（儲存時為 redesign，目前為 posture）
         let p3ID = library.photos[3].id
-        let p3Proc = try library.storage.saveProcessed(data: p1Edited, photoID: p3ID, fingerprint: "fp-slim", fileExtension: "jpg")
+        let p3Proc = try library.storage.saveProcessed(data: p1Edited, photoID: p3ID, fingerprint: "fp-redesign", fileExtension: "jpg")
         library.attachProtectedPoseResult(
             photoID: p3ID,
             processedFilename: p3Proc,
-            fingerprint: "fp-slim",
-            signature: ProtectedPoseSignature.make(styles: [.slim])
+            fingerprint: "fp-redesign",
+            signature: ProtectedPoseSignature.make(intent: .redesign)
         )
         let p3 = library.photos[3]
+
+        // p4: 舊版 v3 .protectedPose 簽名 -> 不預設採用（stale），仍可於比較頁明確選用
+        let p4ID = library.photos[4].id
+        let p4Proc = try library.storage.saveProcessed(data: p1Edited, photoID: p4ID, fingerprint: "fp-v3", fileExtension: "jpg")
+        library.attachProtectedPoseResult(
+            photoID: p4ID,
+            processedFilename: p4Proc,
+            fingerprint: "fp-v3",
+            signature: ProtectedPoseSignature.make(styles: [.posture])
+        )
+        let p4 = library.photos[4]
 
         let plan = makePlan()
         await plan.loadVersions()
         XCTAssertTrue(plan.versionsReady)
         XCTAssertEqual(plan.matchingCount, 2)
-        XCTAssertEqual(plan.oldCount, 2)
+        XCTAssertEqual(plan.oldCount, 3)
         XCTAssertEqual(plan.results[p0.id], .reusedCached)
         XCTAssertEqual(plan.results[p1.id], .reusedCached)
         XCTAssertEqual(plan.results[p2.id], .stale)
         XCTAssertEqual(plan.results[p3.id], .stale)
+        XCTAssertEqual(plan.results[p4.id], .stale)
 
         plan.useExistingEdits()
         XCTAssertEqual(plan.step, .destination)
         XCTAssertEqual(Set(plan.selectedEdits.keys), [p0.id, p1.id])
 
-        // 進入比較頁可明確選用 nil origin 及簽名不符的版本
+        // 進入比較頁可明確選用 nil origin、簽名不符及舊 v3 簽名版本
         plan.returnToVersions()
         await plan.loadVersions()
         plan.review()
         XCTAssertEqual(plan.resultTitle(for: p2.id), "原相")
         XCTAssertEqual(plan.resultTitle(for: p3.id), "原相")
+        XCTAssertEqual(plan.resultTitle(for: p4.id), "原相")
         plan.selectEdit(true, for: p2.id)
         plan.selectEdit(true, for: p3.id)
+        plan.selectEdit(true, for: p4.id)
         XCTAssertEqual(plan.resultTitle(for: p2.id), "舊修圖（已明確選用）")
         XCTAssertEqual(plan.resultTitle(for: p3.id), "舊修圖（已明確選用）")
-        XCTAssertEqual(Set(plan.selectedEdits.keys), [p0.id, p1.id, p2.id, p3.id])
+        XCTAssertEqual(plan.resultTitle(for: p4.id), "舊修圖（已明確選用）")
+        XCTAssertEqual(Set(plan.selectedEdits.keys), [p0.id, p1.id, p2.id, p3.id, p4.id])
         XCTAssertFalse(plan.usingExistingEdits)
 
         // 關閉 AI 總掣後，所有版本皆顯示為舊修圖；明確選用後仍可傳送且標記 usingExistingEdits
@@ -580,11 +596,12 @@ final class SendPlanTests: XCTestCase {
         let pausedPlan = makePlan()
         await pausedPlan.loadVersions()
         XCTAssertEqual(pausedPlan.matchingCount, 0)
-        XCTAssertEqual(pausedPlan.oldCount, 4)
+        XCTAssertEqual(pausedPlan.oldCount, 5)
         pausedPlan.review()
         pausedPlan.selectEdit(true, for: p1.id)
         pausedPlan.selectEdit(true, for: p2.id)
+        pausedPlan.selectEdit(true, for: p4.id)
         XCTAssertTrue(pausedPlan.usingExistingEdits)
-        XCTAssertEqual(Set(pausedPlan.selectedEdits.keys), [p1.id, p2.id])
+        XCTAssertEqual(Set(pausedPlan.selectedEdits.keys), [p1.id, p2.id, p4.id])
     }
 }

@@ -32,12 +32,9 @@ final class ProtectedPoseTests: XCTestCase {
     }
 
     func testOrientedOriginalsEXIF6RotationAndEXIF5And2MirrorsDecodeUprightAndOutputCorrectSize() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
 
         let orientations: [CGImagePropertyOrientation] = [.right, .leftMirrored, .upMirrored]
         for orientation in orientations {
@@ -138,12 +135,10 @@ final class ProtectedPoseTests: XCTestCase {
 
         let preflight = try await coordinator.preflightPose(photoID: photo.id)
         let consent = try PoseRunConsent(photoID: photo.id, preflight: preflight, route: .direct)
-        do {
-            _ = try await coordinator.runPose(photoID: photo.id, consent: consent)
-            XCTFail("Expected mismatched aspect ratio candidate set to fail")
-        } catch {
-            // Expected rejection
-        }
+        let candidateSet = try await coordinator.runPose(photoID: photo.id, consent: consent)
+        XCTAssertTrue(candidateSet.candidates.isEmpty)
+        XCTAssertEqual(candidateSet.stopReason, .allCandidatesRejected)
+        XCTAssertFalse(candidateSet.rejectedCandidates.isEmpty)
 
         let stored = try XCTUnwrap(libraryStore.photos.first(where: { $0.id == photo.id }))
         XCTAssertEqual(stored.processedFilename, existingFilename)
@@ -299,12 +294,9 @@ final class ProtectedPoseTests: XCTestCase {
     }
 
     func testPreflightPoseCachesBodyAnalysisForRunPoseSoOriginalIsNotReanalyzed() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
         let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(

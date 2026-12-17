@@ -25,7 +25,7 @@ final class PhotoCanvasBadgeTests: XCTestCase {
             (.noPersonDetected, "未偵測到人物"),
             (.multiplePeople, "偵測到多人"),
             (.faceUnclear, "無法確認頭面位置"),
-            (.noEditableBody, "肩膊以下可調整的範圍不足"),
+            (.noEditableBody, "看不清人物姿勢，請選身體和關節較清晰的相片"),
             (.detectionUnavailable, "本機無法辨識")
         ]
         for (reason, message) in reasons {

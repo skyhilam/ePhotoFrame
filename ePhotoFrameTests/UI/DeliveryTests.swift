@@ -38,11 +38,11 @@ final class DeliveryTests: XCTestCase {
 
     private func installMatchingEdits() throws {
         let edited = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
-        let signature = ProtectedPoseSignature.make(styles: [.posture])
+        let signature = ProtectedPoseSignature.make(intent: .posture)
         for photo in library.photos {
             let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
-            let fingerprint = EnhancementCoordinator.makeFingerprint(
-                originalData: data, effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
+            let fingerprint = EnhancementCoordinator.makePoseFingerprint(
+                originalData: data, intent: .posture
             )
             let name = try library.storage.saveProcessed(
                 data: edited, photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
@@ -438,13 +438,13 @@ final class DeliveryTests: XCTestCase {
 
         let senderProbe = SendIsolationProbe(library: senderLibrary)
         senderLibrary.setOption(photo: photos[2].id, option: .pose, value: false)
-        let signature = ProtectedPoseSignature.make(styles: [.posture])
+        let signature = ProtectedPoseSignature.make(intent: .posture)
         for idx in [0, 1, 3] {
             let photo = senderLibrary.photos[idx]
             let origData = try senderStorage.loadOriginalData(filename: photo.originalFilename)
-            let fp = EnhancementCoordinator.makeFingerprint(
+            let fp = EnhancementCoordinator.makePoseFingerprint(
                 originalData: origData,
-                effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
+                intent: .posture
             )
             let procData = idx == 0 ? proc1Data : (idx == 1 ? proc2Data : proc4Data)
             let procName = try senderStorage.saveProcessed(
@@ -1258,8 +1258,8 @@ final class DeliveryTests: XCTestCase {
         let protectedProcData = TestFixtures.makeImageData(width: 80, height: 60, color: .magenta)
 
         let legacyFP = "legacy-merged-fp"
-        let nilOriginFP = EnhancementCoordinator.makeFingerprint(originalData: orig1, steps: [.pose([.posture])])
-        let protectedFP = EnhancementCoordinator.makeFingerprint(originalData: orig2, steps: [.pose([.posture])])
+        let nilOriginFP = EnhancementCoordinator.makePoseFingerprint(originalData: orig1, intent: .posture)
+        let protectedFP = EnhancementCoordinator.makePoseFingerprint(originalData: orig2, intent: .posture)
 
         let proc0Name = try storage.saveProcessed(data: legacyProcData, photoID: added[0].id, fingerprint: legacyFP, fileExtension: "jpg")
         let proc1Name = try storage.saveProcessed(data: nilOriginProcData, photoID: added[1].id, fingerprint: nilOriginFP, fileExtension: "jpg")
@@ -1274,7 +1274,7 @@ final class DeliveryTests: XCTestCase {
         updatedPhotos[1].processedOrigin = nil
         updatedPhotos[2].processedFilename = proc2Name
         updatedPhotos[2].processedFingerprint = protectedFP
-        updatedPhotos[2].processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(styles: [.posture]))
+        updatedPhotos[2].processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(intent: .posture))
         try storage.save(LibraryManifest(
             selectedPhotoID: senderLibrary.selectedPhotoID,
             aiSettings: senderLibrary.aiSettings,

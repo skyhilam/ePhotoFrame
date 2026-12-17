@@ -48,12 +48,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testPosePipelinePromptNoExpandAndProtectedPoseOrigin() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
         let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
@@ -106,12 +103,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testBodyAnalysisRunsOnceOnOriginalEvenWithLegacyQualityExpandFlags() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photoID = UUID()
         let origName = try storage.saveOriginal(data: orig.pngData, preferredExtension: "png", id: photoID)
         let manifestJSON = """
@@ -166,12 +160,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testPoseOnlyAndLegacyDormantOptionsRequestCounts() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let ids = [UUID(), UUID(), UUID(), UUID()]
         let filenames = try ids.map { try storage.saveOriginal(data: orig.pngData, preferredExtension: "png", id: $0) }
         let manifestJSON = """
@@ -229,12 +220,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testSkipRulesFourByThreeRunsPoseNoPersonAndAllDisabledMakeZeroRequests() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 180)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 180)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 180)
+        let orig = pair.original
+        let cand = pair.candidate
         let photos = try libraryStore.add(imageDataList: [orig.pngData, orig.pngData, orig.pngData])
 
         let client43 = RecordingImageEnhancingClient(
@@ -329,12 +317,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testFailureSavesNothingAndManualRetryRunsPoseCleanly() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
         let client = RecordingImageEnhancingClient { index, _ in
@@ -383,12 +368,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testRouteChangeBetweenFailureAndRetryRequiresFreshConsent() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
         let proxyURL = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
@@ -446,11 +428,12 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testRetryUsesUpdatedIntentAndReplacedOriginalBytes() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let candArrange = try PosePipelineFixtures.renderArrangeCandidate(
+            from: orig.analyzed.analysis,
+            width: 240,
+            height: 320
         )
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
@@ -458,14 +441,26 @@ final class EnhancementPipelineTests: XCTestCase {
             if index == 0 {
                 throw AIError.offline
             }
-            return EnhancedImageResult(imageData: cand.pngData, mimeType: "image/png")
+            return EnhancedImageResult(imageData: candArrange.pngData, mimeType: "image/png")
+        }
+        let structuredArrange = RecordingStructuredVisionClient { _, call in
+            if call.responseTypeName == "PosePlan" {
+                return call.prompt.contains("優化擺姿")
+                    ? PosePipelineFixtures.makeArrangePlan()
+                    : PosePipelineFixtures.makeValidPlan()
+            }
+            return PosePipelineFixtures.makePassingJudge()
         }
         let coordinator = makeV4Coordinator(
             analyzer: PosePipelineFixtures.makeMatchingAnalyzer(
-                [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand.analyzed.image.cgImage, cand.analyzed.analysis)],
+                [
+                    (orig.analyzed.image.cgImage, orig.analyzed.analysis),
+                    (candArrange.analyzed.image.cgImage, candArrange.analyzed.analysis)
+                ],
                 fallback: orig.analyzed.analysis
             ),
-            client: client
+            client: client,
+            structuredClient: structuredArrange
         )
 
         let pf1 = try await coordinator.preflightPose(photoID: photo.id)
@@ -491,18 +486,22 @@ final class EnhancementPipelineTests: XCTestCase {
         XCTAssertTrue(calls[1].prompt.contains("優化擺姿"))
 
         let photo2 = try libraryStore.add(imageDataList: [orig.pngData])[0]
-        let replacedOrig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 200, height: 280)
-        )
+        let replacedPair = try PosePipelineFixtures.renderPostureImprovementPair(width: 200, height: 280)
+        let replacedOrig = replacedPair.original
+        let replacedCand = replacedPair.candidate
         let client2 = RecordingImageEnhancingClient { index, _ in
             if index == 0 {
                 throw AIError.offline
             }
-            return EnhancedImageResult(imageData: replacedOrig.pngData, mimeType: "image/png")
+            return EnhancedImageResult(imageData: replacedCand.pngData, mimeType: "image/png")
         }
         let coordinator2 = makeV4Coordinator(
             analyzer: PosePipelineFixtures.makeMatchingAnalyzer(
-                [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (replacedOrig.analyzed.image.cgImage, replacedOrig.analyzed.analysis)],
+                [
+                    (orig.analyzed.image.cgImage, orig.analyzed.analysis),
+                    (replacedOrig.analyzed.image.cgImage, replacedOrig.analyzed.analysis),
+                    (replacedCand.analyzed.image.cgImage, replacedCand.analyzed.analysis)
+                ],
                 fallback: replacedOrig.analyzed.analysis
             ),
             client: client2
@@ -535,12 +534,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testLegacyMergedFingerprintNotReusedWhileProtectedPoseCacheReused() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
         let imageDigest = SHA256.hash(data: orig.pngData).map { String(format: "%02x", $0) }.joined()
@@ -580,12 +576,9 @@ final class EnhancementPipelineTests: XCTestCase {
     }
 
     func testLegacyQualityExpandOnlyMakesZeroRequestsAndMixedNeedsPoseRequests() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
-            PosePipelineFixtures.SyntheticPortraitSpec(width: 240, height: 320)
-        )
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let qeOnlyID = UUID()
         let mixedID = UUID()
         let qeOrig = try storage.saveOriginal(data: orig.pngData, preferredExtension: "png", id: qeOnlyID)

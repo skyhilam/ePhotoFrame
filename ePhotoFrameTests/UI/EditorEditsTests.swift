@@ -44,6 +44,108 @@ final class EditorEditsTests: XCTestCase {
         XCTAssertFalse(EnhancementCard.leadsWithStart(wide: false, typeSize: .accessibility1))
     }
 
+    func testEnhancementCardPoseIntentRowsDoNotOverlapOnIPadPortraitOrLargeText() {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 744, height: 1133))
+        let editor = EditorView(
+            preview: nil, enhancing: false, addPhotos: {}, showPhoto: {}, showRoom: {},
+            enhance: { _ in }, send: {}, resumeTitle: nil, resume: {}
+        )
+        let coordinator = EnhancementCoordinator(
+            libraryStore: library,
+            apiKeyStore: InMemoryAPIKeyStore(),
+            routeStore: InMemoryGeminiEndpointStore()
+        )
+        let host = UIHostingController(rootView: AnyView(EmptyView()))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+
+        func verifyLayout(_ collected: [PoseIntentRowLayout], context: String) {
+            let byIntent = Dictionary(grouping: collected, by: \.intent)
+            XCTAssertEqual(byIntent.count, PoseIntent.allCases.count, "Missing options at \(context)")
+
+            var rows: [(intent: PoseIntent, outer: CGRect, content: CGRect)] = []
+            for intent in PoseIntent.allCases {
+                let entries = byIntent[intent] ?? []
+                let outer = entries.map(\.outer).first(where: { $0.width > 1 && $0.height > 1 }) ?? .zero
+                let content = entries.map(\.content).first(where: { $0.width > 1 && $0.height > 1 }) ?? .zero
+                XCTAssertGreaterThanOrEqual(
+                    outer.height, Theme.Space.tap,
+                    "Button \(intent) below 44pt tap height at \(context): outer=\(outer)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    outer.height + 0.5, content.height,
+                    "Text content overflows button border for \(intent) at \(context): outer=\(outer) content=\(content)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    content.minY + 0.5, outer.minY,
+                    "Content overflows top of button for \(intent) at \(context): outer=\(outer) content=\(content)"
+                )
+                XCTAssertLessThanOrEqual(
+                    content.maxY, outer.maxY + 0.5,
+                    "Content overflows bottom of button for \(intent) at \(context): outer=\(outer) content=\(content)"
+                )
+                rows.append((intent, outer, content))
+            }
+
+            for i in rows.indices {
+                for j in rows.indices where j > i {
+                    let a = rows[i].outer.union(rows[i].content)
+                    let b = rows[j].outer.union(rows[j].content)
+                    XCTAssertFalse(
+                        a.insetBy(dx: 0.5, dy: 0.5).intersects(b.insetBy(dx: 0.5, dy: 0.5)),
+                        "Rows overlap at \(context): \(rows[i]) vs \(rows[j])"
+                    )
+                }
+            }
+        }
+
+        for (size, typeSize) in [
+            (CGSize(width: 744, height: 1133), DynamicTypeSize.large),
+            (CGSize(width: 744, height: 1133), DynamicTypeSize.xxxLarge),
+            (CGSize(width: 768, height: 1024), DynamicTypeSize.large),
+            (CGSize(width: 1024, height: 768), DynamicTypeSize.large)
+        ] {
+            var collected: [PoseIntentRowLayout] = []
+            window.frame = CGRect(origin: .zero, size: size)
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.rootView = AnyView(
+                editor
+                    .onPreferenceChange(PoseIntentRowLayoutsKey.self) { collected = $0 }
+                    .environment(\.horizontalSizeClass, .regular)
+                    .environment(\.dynamicTypeSize, typeSize)
+                    .environment(library)
+                    .environment(edits)
+                    .environment(coordinator)
+            )
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            verifyLayout(collected, context: "EditorView \(size) \(typeSize)")
+        }
+
+        for typeSize in [DynamicTypeSize.accessibility1, .accessibility3] {
+            var collected: [PoseIntentRowLayout] = []
+            let size = CGSize(width: 312, height: 1133)
+            window.frame = CGRect(origin: .zero, size: size)
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.rootView = AnyView(
+                ScrollView {
+                    EnhancementCard(photo: library.photos[0], wide: true, enhance: { _ in })
+                        .frame(width: 312)
+                }
+                .onPreferenceChange(PoseIntentRowLayoutsKey.self) { collected = $0 }
+                .environment(\.dynamicTypeSize, typeSize)
+                .environment(library)
+                .environment(edits)
+            )
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            verifyLayout(collected, context: "EnhancementCard \(size) \(typeSize)")
+        }
+    }
+
     func testImportSwitchAndEditStayLocalUntilStartAndConsent() async throws {
         let library = try XCTUnwrap(library)
         let edits = try XCTUnwrap(edits)
@@ -204,13 +306,17 @@ final class EditorEditsTests: XCTestCase {
 
         edits.changeBatch(option: nil, enabled: false, override: true, in: library)
         let reopened = LibraryStore(storage: library.storage)
+        let pausedReopened = reopened.photos
+        XCTAssertEqual(pausedReopened.map(\.id), library.photos.map(\.id))
+        XCTAssertEqual(pausedReopened.map(\.options), library.photos.map(\.options))
+        XCTAssertEqual(pausedReopened.map(\.isCustomized), library.photos.map(\.isCustomized))
         XCTAssertTrue(reopened.photos.allSatisfy { $0.options.activePoseIntent == nil })
         XCTAssertEqual(reopened.photos.map(\.options.poseIntent), [.redesign, .arrange])
         let reloadedEdits = EditorEdits()
         reloadedEdits.changeBatch(option: nil, enabled: true, override: true, in: reopened)
         XCTAssertEqual(reopened.photos.map(\.options.activePoseIntent), [.redesign, .arrange])
         reloadedEdits.undo(reopened)
-        XCTAssertEqual(reopened.photos, library.photos)
+        XCTAssertEqual(reopened.photos, pausedReopened)
         reloadedEdits.redo(reopened)
         XCTAssertEqual(reopened.photos.map(\.options.activePoseIntent), [.redesign, .arrange])
     }
@@ -311,9 +417,9 @@ final class EditorEditsTests: XCTestCase {
     func testEditorPreviewKeepsOldEditForComparisonButDisplaysOriginalWhenSettingsChange() async throws {
         let photo = library.photos[0]
         let storage = library.storage
-        let fingerprint = EnhancementCoordinator.makeFingerprint(
+        let fingerprint = EnhancementCoordinator.makePoseFingerprint(
             originalData: try storage.loadOriginalData(filename: photo.originalFilename),
-            effectiveOptions: .default
+            intent: .posture
         )
         let filename = try storage.saveProcessed(
             data: TestFixtures.makeImageData(width: 80, height: 60),
@@ -495,9 +601,9 @@ final class EditorEditsTests: XCTestCase {
         let orig1 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idNilOrigin)
         let orig2 = try storage.saveOriginal(data: origData, preferredExtension: "jpg", id: idReceived)
 
-        let currentPoseFP = EnhancementCoordinator.makeFingerprint(
+        let currentPoseFP = EnhancementCoordinator.makePoseFingerprint(
             originalData: origData,
-            effectiveOptions: .default
+            intent: .posture
         )
         let proc0 = try storage.saveProcessed(data: editedData, photoID: idLegacy, fingerprint: currentPoseFP, fileExtension: "jpg")
         let proc1 = try storage.saveProcessed(data: editedData, photoID: idNilOrigin, fingerprint: currentPoseFP, fileExtension: "jpg")

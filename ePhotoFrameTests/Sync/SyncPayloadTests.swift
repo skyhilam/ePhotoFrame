@@ -360,25 +360,26 @@ final class SyncPayloadTests: XCTestCase {
     func testPayloadBuilderDefaultSelectionRespectsProcessedOriginAndPreservesOverrides() async throws {
         let origData = TestFixtures.makeImageData(width: 200, height: 150, color: .systemBlue, format: .png)
         let procData = TestFixtures.makeImageData(width: 240, height: 180, color: .systemYellow, format: .png)
-        let added = try libraryStore.add(imageDataList: Array(repeating: origData, count: 6))
+        let added = try libraryStore.add(imageDataList: Array(repeating: origData, count: 7))
 
-        let fpPosture = EnhancementCoordinator.makeFingerprint(
+        let fpPosture = EnhancementCoordinator.makePoseFingerprint(
             originalData: origData,
-            steps: [.pose([.posture])]
+            intent: .posture
         )
-        let sigPosture = ProtectedPoseSignature.make(styles: [.posture])
-        let sigSlim = ProtectedPoseSignature.make(styles: [.slim])
+        let sigPosture = ProtectedPoseSignature.make(intent: .posture)
+        let sigRedesign = ProtectedPoseSignature.make(intent: .redesign)
+        let sigLegacyV3 = ProtectedPoseSignature.make(styles: [.posture])
 
-        // p0: .protectedPose 簽名相符
+        // p0: .protectedPose v4 簽名相符
         let proc0 = try storage.saveProcessed(data: procData, photoID: added[0].id, fingerprint: fpPosture, fileExtension: "png")
         libraryStore.attachProtectedPoseResult(
             photoID: added[0].id, processedFilename: proc0, fingerprint: fpPosture, signature: sigPosture
         )
 
-        // p1: .protectedPose 簽名不符（舊樣式 slim vs 目前 posture）
-        let proc1 = try storage.saveProcessed(data: procData, photoID: added[1].id, fingerprint: "fp-slim", fileExtension: "png")
+        // p1: .protectedPose v4 簽名不符（不同檔位 redesign vs 目前 posture）
+        let proc1 = try storage.saveProcessed(data: procData, photoID: added[1].id, fingerprint: "fp-redesign", fileExtension: "png")
         libraryStore.attachProtectedPoseResult(
-            photoID: added[1].id, processedFilename: proc1, fingerprint: "fp-slim", signature: sigSlim
+            photoID: added[1].id, processedFilename: proc1, fingerprint: "fp-redesign", signature: sigRedesign
         )
 
         // p2: .received（即使本機 pose 關閉仍預設採用）
@@ -392,6 +393,12 @@ final class SyncPayloadTests: XCTestCase {
             photoID: added[5].id, processedFilename: proc5, fingerprint: fpPosture, signature: sigPosture
         )
         try FileManager.default.removeItem(at: storage.processedURL(for: proc5))
+
+        // p6: .protectedPose 舊 v3 樣式簽名 -> 絕不預設採用，僅可於明確 override 時送出
+        let proc6 = try storage.saveProcessed(data: procData, photoID: added[6].id, fingerprint: "fp-v3", fileExtension: "png")
+        libraryStore.attachProtectedPoseResult(
+            photoID: added[6].id, processedFilename: proc6, fingerprint: "fp-v3", signature: sigLegacyV3
+        )
 
         // p3 (.legacyLocal) 與 p4 (nil) 須於 attachProtectedPoseResult 之後再寫入檔案並保存到 manifest，避免被清理孤立檔移除
         let proc3 = try storage.saveProcessed(data: procData, photoID: added[3].id, fingerprint: fpPosture, fileExtension: "png")
@@ -416,7 +423,7 @@ final class SyncPayloadTests: XCTestCase {
         let syncBatch = try SyncPayloadBuilder.prepareBatch(from: reloaded, senderDeviceName: "iPhone")
         XCTAssertEqual(
             syncBatch.payload.items.map(\.variant),
-            [.processed, .original, .processed, .original, .original, .original]
+            [.processed, .original, .processed, .original, .original, .original, .original]
         )
         await reloaded.waitForLegacyClassification()
         let asyncBatch = try await SyncPayloadBuilder.prepareBatchAsync(from: reloaded, senderDeviceName: "iPhone")
@@ -425,9 +432,9 @@ final class SyncPayloadTests: XCTestCase {
         // 2. masterEnabled == false，無 variantOverride：全部送 .original
         reloaded.setMaster(false)
         let masterOffBatch = try SyncPayloadBuilder.prepareBatch(from: reloaded, senderDeviceName: "iPhone")
-        XCTAssertEqual(masterOffBatch.payload.items.map(\.variant), Array(repeating: .original, count: 6))
+        XCTAssertEqual(masterOffBatch.payload.items.map(\.variant), Array(repeating: .original, count: 7))
 
-        // 3. 明確 override 行為不變：.original 強制送原相；.processed 即使 masterOff 且屬 .legacyLocal 仍送修圖；缺檔拋 missingLocalFile
+        // 3. 明確 override 行為不變：.original 強制送原相；.processed 即使 masterOff 且屬 .legacyLocal／舊 v3 簽名仍送修圖；缺檔拋 missingLocalFile
         reloaded.setMaster(true)
         let forcedOriginal = try SyncPayloadBuilder.prepareBatch(
             from: reloaded,
@@ -439,10 +446,10 @@ final class SyncPayloadTests: XCTestCase {
         reloaded.setMaster(false)
         let forcedProcessedLegacy = try SyncPayloadBuilder.prepareBatch(
             from: reloaded,
-            photoIDs: [added[3].id],
+            photoIDs: [added[3].id, added[6].id],
             variantOverride: .processed
         )
-        XCTAssertEqual(forcedProcessedLegacy.payload.items.map(\.variant), [.processed])
+        XCTAssertEqual(forcedProcessedLegacy.payload.items.map(\.variant), [.processed, .processed])
         XCTAssertEqual(forcedProcessedLegacy.payload.items.first?.sha256, SyncPayload.sha256Hex(for: procData))
 
         XCTAssertThrowsError(

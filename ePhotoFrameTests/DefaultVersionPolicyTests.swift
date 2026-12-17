@@ -95,9 +95,9 @@ final class DefaultVersionPolicyTests: XCTestCase {
     ) throws -> (photo: Photo, originalFilename: String, processedFilename: String) {
         let id = UUID()
         let origName = try storage.saveOriginal(data: originalBytes, preferredExtension: "png", id: id)
-        let resolvedFP = fingerprint ?? EnhancementCoordinator.makeFingerprint(
+        let resolvedFP = fingerprint ?? EnhancementCoordinator.makePoseFingerprint(
             originalData: originalBytes,
-            effectiveOptions: options
+            intent: options.poseIntent
         )
         let procName = "\(id.uuidString)-\(String(resolvedFP.prefix(12))).png"
         if createProcessedFile {
@@ -198,7 +198,7 @@ final class DefaultVersionPolicyTests: XCTestCase {
 
     func testPolicyTruthTableAcrossAllDefaultConsumers() async throws {
         // 1. .received：masterEnabled=true 時預設採用（即使本機 pose 關閉）；masterEnabled=false 退回原相
-        let receivedOptions = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.sculpt])
+        let receivedOptions = EnhancementOptions(quality: true, expand: true, pose: false, poseIntent: .redesign)
         let received = try makePhoto(origin: .received, options: receivedOptions, fingerprint: "sync-sha-1")
         try await assertDefaultSelection(
             for: received.photo,
@@ -215,20 +215,14 @@ final class DefaultVersionPolicyTests: XCTestCase {
             expectedSkippedReasons: [.masterDisabled]
         )
 
-        // 2. .protectedPose 簽名相符（無關 Set 排序）：masterEnabled=true 且 pose 開時採用；masterEnabled=false 時退回原相
-        XCTAssertEqual(
-            ProtectedPoseSignature.make(styles: [.slim, .posture]),
-            ProtectedPoseSignature.make(styles: [.posture, .slim])
-        )
-        let activeStyles: Set<PoseStyle> = [.posture]
+        // 2. .protectedPose v4 簽名相符：masterEnabled=true 且 pose 開時採用；masterEnabled=false 時退回原相
         let matchingOptions = EnhancementOptions(
             quality: false,
             expand: false,
             pose: true,
-            poseStyles: [.posture],
             poseIntent: .posture
         )
-        let matchingSig = ProtectedPoseSignature.make(styles: activeStyles)
+        let matchingSig = ProtectedPoseSignature.make(intent: .posture)
         let protectedMatch = try makePhoto(origin: .protectedPose(signature: matchingSig), options: matchingOptions)
         try await assertDefaultSelection(
             for: protectedMatch.photo,
@@ -244,15 +238,19 @@ final class DefaultVersionPolicyTests: XCTestCase {
             expectedSkippedReasons: [.masterDisabled]
         )
 
-        // 3. .protectedPose 簽名不符（樣式、pipeline、prompt、model 或 revision 任一改變）-> 不預設採用
+        // 3. .protectedPose 簽名不符（舊 v3 樣式、不同意圖、pipeline、planner/editor 模型、schema/prompt 或 revision 任一改變）-> 不預設採用
         let mismatchedSignatures = [
+            ProtectedPoseSignature.make(styles: [.posture]),
             ProtectedPoseSignature.make(styles: [.slim]),
-            ProtectedPoseSignature.make(styles: [.arrange]),
-            ProtectedPoseSignature.make(styles: [.slim, .posture]),
-            ProtectedPoseSignature.make(styles: activeStyles, pipelineVersion: 2),
-            ProtectedPoseSignature.make(styles: activeStyles, promptVersion: 3),
-            ProtectedPoseSignature.make(styles: activeStyles, model: "legacy-model"),
-            ProtectedPoseSignature.make(styles: activeStyles, revision: "legacy-rev")
+            ProtectedPoseSignature.make(intent: .arrange),
+            ProtectedPoseSignature.make(intent: .redesign),
+            ProtectedPoseSignature.make(intent: .posture, pipelineVersion: 3),
+            ProtectedPoseSignature.make(intent: .posture, plannerModel: "legacy-planner"),
+            ProtectedPoseSignature.make(intent: .posture, planSchemaVersion: 99),
+            ProtectedPoseSignature.make(intent: .posture, editorPromptVersion: 99),
+            ProtectedPoseSignature.make(intent: .posture, editorModel: "legacy-model"),
+            ProtectedPoseSignature.make(intent: .posture, judgeSchemaVersion: 99),
+            ProtectedPoseSignature.make(intent: .posture, revision: "legacy-rev")
         ]
         for badSig in mismatchedSignatures {
             let mismatch = try makePhoto(origin: .protectedPose(signature: badSig), options: matchingOptions)
@@ -264,14 +262,13 @@ final class DefaultVersionPolicyTests: XCTestCase {
             )
         }
 
-        // 4. .protectedPose 但 pose 關（即使有舊 quality/expand 或較高 poseIntent）或 poseStyles 為空 -> 不預設採用
+        // 4. .protectedPose 但 pose 關（即使有舊 quality/expand 或較高 poseIntent）或簽名為空 -> 不預設採用
         let poseOff = try makePhoto(
             origin: .protectedPose(signature: matchingSig),
             options: EnhancementOptions(
                 quality: true,
                 expand: true,
                 pose: false,
-                poseStyles: activeStyles,
                 poseIntent: .redesign
             )
         )
@@ -283,12 +280,12 @@ final class DefaultVersionPolicyTests: XCTestCase {
             expectedSkippedReasons: [.allOptionsDisabled]
         )
 
-        let emptyStyles = try makePhoto(
-            origin: .protectedPose(signature: ProtectedPoseSignature.make(styles: [])),
-            options: EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [])
+        let emptySignature = try makePhoto(
+            origin: .protectedPose(signature: ""),
+            options: EnhancementOptions(quality: true, expand: true, pose: true, poseIntent: .posture)
         )
         try await assertDefaultSelection(
-            for: emptyStyles.photo,
+            for: emptySignature.photo,
             masterEnabled: true,
             expectProcessedDefault: false,
             expectedPreviewResult: .stale,
@@ -315,7 +312,7 @@ final class DefaultVersionPolicyTests: XCTestCase {
     }
 
     func testMissingProcessedFileFallsBackSafelyAcrossConsumersWithoutVisionOrOriginalHashing() async throws {
-        let sig = ProtectedPoseSignature.make(styles: [.posture])
+        let sig = ProtectedPoseSignature.make(intent: .posture)
         let cases: [(String, ProcessedOrigin)] = [
             ("protected", .protectedPose(signature: sig)),
             ("received", .received)
@@ -376,15 +373,15 @@ final class DefaultVersionPolicyTests: XCTestCase {
         let poseOff = Photo(
             id: id,
             originalFilename: origName,
-            options: EnhancementOptions(pose: false, poseStyles: [.posture])
+            options: EnhancementOptions(pose: false, poseIntent: .posture)
         )
         let poseOffPreview = await EditorPreview.load(poseOff, masterEnabled: true, storage: storage)
         XCTAssertEqual(poseOffPreview.result, .usedOriginal([.allOptionsDisabled]))
 
         // 大圖 load 保留 sameImage 完整像素比較（縮圖路徑絕不觸碰 loadProcessedData/loadOriginalData）
         let identicalBytes = originalBytes + Data([0])
-        let sig = ProtectedPoseSignature.make(styles: [.posture])
-        let fp = EnhancementCoordinator.makeFingerprint(originalData: originalBytes, steps: [.pose([.posture])])
+        let sig = ProtectedPoseSignature.make(intent: .posture)
+        let fp = EnhancementCoordinator.makePoseFingerprint(originalData: originalBytes, intent: .posture)
         let procName = try storage.saveProcessed(
             data: identicalBytes,
             photoID: id,
@@ -415,19 +412,18 @@ final class DefaultVersionPolicyTests: XCTestCase {
         XCTAssertEqual(countingStorage.loadProcessedDataCalls, 1)
     }
 
-    func testLegacyUpgradeAndPoseStyleSelectionRemainConsistentAcrossSaveAndReopen() throws {
-        // 1. 尚在使用的多選樣式設定儲存並重開後，不可靜默變回 [.posture] 或令已處理受保護版本失效
-        let activeDir = try TestFixtures.makeTemporaryDirectory(prefix: "PoseStylePersist")
+    func testLegacyUpgradeAndPoseIntentSelectionRemainConsistentAcrossSaveAndReopen() throws {
+        // 1. 現行互斥檔位設定儲存並重開後，不可靜默變回 .posture 或令已處理受保護版本失效
+        let activeDir = try TestFixtures.makeTemporaryDirectory(prefix: "PoseIntentPersist")
         defer { try? FileManager.default.removeItem(at: activeDir) }
 
         let activeStore = LibraryStore(storage: PhotoStorage(baseDirectory: activeDir))
         let added = try activeStore.add(imageDataList: [originalBytes])
         let photoID = added[0].id
-        activeStore.setPose(photo: photoID, enabled: true, styles: [.slim, .arrange])
+        activeStore.setPoseIntent(photo: photoID, enabled: true, intent: .arrange)
 
-        let expectedSteps: [EnhancementStep] = [.pose([.slim, .arrange])]
-        let fp = EnhancementCoordinator.makeFingerprint(originalData: originalBytes, steps: expectedSteps)
-        let sig = ProtectedPoseSignature.make(styles: [.slim, .arrange])
+        let fp = EnhancementCoordinator.makePoseFingerprint(originalData: originalBytes, intent: .arrange)
+        let sig = ProtectedPoseSignature.make(intent: .arrange)
         let procName = try activeStore.storage.saveProcessed(
             data: processedBytes,
             photoID: photoID,
@@ -444,23 +440,25 @@ final class DefaultVersionPolicyTests: XCTestCase {
 
         let reopenedActive = LibraryStore(storage: PhotoStorage(baseDirectory: activeDir))
         let reopenedOptions = try XCTUnwrap(reopenedActive.photos.first?.options)
-        XCTAssertEqual(reopenedOptions.poseStyles, [.slim, .arrange])
-        XCTAssertEqual(reopenedOptions.activePoseStyles, [.slim, .arrange])
-        XCTAssertEqual(reopenedOptions.orderedSteps, expectedSteps)
+        XCTAssertEqual(reopenedOptions.poseIntent, .arrange)
+        XCTAssertEqual(reopenedOptions.activePoseIntent, .arrange)
         XCTAssertEqual(
-            EnhancementCoordinator.makeFingerprint(originalData: originalBytes, effectiveOptions: reopenedOptions),
+            EnhancementCoordinator.makePoseFingerprint(originalData: originalBytes, intent: reopenedOptions.poseIntent),
             fp
         )
         XCTAssertEqual(reopenedActive.photos[0].defaultProcessedFilename(masterEnabled: true), procName)
 
-        // 2. 舊版未含 poseIntent 的 manifest：首開即正規化為 [.posture]，不採用舊瘦身/修身版，重開後指紋一致
+        // 2. 舊版未含 poseIntent 的 manifest：首開即正規化為 .posture（最低檔），不自動採用舊 v3 瘦身/修身版，重開後指紋一致
         let legacyDir = try TestFixtures.makeTemporaryDirectory(prefix: "LegacyUpgradePolicy")
         defer { try? FileManager.default.removeItem(at: legacyDir) }
 
         let legacyStorage = PhotoStorage(baseDirectory: legacyDir)
         let legacyID = UUID()
         let legacyOrig = try legacyStorage.saveOriginal(data: originalBytes, preferredExtension: "png", id: legacyID)
-        let legacyFP = EnhancementCoordinator.makeFingerprint(originalData: originalBytes, steps: [.pose([.slim, .arrange])])
+        let legacyDigest = EnhancementCoordinator.sha256Hex(for: originalBytes)
+        let legacyFP = EnhancementCoordinator.sha256Hex(
+            for: Data("\(legacyDigest)|pipeline=v3|pose:arrange+slim|pv=3|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)".utf8)
+        )
         let legacyProc = try legacyStorage.saveProcessed(
             data: processedBytes,
             photoID: legacyID,
@@ -492,24 +490,25 @@ final class DefaultVersionPolicyTests: XCTestCase {
         try Data(legacyJSON.utf8).write(to: legacyStorage.libraryFileURL, options: [.atomic])
 
         let upgradedStore = LibraryStore(storage: legacyStorage)
-        XCTAssertEqual(upgradedStore.aiSettings.batchOptions.activePoseStyles, [.posture])
-        XCTAssertEqual(upgradedStore.aiSettings.batchOptions.orderedSteps, [.pose([.posture])])
-        XCTAssertEqual(upgradedStore.photos[0].options.activePoseStyles, [.posture])
-        XCTAssertEqual(upgradedStore.photos[0].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(upgradedStore.aiSettings.batchOptions.activePoseIntent, .posture)
+        XCTAssertEqual(upgradedStore.photos[0].options.activePoseIntent, .posture)
         XCTAssertNil(upgradedStore.photos[0].defaultProcessedFilename(masterEnabled: true))
-        let upgradedFP = EnhancementCoordinator.makeFingerprint(
+        let upgradedFP = EnhancementCoordinator.makePoseFingerprint(
             originalData: originalBytes,
-            effectiveOptions: upgradedStore.photos[0].options
+            intent: try XCTUnwrap(upgradedStore.photos[0].options.activePoseIntent)
         )
 
         upgradedStore.setMaster(false)
         upgradedStore.setMaster(true)
 
         let reopenedUpgraded = LibraryStore(storage: PhotoStorage(baseDirectory: legacyDir))
-        XCTAssertEqual(reopenedUpgraded.photos[0].options.activePoseStyles, [.posture])
-        XCTAssertEqual(reopenedUpgraded.photos[0].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(reopenedUpgraded.photos[0].options.activePoseIntent, .posture)
+        XCTAssertNil(reopenedUpgraded.photos[0].defaultProcessedFilename(masterEnabled: true))
         XCTAssertEqual(
-            EnhancementCoordinator.makeFingerprint(originalData: originalBytes, effectiveOptions: reopenedUpgraded.photos[0].options),
+            EnhancementCoordinator.makePoseFingerprint(
+                originalData: originalBytes,
+                intent: try XCTUnwrap(reopenedUpgraded.photos[0].options.activePoseIntent)
+            ),
             upgradedFP
         )
     }

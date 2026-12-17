@@ -127,6 +127,7 @@ struct EnhancementCard: View {
                 Text("已保留 · \(options.poseIntent.title)")
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Text.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if !startFirst { startButton }
@@ -163,6 +164,7 @@ struct EnhancementCard: View {
                     .multilineTextAlignment(.center)
                     .padding(.vertical, Theme.Space.md)
                     .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(selection.scope == nil ? Theme.Text.secondary : Theme.Accent.gold)
                     .background(Theme.Surface.inset, in: shape)
                     .overlay {
@@ -188,11 +190,13 @@ struct EnhancementCard: View {
                     Text("已計入個別設定，只處理已開啟修姿的相片。")
                         .font(Theme.Typography.detail)
                         .foregroundStyle(Theme.Text.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else if let reason = selection.disabledReason {
                 Text(reason)
                     .font(Theme.Typography.detail)
                     .foregroundStyle(Theme.Text.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -233,26 +237,29 @@ extension PoseIntent {
     }
 }
 
+struct PoseIntentRowLayout: Equatable {
+    let intent: PoseIntent
+    let outer: CGRect
+    let content: CGRect
+}
+
+struct PoseIntentRowLayoutsKey: PreferenceKey {
+    static let defaultValue: [PoseIntentRowLayout] = []
+    static func reduce(value: inout [PoseIntentRowLayout], nextValue: () -> [PoseIntentRowLayout]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 private struct PoseIntentPicker: View {
-    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let selection: PoseIntent
     let select: (PoseIntent) -> Void
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            if !typeSize.isAccessibilitySize {
-                HStack(spacing: Theme.Space.xs) {
-                    ForEach(PoseIntent.allCases) { intent in
-                        option(intent, stacked: false)
-                    }
-                }
-            }
-            VStack(spacing: Theme.Space.sm) {
-                ForEach(PoseIntent.allCases) { intent in
-                    option(intent, stacked: true)
-                }
+        VStack(spacing: Theme.Space.sm) {
+            ForEach(PoseIntent.allCases) { intent in
+                option(intent)
             }
         }
         .animation(reduceMotion ? nil : Theme.Motion.fade, value: selection)
@@ -260,7 +267,7 @@ private struct PoseIntentPicker: View {
         .accessibilityLabel("修姿方式，單選")
     }
 
-    private func option(_ intent: PoseIntent, stacked: Bool) -> some View {
+    private func option(_ intent: PoseIntent) -> some View {
         let selected = intent == selection
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.element)
         let mark = Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -269,42 +276,56 @@ private struct PoseIntentPicker: View {
         let title = Text(intent.title)
             .font(Theme.Typography.label)
             .foregroundStyle(selected ? Theme.Accent.gold : Theme.Text.primary)
+            .fixedSize(horizontal: false, vertical: true)
 
         return Button {
             select(intent)
         } label: {
-            Group {
-                if stacked {
-                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        HStack(spacing: Theme.Space.sm) {
-                            title
-                            Spacer(minLength: 0)
-                            mark
-                        }
-                        Text(intent.editorSummary).font(Theme.Typography.body)
-                        Text("\(intent.editorEstimate) · \(intent.editorLimit)")
-                            .font(Theme.Typography.estimate)
-                    }
-                    .multilineTextAlignment(.leading)
-                    .padding(.horizontal, Theme.Space.md)
-                } else {
-                    VStack(spacing: Theme.Space.xs) {
-                        mark
-                        title
-                        Text(intent.editorSummary).font(Theme.Typography.detail)
-                        Text(intent.editorEstimate).padding(.top, Theme.Space.xs)
-                        Text(intent.editorLimit)
-                    }
-                    .font(Theme.Typography.estimate)
-                    .fixedSize()
-                    .padding(.horizontal, Theme.Space.xs)
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.sm) {
+                    title
+                    Spacer(minLength: 0)
+                    mark
                 }
+                Text(intent.editorSummary)
+                    .font(Theme.Typography.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("\(intent.editorEstimate) · \(intent.editorLimit)")
+                    .font(Theme.Typography.estimate)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, Theme.Space.md)
             .foregroundStyle(Theme.Text.secondary)
             .padding(.vertical, Theme.Space.md)
+            .background {
+                GeometryReader { contentProxy in
+                    Color.clear.preference(
+                        key: PoseIntentRowLayoutsKey.self,
+                        value: [PoseIntentRowLayout(
+                            intent: intent,
+                            outer: .zero,
+                            content: contentProxy.frame(in: .global)
+                        )]
+                    )
+                }
+            }
             .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+            .fixedSize(horizontal: false, vertical: true)
             .background(selected ? Theme.Surface.selectedOption : Theme.Surface.inset, in: shape)
             .overlay { shape.strokeBorder(selected ? Theme.Accent.gold : Theme.Surface.border) }
+            .background {
+                GeometryReader { outerProxy in
+                    Color.clear.preference(
+                        key: PoseIntentRowLayoutsKey.self,
+                        value: [PoseIntentRowLayout(
+                            intent: intent,
+                            outer: outerProxy.frame(in: .global),
+                            content: .zero
+                        )]
+                    )
+                }
+            }
             .contentShape(shape)
         }
         .buttonStyle(.plain)

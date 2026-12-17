@@ -188,7 +188,10 @@ final class EnhanceSessionTests: XCTestCase {
             )
         }
         let legacy = photos[intents.count]
-        let oldFingerprint = EnhancementCoordinator.makeFingerprint(originalData: original, effectiveOptions: .default)
+        let legacyDigest = EnhancementCoordinator.sha256Hex(for: original)
+        let oldFingerprint = EnhancementCoordinator.sha256Hex(
+            for: Data("\(legacyDigest)|pipeline=v3|pose:posture|pv=3|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)".utf8)
+        )
         let oldName = try storage.saveProcessed(
             data: corrected, photoID: legacy.id, fingerprint: oldFingerprint, fileExtension: "png"
         )
@@ -205,10 +208,21 @@ final class EnhanceSessionTests: XCTestCase {
         let reopened = LibraryStore(storage: storage)
         let plan = SendPlan(library: reopened)
         await plan.loadVersions()
-        XCTAssertEqual(plan.matchingCount, photos.count)
-        XCTAssertEqual(plan.oldCount, 0)
+        XCTAssertEqual(plan.matchingCount, intents.count + 1)
+        XCTAssertEqual(plan.oldCount, 1)
+        XCTAssertEqual(plan.results[legacy.id], .stale)
         plan.useExistingEdits()
-        XCTAssertEqual(Set(plan.selectedEdits.keys), Set(photos.map(\.id)))
+        let expectedAutoAdopted = Set(intents.indices.map { photos[$0].id } + [received.id])
+        XCTAssertEqual(Set(plan.selectedEdits.keys), expectedAutoAdopted)
+
+        plan.returnToVersions()
+        await plan.loadVersions()
+        plan.review()
+        XCTAssertFalse(plan.usesEdit(legacy.id))
+        XCTAssertEqual(plan.resultTitle(for: legacy.id), "原相")
+        plan.selectEdit(true, for: legacy.id)
+        XCTAssertTrue(plan.usesEdit(legacy.id))
+        XCTAssertEqual(plan.resultTitle(for: legacy.id), "舊修圖（已明確選用）")
 
         reopened.setPoseIntent(photo: photos[0].id, enabled: true, intent: .redesign)
         let changed = SendPlan(library: reopened)
@@ -239,13 +253,23 @@ final class EnhanceSessionTests: XCTestCase {
                 changeNotice: current.changeNotice, holding: false
             ), "用修圖 · 符合目前設定")
 
-            if intent != .posture {
-                photo.processedFingerprint = EnhancementCoordinator.makeFingerprint(
-                    originalData: original, effectiveOptions: .default
-                )
-                let wrongPipeline = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
-                XCTAssertEqual(wrongPipeline.result, .stale)
-            }
+            let otherIntent: PoseIntent = intent == .posture ? .arrange : .posture
+            photo.processedFingerprint = EnhancementCoordinator.makePoseFingerprint(
+                originalData: original, intent: otherIntent
+            )
+            let wrongIntentFingerprint = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+            XCTAssertEqual(wrongIntentFingerprint.result, .stale)
+
+            let legacyDigest = EnhancementCoordinator.sha256Hex(for: original)
+            photo.processedFingerprint = EnhancementCoordinator.sha256Hex(
+                for: Data("\(legacyDigest)|pipeline=v3|pose:posture|pv=3|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)".utf8)
+            )
+            photo.processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(styles: [.posture]))
+            let legacyV3 = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+            XCTAssertEqual(legacyV3.result, .stale)
+            XCTAssertFalse(legacyV3.matchesSettings)
+            XCTAssertTrue(legacyV3.display === legacyV3.original)
+            XCTAssertNotNil(legacyV3.processed)
 
             photo.processedFingerprint = EnhancementCoordinator.makePoseFingerprint(originalData: corrected, intent: intent)
             let replaced = await EditorPreview.load(photo, masterEnabled: true, storage: storage)

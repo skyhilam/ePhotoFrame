@@ -89,8 +89,9 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     // MARK: - (a) & (b) Coordinator 層失敗防護與模擬重啟
 
     func testEnhanceWhenManifestSaveFailsPreservesOldEditOriginalAndSurvivesRestart() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
         let originalBytes = try realStorage.loadOriginalData(filename: photo.originalFilename)
 
@@ -187,8 +188,9 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     }
 
     func testEnhanceWhenManifestSaveFailsPreservesPendingSendFrozenFiles() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let originalB = TestFixtures.makePortraitSceneData(width: 240, height: 320, backgroundColor: .systemOrange)
         let added = try libraryStore.add(imageDataList: [orig.pngData, originalB])
 
@@ -515,8 +517,9 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     // MARK: - AIError 文案檢查
 
     func testLibrarySaveFailedErrorCopyAndMetadata() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 240, height: 320)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
         let client = RecordingImageEnhancingClient(
             responses: [EnhancedImageResult(imageData: cand.pngData, mimeType: "image/png")]

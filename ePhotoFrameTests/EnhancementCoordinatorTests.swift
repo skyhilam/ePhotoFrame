@@ -110,8 +110,14 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testConsentRequiredAndFingerprintDeduplicationPreventsDoubleBilling() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig = pair.original
+        let cand = pair.candidate
+        let candArrange = try PosePipelineFixtures.renderArrangeCandidate(
+            from: orig.analyzed.analysis,
+            width: 480,
+            height: 640
+        )
         let added = try libraryStore.add(imageDataList: [orig.pngData, orig.pngData])
         let photoID = added[0].id
         let otherPhotoID = added[1].id
@@ -119,12 +125,42 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
             [
                 (orig.analyzed.image.cgImage, orig.analyzed.analysis),
-                (cand.analyzed.image.cgImage, cand.analyzed.analysis)
+                (cand.analyzed.image.cgImage, cand.analyzed.analysis),
+                (candArrange.analyzed.image.cgImage, candArrange.analyzed.analysis)
             ],
             fallback: orig.analyzed.analysis
         )
         let coordinator = makeCoordinator(analyzer: analyzer)
-        try setMockV4HTTPHandler(candidatePNG: cand.pngData)
+        let posturePlanEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makePlanDictionary()
+        )
+        let arrangePlanEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makeArrangePlanDictionary()
+        )
+        let postureEditEnv = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand.pngData, mimeType: "image/png")
+        let arrangeEditEnv = try PosePipelineFixtures.makeImageEnvelopeData(imageData: candArrange.pngData, mimeType: "image/png")
+        let judgeEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makeJudgeDictionary()
+        )
+        MockURLProtocol.setHandler { request, bodyData in
+            guard let bodyData,
+                  let body = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+                  let responseFormat = body["response_format"] as? [String: Any] else {
+                throw URLError(.cannotDecodeRawData)
+            }
+            let inputItems = body["input"] as? [[String: Any]] ?? []
+            let promptText = inputItems.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            let isArrange = promptText.contains("優化擺姿") || promptText.contains("arrange")
+            if (responseFormat["type"] as? String) == "image" {
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    isArrange ? arrangeEditEnv : postureEditEnv
+                )
+            }
+            let required = ((responseFormat["schema"] as? [String: Any])?["required"] as? [String]) ?? []
+            let payload = required.contains("proposals") ? (isArrange ? arrangePlanEnv : posturePlanEnv) : judgeEnv
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
 
         let pfOther = try await coordinator.preflightPose(photoID: otherPhotoID)
         let wrongConsent = try PoseRunConsent(photoID: otherPhotoID, preflight: pfOther, route: .direct)
@@ -393,8 +429,9 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testLastFailureTrackedAcrossRetryAndClearedAfterAdopt() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig = pair.original
+        let cand = pair.candidate
         let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
 
         let recordingClient = RecordingImageEnhancingClient { index, _ in
@@ -525,8 +562,9 @@ final class EnhancementCoordinatorTests: XCTestCase {
     }
 
     func testMultiPhotoFailuresTrackEachPhotoAndNeverCrossRoutesOnRetry() async throws {
-        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
-        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig = pair.original
+        let cand = pair.candidate
         let photos = try libraryStore.add(imageDataList: [orig.pngData, orig.pngData, orig.pngData])
 
         actor Mode {
