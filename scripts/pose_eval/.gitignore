@@ -1,0 +1,10 @@
+data/
+out/
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.npy
+embeddings*
+__pycache__/
+*.pyc
