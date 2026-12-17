@@ -99,12 +99,15 @@ final class PoseStyleTests: XCTestCase {
             EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         )
 
-        // 舊 JSON 沒有 poseIntent 時一律映射最低檔 .posture，不可自動升檔。
+        // 舊 JSON 沒有 poseIntent 時一律映射最低檔 .posture，並同步正規化 poseStyles，不可自動升檔或保留舊樣式。
         let legacyMultiStyleData = Data(#"{"quality":true,"expand":true,"pose":true,"poseStyles":["arrange","slim","sculpt"]}"#.utf8)
         let decodedLegacyMulti = try JSONDecoder().decode(EnhancementOptions.self, from: legacyMultiStyleData)
         XCTAssertEqual(decodedLegacyMulti.poseIntent, .posture)
+        XCTAssertEqual(decodedLegacyMulti.poseStyles, [.posture])
+        XCTAssertEqual(decodedLegacyMulti.activePoseStyles, [.posture])
+        XCTAssertEqual(decodedLegacyMulti.orderedSteps, [.pose([.posture])])
 
-        // Encode 必定寫出 poseIntent 及舊版相容的 poseStyles: ["posture"]，且往返一致。
+        // Encode 必定寫出 poseIntent 並如實保留尚未退役前的 poseStyles（依 rawValue 排序），且往返一致。
         let custom = EnhancementOptions(
             quality: true,
             expand: false,
@@ -114,19 +117,38 @@ final class PoseStyleTests: XCTestCase {
         )
         let encoded = try JSONEncoder().encode(custom)
         let jsonObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        XCTAssertEqual(jsonObj["poseStyles"] as? [String], ["posture"])
+        XCTAssertEqual(jsonObj["poseStyles"] as? [String], ["arrange", "slim"])
         XCTAssertEqual(jsonObj["poseIntent"] as? String, "arrange")
         let roundTripped = try JSONDecoder().decode(EnhancementOptions.self, from: encoded)
-        XCTAssertEqual(
-            roundTripped,
-            EnhancementOptions(
-                quality: true,
-                expand: false,
-                pose: true,
-                poseStyles: [.posture],
-                poseIntent: .arrange
-            )
+        XCTAssertEqual(roundTripped, custom)
+    }
+
+    func testLegacyPoseStylesDecodeNormalizesToPostureWithConsistentReopenFingerprint() throws {
+        let sampleImage = TestFixtures.makeImageData(width: 120, height: 90, color: .cyan)
+        let legacyJSON = Data(#"{"quality":true,"expand":true,"pose":true,"poseStyles":["arrange","slim","sculpt"]}"#.utf8)
+
+        let decoded = try JSONDecoder().decode(EnhancementOptions.self, from: legacyJSON)
+        XCTAssertTrue(decoded.pose)
+        XCTAssertEqual(decoded.poseStyles, [.posture])
+        XCTAssertEqual(decoded.activePoseStyles, [.posture])
+        XCTAssertEqual(decoded.orderedSteps, [.pose([.posture])])
+
+        let initialFingerprint = EnhancementCoordinator.makeFingerprint(
+            originalData: sampleImage,
+            effectiveOptions: decoded
         )
+        let initialComponent = decoded.fingerprintComponent
+
+        let reEncoded = try JSONEncoder().encode(decoded)
+        let reopened = try JSONDecoder().decode(EnhancementOptions.self, from: reEncoded)
+        XCTAssertEqual(reopened.poseStyles, [.posture])
+        XCTAssertEqual(reopened.activePoseStyles, [.posture])
+        XCTAssertEqual(reopened.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(
+            EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: reopened),
+            initialFingerprint
+        )
+        XCTAssertEqual(reopened.fingerprintComponent, initialComponent)
     }
 
     func testLegacyLibraryManifestJSONDecodesCleanlyWithDefaultPosture() throws {

@@ -176,10 +176,10 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(store.photos[0].options.pose)
         XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
 
-        // 持久化後重開保留 pose 開關；依相容編碼規格，poseStyles 一律寫回 ["posture"]
+        // 持久化後重開保留 pose 開關及尚未退役前所選 poseStyles，不悄悄改變設定
         let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
         XCTAssertFalse(reopened.photos[0].options.pose)
-        XCTAssertEqual(reopened.photos[0].options.poseStyles, [.posture])
+        XCTAssertEqual(reopened.photos[0].options.poseStyles, [.slim, .arrange])
         XCTAssertEqual(reopened.photos[0].options.poseIntent, .posture)
         XCTAssertTrue(reopened.photos[0].isCustomized)
     }
@@ -509,6 +509,15 @@ final class LibraryStoreTests: XCTestCase {
         try Data(legacyJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
 
         let legacyStore = LibraryStore(storage: storage)
+        XCTAssertEqual(legacyStore.aiSettings.batchOptions.activePoseStyles, [.posture])
+        XCTAssertEqual(legacyStore.aiSettings.batchOptions.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(legacyStore.photos[0].options.activePoseStyles, [.posture])
+        XCTAssertEqual(legacyStore.photos[0].options.orderedSteps, [.pose([.posture])])
+        let initialFingerprint = EnhancementCoordinator.makeFingerprint(
+            originalData: img,
+            effectiveOptions: legacyStore.photos[0].options
+        )
+
         legacyStore.setMaster(false)
 
         let savedData = try Data(contentsOf: storage.libraryFileURL)
@@ -522,6 +531,17 @@ final class LibraryStoreTests: XCTestCase {
         let photoOptions = try XCTUnwrap(photos.first?["options"] as? [String: Any])
         XCTAssertEqual(photoOptions["poseIntent"] as? String, "posture")
         XCTAssertEqual(photoOptions["poseStyles"] as? [String], ["posture"])
+
+        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
+        XCTAssertEqual(reopened.photos[0].options.activePoseStyles, [.posture])
+        XCTAssertEqual(reopened.photos[0].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(
+            EnhancementCoordinator.makeFingerprint(
+                originalData: img,
+                effectiveOptions: reopened.photos[0].options
+            ),
+            initialFingerprint
+        )
     }
 
     func testSetPoseIntentSingleStepUndoRedoNoOpSkipAndPersistence() throws {
@@ -701,7 +721,10 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(loaded.photos[1].options.hasAnyEnabled)
         XCTAssertEqual(loaded.photos[2].options.poseIntent, .posture)
         XCTAssertEqual(loaded.photos[2].options.activePoseIntent, .posture)
+        XCTAssertEqual(loaded.photos[2].options.activePoseStyles, [.posture])
+        XCTAssertEqual(loaded.photos[2].options.orderedSteps, [.pose([.posture])])
         XCTAssertEqual(loaded.photos[3].options.poseIntent, .posture)
+        XCTAssertEqual(loaded.photos[3].options.orderedSteps, [.pose([.posture])])
 
         // 新匯入相片繼承最低檔 .posture，不可繼承舊 arrange
         let newAdded = try loaded.add(imageDataList: [img])
@@ -717,6 +740,8 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(reopened.photos[0].options.pose)
         XCTAssertFalse(reopened.photos[1].options.pose)
         XCTAssertEqual(reopened.photos[2].options.poseIntent, .posture)
+        XCTAssertEqual(reopened.photos[2].options.orderedSteps, [.pose([.posture])])
         XCTAssertEqual(reopened.aiSettings.batchOptions.poseIntent, .posture)
+        XCTAssertEqual(reopened.aiSettings.batchOptions.orderedSteps, [.pose([.posture])])
     }
 }

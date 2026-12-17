@@ -109,7 +109,15 @@ final class PoseIntentTests: XCTestCase {
             XCTAssertTrue(decoded.pose, "應保留 pose=true：\(json)")
             XCTAssertEqual(decoded.poseIntent, .posture, "舊版設定絕不可升級至較高檔位：\(json)")
             XCTAssertEqual(decoded.activePoseIntent, .posture, "啟用中應回傳 .posture：\(json)")
+            XCTAssertEqual(decoded.poseStyles, [.posture], "舊版設定解碼應正規化為 [.posture]：\(json)")
+            XCTAssertEqual(decoded.activePoseStyles, [.posture], "舊版設定有效樣式應為 [.posture]：\(json)")
+            XCTAssertEqual(decoded.orderedSteps, [.pose([.posture])], "舊版設定展開步驟應為 [.pose([.posture])]：\(json)")
             XCTAssertTrue(decoded.hasAnyEnabled)
+
+            let reEncoded = try JSONEncoder().encode(decoded)
+            let reopened = try JSONDecoder().decode(EnhancementOptions.self, from: reEncoded)
+            XCTAssertEqual(reopened.orderedSteps, [.pose([.posture])])
+            XCTAssertEqual(reopened.fingerprintComponent, decoded.fingerprintComponent)
         }
 
         let legacyDisabledCases = [
@@ -125,6 +133,9 @@ final class PoseIntentTests: XCTestCase {
             XCTAssertFalse(decoded.pose, "舊關閉或只開高清／擴圖不可復活：\(json)")
             XCTAssertEqual(decoded.poseIntent, .posture)
             XCTAssertNil(decoded.activePoseIntent)
+            XCTAssertEqual(decoded.poseStyles, [.posture])
+            XCTAssertTrue(decoded.activePoseStyles.isEmpty)
+            XCTAssertTrue(decoded.orderedSteps.isEmpty)
             XCTAssertFalse(decoded.hasAnyEnabled)
         }
 
@@ -144,7 +155,7 @@ final class PoseIntentTests: XCTestCase {
             XCTAssertFalse(decodedDisabledExplicit.hasAnyEnabled)
         }
 
-        // 不明、空字串或空值的 poseIntent 必須回落 .posture 而不可拋出錯誤
+        // 不明、空字串或空值的 poseIntent 必須回落 .posture 並正規化 poseStyles，且不可拋出錯誤
         for invalidIntent in ["ultra_future_mode", ""] {
             let unknownIntentJSON = Data(
                 #"{"quality":false,"expand":false,"pose":true,"poseStyles":["arrange"],"poseIntent":"\#(invalidIntent)"}"#.utf8
@@ -152,6 +163,8 @@ final class PoseIntentTests: XCTestCase {
             let decodedUnknown = try JSONDecoder().decode(EnhancementOptions.self, from: unknownIntentJSON)
             XCTAssertTrue(decodedUnknown.pose)
             XCTAssertEqual(decodedUnknown.poseIntent, .posture)
+            XCTAssertEqual(decodedUnknown.poseStyles, [.posture])
+            XCTAssertEqual(decodedUnknown.orderedSteps, [.pose([.posture])])
         }
 
         let nullIntentJSON = Data(
@@ -160,6 +173,8 @@ final class PoseIntentTests: XCTestCase {
         let decodedNull = try JSONDecoder().decode(EnhancementOptions.self, from: nullIntentJSON)
         XCTAssertFalse(decodedNull.pose)
         XCTAssertEqual(decodedNull.poseIntent, .posture)
+        XCTAssertEqual(decodedNull.poseStyles, [.posture])
+        XCTAssertTrue(decodedNull.orderedSteps.isEmpty)
     }
 
     func testEncodingWritesPoseIntentAndLegacyCompatibleKeysWithPostureStylesAndRoundTrips() throws {
@@ -170,42 +185,50 @@ final class PoseIntentTests: XCTestCase {
             let poseStyles: [String]
         }
 
+        let styleCases: [(styles: Set<PoseStyle>, expectedJSON: [String])] = [
+            ([.posture], ["posture"]),
+            ([.slim, .arrange], ["arrange", "slim"])
+        ]
+
         for intent in PoseIntent.allCases {
             for poseEnabled in [true, false] {
-                let original = EnhancementOptions(
-                    quality: true,
-                    expand: false,
-                    pose: poseEnabled,
-                    poseStyles: [.slim, .arrange],
-                    poseIntent: intent
-                )
-                let encoded = try JSONEncoder().encode(original)
-                let rawObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+                for styleCase in styleCases {
+                    let original = EnhancementOptions(
+                        quality: true,
+                        expand: false,
+                        pose: poseEnabled,
+                        poseStyles: styleCase.styles,
+                        poseIntent: intent
+                    )
+                    let encoded = try JSONEncoder().encode(original)
+                    let rawObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
 
-                XCTAssertEqual(rawObj["quality"] as? Bool, true)
-                XCTAssertEqual(rawObj["expand"] as? Bool, false)
-                XCTAssertEqual(rawObj["pose"] as? Bool, poseEnabled)
-                XCTAssertEqual(rawObj["poseIntent"] as? String, intent.rawValue)
-                XCTAssertEqual(rawObj["poseStyles"] as? [String], ["posture"])
+                    XCTAssertEqual(rawObj["quality"] as? Bool, true)
+                    XCTAssertEqual(rawObj["expand"] as? Bool, false)
+                    XCTAssertEqual(rawObj["pose"] as? Bool, poseEnabled)
+                    XCTAssertEqual(rawObj["poseIntent"] as? String, intent.rawValue)
+                    XCTAssertEqual(rawObj["poseStyles"] as? [String], styleCase.expectedJSON)
 
-                // 舊版 App（只讀 quality/expand/pose/poseStyles）可正常解碼
-                let legacyDecoded = try JSONDecoder().decode(LegacyAppOptions.self, from: encoded)
-                XCTAssertEqual(
-                    legacyDecoded,
-                    LegacyAppOptions(quality: true, expand: false, pose: poseEnabled, poseStyles: ["posture"])
-                )
+                    // 舊版 App（只讀 quality/expand/pose/poseStyles）可正常解碼
+                    let legacyDecoded = try JSONDecoder().decode(LegacyAppOptions.self, from: encoded)
+                    XCTAssertEqual(
+                        legacyDecoded,
+                        LegacyAppOptions(
+                            quality: true,
+                            expand: false,
+                            pose: poseEnabled,
+                            poseStyles: styleCase.expectedJSON
+                        )
+                    )
 
-                // 新版 App 解碼保留 poseIntent 與開關狀態，且再編碼往返一致
-                let decoded = try JSONDecoder().decode(EnhancementOptions.self, from: encoded)
-                XCTAssertEqual(decoded.quality, true)
-                XCTAssertEqual(decoded.expand, false)
-                XCTAssertEqual(decoded.pose, poseEnabled)
-                XCTAssertEqual(decoded.poseIntent, intent)
-                XCTAssertEqual(decoded.poseStyles, [.posture])
+                    // 新版 App 解碼保留 poseIntent、開關狀態與目前尚未退役前的 poseStyles，且往返完全一致
+                    let decoded = try JSONDecoder().decode(EnhancementOptions.self, from: encoded)
+                    XCTAssertEqual(decoded, original)
 
-                let reEncoded = try JSONEncoder().encode(decoded)
-                let roundTripped = try JSONDecoder().decode(EnhancementOptions.self, from: reEncoded)
-                XCTAssertEqual(roundTripped, decoded)
+                    let reEncoded = try JSONEncoder().encode(decoded)
+                    let roundTripped = try JSONDecoder().decode(EnhancementOptions.self, from: reEncoded)
+                    XCTAssertEqual(roundTripped, original)
+                }
             }
         }
     }

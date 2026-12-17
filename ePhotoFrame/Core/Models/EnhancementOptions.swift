@@ -289,15 +289,17 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         let quality = try container.decodeIfPresent(Bool.self, forKey: .quality) ?? false
         let expand = try container.decodeIfPresent(Bool.self, forKey: .expand) ?? false
         let pose = try container.decode(Bool.self, forKey: .pose)
+        // 舊版沒有 poseIntent 或遇上不明字串時一律回落最低檔 .posture，並同步將 poseStyles 正規化為 [.posture]，
+        // 確保升級後首次開啟與重開後的指令、簽名及指紋一致；已附有效 poseIntent 的存檔則保留目前尚未退役的樣式。
+        let decodedIntentRaw = try container.decodeIfPresent(String.self, forKey: .poseIntent)
+        let decodedIntent = decodedIntentRaw.flatMap(PoseIntent.init(rawValue:))
+        let poseIntent = decodedIntent ?? .posture
         let decodedStyles = try container.decodeIfPresent(Set<PoseStyle>.self, forKey: .poseStyles)
-        let poseStyles: Set<PoseStyle> = if let decodedStyles, !decodedStyles.isEmpty {
+        let poseStyles: Set<PoseStyle> = if decodedIntent != nil, let decodedStyles, !decodedStyles.isEmpty {
             decodedStyles
         } else {
             [.posture]
         }
-        // 舊版沒有 poseIntent 或遇上不明字串時一律回落最低檔 .posture，絕不升級至更高改動或費用檔位。
-        let decodedIntentRaw = try container.decodeIfPresent(String.self, forKey: .poseIntent)
-        let poseIntent = decodedIntentRaw.flatMap(PoseIntent.init(rawValue:)) ?? .posture
         self.init(
             quality: quality,
             expand: expand,
@@ -312,7 +314,10 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         try container.encode(quality, forKey: .quality)
         try container.encode(expand, forKey: .expand)
         try container.encode(pose, forKey: .pose)
-        try container.encode([PoseStyle.posture], forKey: .poseStyles)
+        // 第 4 部分退役舊樣式多選介面之前，如實寫出目前的 poseStyles（空集回落 ["posture"]，依 rawValue 排序）。
+        let stylesToEncode = (poseStyles.isEmpty ? [PoseStyle.posture] : Array(poseStyles))
+            .sorted { $0.rawValue < $1.rawValue }
+        try container.encode(stylesToEncode, forKey: .poseStyles)
         try container.encode(poseIntent, forKey: .poseIntent)
     }
 
