@@ -9,10 +9,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from poseeval.dataset import MODES, SCENARIOS, SCHEMA_VERSION, VETO_FIELDS
-from poseeval.gates import build_default_config
+from poseeval.dataset import MODES, SCENARIOS, SCHEMA_VERSION, VETO_FIELDS, load_dataset
+from poseeval.gates import build_default_config, load_config
 from poseeval.png import encode_png
-from poseeval.report import EXIT_ACCEPTED, EXIT_ERROR, EXIT_NOT_ACCEPTED, run_compare, run_validate
+from poseeval.report import (
+    EXIT_ACCEPTED,
+    EXIT_ERROR,
+    EXIT_NOT_ACCEPTED,
+    _collect_acceptance_status,
+    compute_scenario_coverage,
+    run_compare,
+    run_validate,
+)
 from poseeval.synth import generate_synthetic_dataset
 
 POSE_EVAL_CLI = Path(__file__).resolve().parent.parent / "pose_eval.py"
@@ -399,6 +407,182 @@ class ReportAndSynthTests(unittest.TestCase):
             val_rep, _ = run_validate(dataset_dir=small_dir, config_path=cfg_small)
             self.assertEqual(len(val_rep["ahash_near_duplicates"]), 1)
             self.assertTrue(any("aHash" in w for w in val_rep["warnings"]))
+
+    def test_non_synthetic_dataset_with_synthetic_embedding_model_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds_dir = tmp / "non_synth_emb_ds"
+            ds_dir.mkdir()
+            cfg_path = _build_valid_golden_dataset(ds_dir, n_test=100)
+
+            manifest_path = ds_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertNotIn("synthetic", manifest)
+
+            item0 = manifest["items"][0]
+            item0["embeddings"]["original"]["face"]["model"] = "synthetic-random-v0"
+            item0["embeddings"]["candidates"]["v1"]["face"]["model"] = "synthetic-random-v0"
+            item0["embeddings"]["candidates"]["v2"]["face"]["model"] = "synthetic-random-v0"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            cmp_out = tmp / "cmp_out"
+            rep, code = run_compare(
+                dataset_dir=ds_dir,
+                config_path=cfg_path,
+                baseline="v1",
+                candidate="v2",
+                out_dir=cmp_out,
+            )
+            self.assertEqual(code, EXIT_NOT_ACCEPTED)
+            self.assertEqual(rep["status"], "NOT_ACCEPTED")
+            self.assertFalse(rep["synthetic"])
+            self.assertIn("synthetic_embedding_model_in_dataset:1_items", rep["not_accepted_reasons"])
+            self.assertEqual(
+                {r["field"] for r in rep["synthetic_embedding_refs"]},
+                {
+                    "embeddings.original.face",
+                    "embeddings.candidates.v1.face",
+                    "embeddings.candidates.v2.face",
+                },
+            )
+            cmp_md = (cmp_out / "report.md").read_text(encoding="utf-8")
+            self.assertIn("未驗收原因", cmp_md)
+            self.assertIn("synthetic_embedding_model_in_dataset:1_items", cmp_md)
+            cmp_json = json.loads((cmp_out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(cmp_json["synthetic_embedding_refs"]), 3)
+
+            val_out = tmp / "val_out"
+            val_rep, val_code = run_validate(
+                dataset_dir=ds_dir,
+                config_path=cfg_path,
+                out_dir=val_out,
+            )
+            self.assertEqual(val_code, EXIT_NOT_ACCEPTED)
+            self.assertEqual(val_rep["status"], "NOT_ACCEPTED")
+            self.assertFalse(val_rep["synthetic"])
+            self.assertIn("synthetic_embedding_model_in_dataset:1_items", val_rep["not_accepted_reasons"])
+            self.assertEqual(len(val_rep["synthetic_embedding_refs"]), 3)
+            val_md = (val_out / "validate_report.md").read_text(encoding="utf-8")
+            self.assertIn("未驗收原因", val_md)
+            self.assertIn("synthetic_embedding_model_in_dataset:1_items", val_md)
+            val_json = json.loads((val_out / "validate_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(val_json["synthetic_embedding_refs"]), 3)
+
+    def test_non_synthetic_dataset_with_synthetic_config_model_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds_dir = tmp / "non_synth_cfg_ds"
+            ds_dir.mkdir()
+            cfg_path = _build_valid_golden_dataset(ds_dir, n_test=100)
+
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["models"]["face_embedding"]["name"] = "synthetic-random-v0"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            cmp_out = tmp / "cmp_out"
+            rep, code = run_compare(
+                dataset_dir=ds_dir,
+                config_path=cfg_path,
+                baseline="v1",
+                candidate="v2",
+                out_dir=cmp_out,
+            )
+            self.assertEqual(code, EXIT_NOT_ACCEPTED)
+            self.assertEqual(rep["status"], "NOT_ACCEPTED")
+            self.assertFalse(rep["synthetic"])
+            self.assertIn("synthetic_embedding_model_in_config:face_embedding", rep["not_accepted_reasons"])
+            self.assertEqual(rep["synthetic_embedding_refs"], [])
+            cmp_md = (cmp_out / "report.md").read_text(encoding="utf-8")
+            self.assertIn("synthetic_embedding_model_in_config:face_embedding", cmp_md)
+
+            val_out = tmp / "val_out"
+            val_rep, val_code = run_validate(
+                dataset_dir=ds_dir,
+                config_path=cfg_path,
+                out_dir=val_out,
+            )
+            self.assertEqual(val_code, EXIT_NOT_ACCEPTED)
+            self.assertEqual(val_rep["status"], "NOT_ACCEPTED")
+            self.assertIn("synthetic_embedding_model_in_config:face_embedding", val_rep["not_accepted_reasons"])
+            val_md = (val_out / "validate_report.md").read_text(encoding="utf-8")
+            self.assertIn("synthetic_embedding_model_in_config:face_embedding", val_md)
+
+    def test_external_json_synthetic_embedding_and_clothing_config_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds_dir = tmp / "ext_json_synth_ds"
+            ds_dir.mkdir()
+            cfg_path = _build_valid_golden_dataset(ds_dir, n_test=100)
+
+            manifest_path = ds_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            # Item 0: external JSON files for original & candidate face embeddings (with case/whitespace)
+            ext_dir = ds_dir / "emb"
+            ext_dir.mkdir()
+            orig_face = dict(manifest["items"][0]["embeddings"]["original"]["face"])
+            orig_face["model"] = "  SYNTHETIC-RANDOM-V0  "
+            (ext_dir / "item0_orig_face.json").write_text(json.dumps(orig_face), encoding="utf-8")
+            manifest["items"][0]["embeddings"]["original"]["face"] = "emb/item0_orig_face.json"
+
+            v1_face = dict(manifest["items"][0]["embeddings"]["candidates"]["v1"]["face"])
+            v1_face["model"] = "SYNTHETIC-RANDOM-V0"
+            (ext_dir / "item0_v1_face.json").write_text(json.dumps(v1_face), encoding="utf-8")
+            manifest["items"][0]["embeddings"]["candidates"]["v1"]["face"] = "emb/item0_v1_face.json"
+
+            v2_face = dict(manifest["items"][0]["embeddings"]["candidates"]["v2"]["face"])
+            v2_face["model"] = "SYNTHETIC-RANDOM-V0"
+            (ext_dir / "item0_v2_face.json").write_text(json.dumps(v2_face), encoding="utf-8")
+            manifest["items"][0]["embeddings"]["candidates"]["v2"]["face"] = "emb/item0_v2_face.json"
+
+            # Item 1: synthetic clothing embedding across original & candidates (distinct second item)
+            manifest["items"][1]["embeddings"]["original"]["clothing"]["model"] = "Synthetic-Random-V0"
+            manifest["items"][1]["embeddings"]["candidates"]["v1"]["clothing"]["model"] = "Synthetic-Random-V0"
+            manifest["items"][1]["embeddings"]["candidates"]["v2"]["clothing"]["model"] = "Synthetic-Random-V0"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["models"]["clothing_embedding"]["name"] = " Synthetic-Random-v0 "
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+            cmp_out = tmp / "cmp_out"
+            rep, code = run_compare(
+                dataset_dir=ds_dir,
+                config_path=cfg_path,
+                baseline="v1",
+                candidate="v2",
+                out_dir=cmp_out,
+            )
+            self.assertEqual(code, EXIT_NOT_ACCEPTED)
+            self.assertEqual(rep["status"], "NOT_ACCEPTED")
+            self.assertIn("synthetic_embedding_model_in_dataset:2_items", rep["not_accepted_reasons"])
+            self.assertIn("synthetic_embedding_model_in_config:clothing_embedding", rep["not_accepted_reasons"])
+            self.assertEqual(len(rep["synthetic_embedding_refs"]), 6)
+            cmp_md = (cmp_out / "report.md").read_text(encoding="utf-8")
+            self.assertIn("synthetic_embedding_model_in_dataset:2_items", cmp_md)
+            self.assertIn("synthetic_embedding_model_in_config:clothing_embedding", cmp_md)
+
+    def test_collect_acceptance_status_skips_malformed_config_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ds_dir = tmp / "cfg_edge_ds"
+            ds_dir.mkdir()
+            cfg_path = _build_valid_golden_dataset(ds_dir, n_test=100)
+            ds = load_dataset(ds_dir, decode_images=False)
+            cfg = load_config(cfg_path)
+            coverage = compute_scenario_coverage(ds.items, cfg.min_scenario_counts)
+
+            for malformed_models in (
+                None,
+                ["not-a-dict"],
+                {},
+                {"face_embedding": "synthetic-random-v0", "clothing_embedding": {"name": 123}},
+                {"face_embedding": {}, "clothing_embedding": None},
+            ):
+                cfg.models = malformed_models  # type: ignore[assignment]
+                status, reasons, _ = _collect_acceptance_status(ds, cfg, coverage)
+                self.assertEqual(status, "ACCEPTED", msg=f"Unexpected reasons for {malformed_models!r}: {reasons}")
+                self.assertEqual(reasons, [])
 
 
 if __name__ == "__main__":

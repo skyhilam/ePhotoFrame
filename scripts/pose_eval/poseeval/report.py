@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .dataset import (
     MODES,
     SCENARIOS,
+    SYNTHETIC_EMBEDDING_MODELS,
     DatasetLoadResult,
     LoadedItem,
     ensure_safe_output_dir,
@@ -135,6 +136,22 @@ def _collect_acceptance_status(
 
     if dataset.synthetic:
         reasons.append("synthetic_dataset_not_for_real_acceptance")
+    if dataset.synthetic_embedding_refs:
+        synth_item_ids = {
+            ref.get("item_id")
+            for ref in dataset.synthetic_embedding_refs
+            if isinstance(ref, dict) and ref.get("item_id") is not None
+        }
+        item_count = len(synth_item_ids) if synth_item_ids else len(dataset.synthetic_embedding_refs)
+        reasons.append(f"synthetic_embedding_model_in_dataset:{item_count}_items")
+    if config is not None and isinstance(config.models, dict):
+        for model_key in ("face_embedding", "clothing_embedding"):
+            model_cfg = config.models.get(model_key)
+            if not isinstance(model_cfg, dict):
+                continue
+            model_name = model_cfg.get("name")
+            if isinstance(model_name, str) and model_name.strip().lower() in SYNTHETIC_EMBEDDING_MODELS:
+                reasons.append(f"synthetic_embedding_model_in_config:{model_key}")
 
     test_count = sum(1 for item in dataset.items if item.split == "test")
     min_test = config.min_test_items if config else 100
@@ -352,6 +369,7 @@ def run_validate(
         "schema_version": "pose_eval_validate_report/v1",
         "status": status,
         "synthetic": dataset.synthetic,
+        "synthetic_embedding_refs": _sanitize_json(list(dataset.synthetic_embedding_refs)),
         "not_accepted_reasons": reasons,
         "warnings": warnings,
         "counts": {
@@ -752,6 +770,7 @@ def run_compare(
         "schema_version": "pose_eval_compare_report/v1",
         "status": status,
         "synthetic": dataset.synthetic,
+        "synthetic_embedding_refs": _sanitize_json(list(dataset.synthetic_embedding_refs)),
         "baseline": baseline,
         "candidate": candidate,
         "models": config.models,
