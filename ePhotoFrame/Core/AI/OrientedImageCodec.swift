@@ -214,6 +214,53 @@ public enum OrientedImageCodec {
         )
     }
 
+    /// 取得來源 CGImage 在直立方向下對應的高保真像素格式描述（不配置像素緩衝區）。
+    static func resolvePreservedFormat(
+        for rawImage: CGImage,
+        orientation: CGImagePropertyOrientation = .up
+    ) throws -> PreservedImageFormat {
+        let spec = try resolvePreservedSpec(for: rawImage, orientation: orientation)
+        let (bytesPerRow, overflow) = spec.width.multipliedReportingOverflow(by: spec.bytesPerPixel)
+        guard !overflow else {
+            throw OrientedImageCodecError.renderFailed
+        }
+        return PreservedImageFormat(
+            width: spec.width,
+            height: spec.height,
+            bytesPerRow: bytesPerRow,
+            bytesPerPixel: spec.bytesPerPixel,
+            bitsPerComponent: spec.bitsPerComponent,
+            colorSpace: spec.colorSpace,
+            bitmapInfo: spec.bitmapInfo
+        )
+    }
+
+    /// 依指定的直立高保真格式渲染任意 CGImage（不建立 CGImage，確保 Data 唯一持有可供原地合成）。
+    static func renderUprightBuffer(
+        _ image: CGImage,
+        orientation: CGImagePropertyOrientation = .up,
+        matching format: PreservedImageFormat
+    ) throws -> Data {
+        let swapsDimensions = (5...8).contains(orientation.rawValue)
+        let uprightSourceWidth = swapsDimensions ? image.height : image.width
+        let uprightSourceHeight = swapsDimensions ? image.width : image.height
+        let sameSize = uprightSourceWidth == format.width && uprightSourceHeight == format.height
+        let interpolationQuality: CGInterpolationQuality = sameSize ? .none : .high
+
+        return try renderRawBuffer(
+            image,
+            orientation: orientation,
+            targetWidth: format.width,
+            targetHeight: format.height,
+            region: nil,
+            colorSpace: format.colorSpace,
+            bitsPerComponent: format.bitsPerComponent,
+            bytesPerPixel: format.bytesPerPixel,
+            bitmapInfo: format.bitmapInfo,
+            interpolationQuality: interpolationQuality
+        ).bytes
+    }
+
     /// 保留來源 RGB 色彩空間與位深將原始 CGImage 渲染為直立位元組緩衝區（不建立 CGImage，確保 Data 唯一持有可供原地合成）。
     static func renderUprightBufferPreservingColor(
         _ rawImage: CGImage,
@@ -480,6 +527,13 @@ public enum OrientedImageCodec {
             throw OrientedImageCodecError.encodingFailed
         }
         return mutableData as Data
+    }
+
+    /// 解析原始影像資料的未旋轉 CGImage、EXIF 方向與格式識別碼（不預先轉為 8-bit 緩衝區）。
+    static func decodeRawSource(
+        from data: Data
+    ) throws -> (rawImage: CGImage, orientation: CGImagePropertyOrientation, sourceType: String?) {
+        try decodeRawImage(from: data)
     }
 
     private static func decodeRawImage(
