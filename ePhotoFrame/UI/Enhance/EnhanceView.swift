@@ -187,7 +187,7 @@ struct EnhanceView: View {
     }
 
     private func thumbnail(_ photo: Photo, width: CGFloat) -> some View {
-        EditorThumbnail(photo: photo)
+        PoseThumbnail(source: .original(photo))
             .id(photo.id)
             .frame(width: width, height: width * 0.75)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.element))
@@ -222,16 +222,17 @@ struct EnhanceView: View {
             }
         }
         .font(Theme.Typography.action)
-        .onChange(of: status + stages[index], initial: true) { _, value in
+        .onChange(of: session.stopping ? "正在停止修姿" : "\(status)，\(stages[index])", initial: true) { _, value in
             AccessibilityNotification.Announcement(value).post()
         }
         Text("停止後保留已選用的版本。已送出的請求仍可能收費。")
             .font(Theme.Typography.body).foregroundStyle(Theme.Text.secondary)
         Button(action: session.stop) {
-            Label("停止", systemImage: "stop.circle")
+            Label(session.stopping ? "正在停止…" : "停止", systemImage: "stop.circle")
                 .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
         }
         .buttonStyle(.bordered)
+        .disabled(session.stopping)
         .keyboardShortcut(.cancelAction)
     }
 

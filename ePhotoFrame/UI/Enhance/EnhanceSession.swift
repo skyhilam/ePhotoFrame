@@ -94,6 +94,7 @@ final class EnhanceSession {
     private(set) var notice: String?
     private(set) var review: PoseCandidateSet?
     private(set) var selectedID: UUID?
+    private(set) var stopping = false
     private var approval: PoseRunConsent?
     private var waiter: Task<PoseCandidateSet, Error>?
     private var running = false
@@ -215,6 +216,24 @@ final class EnhanceSession {
 
     private func process() async {
         guard let approval else { return }
+        // Consent covers the whole displayed batch. A change to a later photo
+        // must invalidate the plan before we spend even the first request.
+        if processed == 0 {
+            let live = Dictionary(uniqueKeysWithValues: library.photos.map { ($0.id, $0) })
+            for upload in uploads {
+                guard masterEnabled == library.aiSettings.masterEnabled,
+                      live[upload.id] == upload.photo else {
+                    fail(upload.photo, error: .settingsChanged)
+                    return
+                }
+            }
+        }
+        defer {
+            // Publish .checking only once the previous task has unwound. Otherwise
+            // SwiftUI's new .task can hit the running guard and never check again.
+            if stopping && phase == .processing { recheck(Self.stoppedNotice) }
+            stopping = false
+        }
         while let upload = current {
             guard phase == .processing, !Task.isCancelled else { return }
             let photo = upload.photo
@@ -231,7 +250,7 @@ final class EnhanceSession {
                 } onCancel: {
                     task.cancel()
                 }
-                guard phase == .processing, !Task.isCancelled else {
+                guard phase == .processing, !stopping, !Task.isCancelled else {
                     enhancer.discard(runID: set.runID)
                     return
                 }
@@ -258,7 +277,7 @@ final class EnhanceSession {
                 clearReview()
                 processed += 1
             } catch {
-                guard phase == .processing, !Task.isCancelled else { return }
+                guard phase == .processing, !stopping, !Task.isCancelled else { return }
                 handle(error, for: photo)
                 return
             }
@@ -362,7 +381,8 @@ final class EnhanceSession {
         clearReview()
         approval = nil
         if error == .routeUnavailable { route = nil }
-        let index = checking ? photos.firstIndex(where: { $0.id == photo.id }) ?? 0 : processed
+        let index = checking ? photos.firstIndex(where: { $0.id == photo.id }) ?? 0
+                             : uploads.firstIndex(where: { $0.id == photo.id }) ?? processed
         let position = "第 \(index + 1)／\(checking ? photos.count : uploads.count) 張"
         issue = Issue(photo: photo, photoPosition: position, error: error, duringCheck: checking, detail: detail)
         phase = .issue
@@ -388,10 +408,16 @@ final class EnhanceSession {
         recheck()
     }
 
+    private static let stoppedNotice = "已停止修姿。已選用的版本會保留，已送出的請求仍可能收費。"
+
     func stop() {
         guard phase != .completed else { return }
-        waiter?.cancel()
-        recheck("已停止修姿。已選用的版本會保留，已送出的請求仍可能收費。")
+        if let waiter {
+            stopping = true
+            waiter.cancel()
+        } else {
+            recheck(Self.stoppedNotice)
+        }
     }
 
     func discardAll() {

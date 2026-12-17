@@ -174,7 +174,7 @@ final class EnhancementRouteTests: XCTestCase {
             XCTAssertEqual(issue.needsKey, needsKey)
             XCTAssertEqual(issue.allowsRetry, retry)
             XCTAssertEqual(session.route?.isCustom, proxy)
-            let message = issue.summary + issue.suggestion
+            let message = issue.position + issue.reason + issue.suggestion
             for token in ["private-detail", "白名單", "proxy.example.invalid", GeminiEndpoint.officialHost, "https://"] {
                 XCTAssertFalse(message.contains(token))
             }

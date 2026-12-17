@@ -76,21 +76,9 @@ struct CandidateReviewView: View {
             session.select(candidate?.id)
         } label: {
             VStack(spacing: Theme.Space.xs) {
-                Group {
-                    if let candidate {
-                        if let image = candidate.thumbnail {
-                            Image(decorative: image, scale: 1).resizable().scaledToFit()
-                        } else {
-                            Image(systemName: "photo")
-                        }
-                    } else {
-                        EditorThumbnail(photo: photo)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: typeSize.isAccessibilitySize ? 112 : 92)
-                .background(.black)
-                .clipShape(shape)
+                PoseThumbnail(source: candidate.map { .candidate($0.thumbnail) } ?? .original(photo))
+                    .frame(height: typeSize.isAccessibilitySize ? 160 : 124)
+                    .clipShape(shape)
                 HStack(spacing: Theme.Space.xs) {
                     if selected { Image(systemName: "checkmark.circle.fill") }
                     Text(title)
@@ -143,5 +131,51 @@ struct CandidateReviewView: View {
         return set.remainingCount > 1
             ? "綜合姿勢改善、樣貌及場景的檢查結果，這張排在首位。"
             : "姿勢有變化，樣貌、身形和場景通過檢查。"
+    }
+}
+
+/// Keep the full frame visible in every slot. Only originals use the library
+/// cache. The candidate thumbnail belongs to the current review alone.
+struct PoseThumbnail: View {
+    enum Source {
+        case original(Photo)
+        case candidate(CGImage?)
+    }
+
+    let source: Source
+    @Environment(LibraryStore.self) private var library
+    @State private var original: CGImage?
+    @State private var failed = false
+
+    var body: some View {
+        Color.black.overlay {
+            switch source {
+            case .candidate(let image):
+                fitted(image)
+            case .original(let photo):
+                if original != nil || failed {
+                    fitted(original)
+                } else {
+                    ProgressView().tint(Theme.Accent.gold)
+                        .task {
+                            let image = await EditorPreview.thumbnail(
+                                photo, showCurrentEdit: false, storage: library.storage
+                            )
+                            guard !Task.isCancelled else { return }
+                            original = image
+                            failed = image == nil
+                        }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func fitted(_ image: CGImage?) -> some View {
+        if let image {
+            Image(decorative: image, scale: 1).resizable().scaledToFit()
+        } else {
+            Image(systemName: "exclamationmark.triangle")
+                .accessibilityLabel("無法載入縮圖")
+        }
     }
 }

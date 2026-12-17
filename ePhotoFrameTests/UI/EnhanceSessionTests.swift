@@ -93,6 +93,7 @@ final class EnhanceSessionTests: XCTestCase {
         await session.run()
         XCTAssertEqual(session.issue?.error, .settingsChanged)
         XCTAssertEqual(session.issue?.photo.id, photos[1].id)
+        XCTAssertEqual(session.issue?.photoPosition, "第 2／2 張")
         await assertRequestCount(0)
         XCTAssertTrue(enhancer.candidateStore.storedRunIDs().isEmpty)
     }
@@ -140,6 +141,64 @@ final class EnhanceSessionTests: XCTestCase {
         XCTAssertEqual(LibraryStore(storage: library.storage).photos[1].processedFilename, name)
         XCTAssertEqual(PendingSendStore(storage: library.storage).load(), .none)
         XCTAssertTrue(enhancer.candidateStore.storedRunIDs().isEmpty)
+    }
+
+    func testAdoptedPoseMatchesPreviewAndSendPlanImmediatelyAndAfterReopening() async throws {
+        let photos = try library.add(imageDataList: [original, original, original])
+        let id = photos[1].id
+        let session = makeSession(.single(id))
+        try await start(session)
+        try await adopt(session)
+        let saved = try XCTUnwrap(session.results[id]?.edit)
+
+        for store in [try XCTUnwrap(library), LibraryStore(storage: library.storage)] {
+            let photo = try XCTUnwrap(store.photos.first { $0.id == id })
+            XCTAssertEqual(photo.processedFilename, saved.processedFilename)
+            let preview = await EditorPreview.load(
+                photo, masterEnabled: store.aiSettings.masterEnabled, storage: store.storage
+            )
+            XCTAssertTrue(preview.matchesSettings)
+            XCTAssertEqual(preview.result, .reusedCached)
+            XCTAssertTrue(preview.display === preview.processed)
+            let plan = SendPlan(library: store)
+            await plan.loadVersions()
+            XCTAssertTrue(plan.versionsReady)
+            XCTAssertEqual(plan.matchingCount, 1)
+            XCTAssertEqual(plan.oldCount, 0)
+            plan.useExistingEdits()
+            XCTAssertEqual(plan.selectedEdits, [id: photo])
+            XCTAssertEqual(plan.destinationSummary, "原相 2 張 · 修圖 1 張")
+        }
+        await assertRequestCount(3)
+    }
+
+    func testPreviewRequiresMatchingPoseSignatureAndOriginalFingerprintForEveryIntent() async throws {
+        let storage = library.storage
+        var photo = try library.add(imageDataList: [original])[0]
+        for intent in PoseIntent.allCases {
+            photo.options.poseIntent = intent
+            let fingerprint = EnhancementCoordinator.makePoseFingerprint(originalData: original, intent: intent)
+            photo.processedFilename = try storage.saveProcessed(
+                data: corrected, photoID: photo.id, fingerprint: fingerprint, fileExtension: "png"
+            )
+            photo.processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(intent: intent))
+            photo.processedFingerprint = fingerprint
+            let current = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+            XCTAssertEqual(current.result, .reusedCached, intent.title)
+
+            photo.processedFingerprint = EnhancementCoordinator.makePoseFingerprint(originalData: corrected, intent: intent)
+            let replaced = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+            XCTAssertEqual(replaced.result, .stale)
+            XCTAssertTrue(replaced.display === replaced.original)
+
+            photo.processedFingerprint = fingerprint
+            let other: PoseIntent = intent == .posture ? .arrange : .posture
+            photo.processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(intent: other))
+            let mismatched = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+            XCTAssertEqual(mismatched.result, .stale)
+            XCTAssertNotNil(mismatched.processed)
+        }
+        await assertRequestCount(0)
     }
 
     func testBatchAddsMixedLimitsAndExcludesDisabledCachedAndNewPhotos() async throws {
@@ -391,6 +450,8 @@ final class EnhanceSessionTests: XCTestCase {
                     XCTAssertEqual(session.current?.id, photos[1].id)
                     XCTAssertEqual(session.stage, .editing)
                     session.stop()
+                    // The next check must not begin until this request unwinds.
+                    XCTAssertEqual(session.phase, .processing)
                 }
                 try await Task.sleep(for: .milliseconds(50))
             }
