@@ -26,7 +26,7 @@ extension EnhancementSkipReason {
         case .noPersonDetected: "未偵測到人物"
         case .multiplePeople: "偵測到多人，目前只支援單人相片"
         case .faceUnclear: "無法確認頭面位置，請選頭面清晰的單人相片"
-        case .noEditableBody: "肩膊以下可調整的範圍不足"
+        case .noEditableBody: "看不清人物姿勢，請選身體和關節較清晰的相片"
         case .detectionUnavailable: "本機無法辨識這張相片，請稍後再試"
         }
     }
@@ -211,7 +211,8 @@ private struct ComparisonSlider: View {
 
     var body: some View {
         PhotoSplit(original: original, processed: processed, split: $split)
-            .aspectRatio(4 / 3, contentMode: .fit)
+            .aspectRatio(max(0.75, CGFloat(original.width) / CGFloat(original.height)), contentMode: .fit)
+            .frame(maxHeight: 560)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
             .focusable()
             .onKeyPress(.leftArrow) { adjust(-0.1); return .handled }

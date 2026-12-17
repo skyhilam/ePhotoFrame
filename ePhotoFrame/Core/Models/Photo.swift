@@ -9,10 +9,10 @@ public enum ProcessedOrigin: Codable, Equatable, Hashable, Sendable {
 
 /// 用作比對受保護修姿版本是否符合目前設定與管線的輕量字串簽名（無需雜湊原圖）。
 public enum ProtectedPoseSignature {
-    public static func make(
+    static func make(
         styles: Set<PoseStyle>,
-        pipelineVersion: Int = EnhancementCoordinator.pipelineVersion,
-        promptVersion: Int = PromptBuilder.version,
+        pipelineVersion: Int = 3,
+        promptVersion: Int = 3,
         model: String = GeminiImageClient.modelName,
         revision: String = GeminiImageClient.apiRevision
     ) -> String {
@@ -105,13 +105,6 @@ public struct Photo: Codable, Identifiable, Equatable, Hashable, Sendable {
             if let activeIntent = options.activePoseIntent,
                signature == ProtectedPoseSignature.make(intent: activeIntent) {
                 return processedFilename
-            }
-            if options.poseIntent == .posture {
-                let activeStyles = options.activePoseStyles
-                if !activeStyles.isEmpty,
-                   signature == ProtectedPoseSignature.make(styles: activeStyles) {
-                    return processedFilename
-                }
             }
             return nil
         case .legacyLocal, .none:

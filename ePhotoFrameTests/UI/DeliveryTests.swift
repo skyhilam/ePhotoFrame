@@ -38,11 +38,11 @@ final class DeliveryTests: XCTestCase {
 
     private func installMatchingEdits() throws {
         let edited = TestFixtures.makeImageData(width: 64, height: 48, color: .yellow)
-        let signature = ProtectedPoseSignature.make(styles: [.posture])
+        let signature = ProtectedPoseSignature.make(intent: .posture)
         for photo in library.photos {
             let data = try library.storage.loadOriginalData(filename: photo.originalFilename)
-            let fingerprint = EnhancementCoordinator.makeFingerprint(
-                originalData: data, effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
+            let fingerprint = EnhancementCoordinator.makePoseFingerprint(
+                originalData: data, intent: .posture
             )
             let name = try library.storage.saveProcessed(
                 data: edited, photoID: photo.id, fingerprint: fingerprint, fileExtension: "jpg"
@@ -438,13 +438,13 @@ final class DeliveryTests: XCTestCase {
 
         let senderProbe = SendIsolationProbe(library: senderLibrary)
         senderLibrary.setOption(photo: photos[2].id, option: .pose, value: false)
-        let signature = ProtectedPoseSignature.make(styles: [.posture])
+        let signature = ProtectedPoseSignature.make(intent: .posture)
         for idx in [0, 1, 3] {
             let photo = senderLibrary.photos[idx]
             let origData = try senderStorage.loadOriginalData(filename: photo.originalFilename)
-            let fp = EnhancementCoordinator.makeFingerprint(
+            let fp = EnhancementCoordinator.makePoseFingerprint(
                 originalData: origData,
-                effectiveOptions: EnhancementOptions(pose: true, poseStyles: [.posture])
+                intent: .posture
             )
             let procData = idx == 0 ? proc1Data : (idx == 1 ? proc2Data : proc4Data)
             let procName = try senderStorage.saveProcessed(
@@ -1258,8 +1258,8 @@ final class DeliveryTests: XCTestCase {
         let protectedProcData = TestFixtures.makeImageData(width: 80, height: 60, color: .magenta)
 
         let legacyFP = "legacy-merged-fp"
-        let nilOriginFP = EnhancementCoordinator.makeFingerprint(originalData: orig1, steps: [.pose([.posture])])
-        let protectedFP = EnhancementCoordinator.makeFingerprint(originalData: orig2, steps: [.pose([.posture])])
+        let nilOriginFP = EnhancementCoordinator.makePoseFingerprint(originalData: orig1, intent: .posture)
+        let protectedFP = EnhancementCoordinator.makePoseFingerprint(originalData: orig2, intent: .posture)
 
         let proc0Name = try storage.saveProcessed(data: legacyProcData, photoID: added[0].id, fingerprint: legacyFP, fileExtension: "jpg")
         let proc1Name = try storage.saveProcessed(data: nilOriginProcData, photoID: added[1].id, fingerprint: nilOriginFP, fileExtension: "jpg")
@@ -1274,7 +1274,7 @@ final class DeliveryTests: XCTestCase {
         updatedPhotos[1].processedOrigin = nil
         updatedPhotos[2].processedFilename = proc2Name
         updatedPhotos[2].processedFingerprint = protectedFP
-        updatedPhotos[2].processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(styles: [.posture]))
+        updatedPhotos[2].processedOrigin = .protectedPose(signature: ProtectedPoseSignature.make(intent: .posture))
         try storage.save(LibraryManifest(
             selectedPhotoID: senderLibrary.selectedPhotoID,
             aiSettings: senderLibrary.aiSettings,
@@ -1383,6 +1383,146 @@ final class DeliveryTests: XCTestCase {
 
         await senderProbe.assertIdle()
         await reopenedProbe.assertIdle()
+    }
+
+    func testDeliveryIgnoresUnselectedAndDiscardedCandidatesAndPreservesIntentAndResume() async throws {
+        let setup = try makeNearbyLibraries(prefix: "CandidateIso")
+        let senderStorage = setup.senderLibrary.storage
+        let candidateStore = PoseCandidateStore(baseDirectory: setup.senderDir)
+        let candidateData = TestFixtures.makeImageData(width: 140, height: 105, color: .systemRed, format: .png)
+        let adoptedRedesignData = TestFixtures.makeImageData(width: 96, height: 72, color: .systemGreen, format: .png)
+        let legacyV3Data = TestFixtures.makeImageData(width: 80, height: 60, color: .systemPurple, format: .png)
+
+        let extraOrig = TestFixtures.makeImageData(width: 64, height: 48, color: .systemTeal)
+        _ = try setup.senderLibrary.add(imageDataList: [extraOrig])
+        let photos = setup.senderLibrary.photos // 4 photos
+        let senderProbe = SendIsolationProbe(library: setup.senderLibrary)
+
+        let orig0 = try senderStorage.loadOriginalData(filename: photos[0].originalFilename)
+        let orig1 = try senderStorage.loadOriginalData(filename: photos[1].originalFilename)
+        let orig2 = try senderStorage.loadOriginalData(filename: photos[2].originalFilename)
+        let orig3 = try senderStorage.loadOriginalData(filename: photos[3].originalFilename)
+
+        // p0: 未修圖 + 未選候選暫存 -> 應傳送 orig0
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: photos[0].id,
+            intent: .posture,
+            originalFilename: photos[0].originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: orig0),
+            masterEnabled: true,
+            options: photos[0].options,
+            route: .direct,
+            pngData: candidateData
+        )
+
+        // p1: 已正式採用 .redesign v4 + 未選候選暫存 -> 應傳送 adoptedRedesignData
+        setup.senderLibrary.setPoseIntent(photo: photos[1].id, enabled: true, intent: .redesign)
+        let fp1 = EnhancementCoordinator.makePoseFingerprint(originalData: orig1, intent: .redesign)
+        let proc1Name = try senderStorage.saveProcessed(data: adoptedRedesignData, photoID: photos[1].id, fingerprint: fp1, fileExtension: "png")
+        setup.senderLibrary.attachProtectedPoseResult(
+            photoID: photos[1].id,
+            processedFilename: proc1Name,
+            fingerprint: fp1,
+            signature: ProtectedPoseSignature.make(intent: .redesign)
+        )
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: photos[1].id,
+            intent: .redesign,
+            originalFilename: photos[1].originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: orig1),
+            masterEnabled: true,
+            options: setup.senderLibrary.photos[1].options,
+            route: .direct,
+            pngData: candidateData
+        )
+
+        // p2: 未修圖 + 已放棄候選暫存 -> 應傳送 orig2
+        let discardedRun = UUID()
+        _ = try candidateStore.saveCandidate(
+            runID: discardedRun,
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: photos[2].id,
+            intent: .posture,
+            originalFilename: photos[2].originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: orig2),
+            masterEnabled: true,
+            options: photos[2].options,
+            route: .direct,
+            pngData: candidateData
+        )
+        candidateStore.discard(runID: discardedRun)
+
+        // p3: 舊 v3 簽名 + 未選候選暫存 -> 使用已有修圖不自動採用，應傳送 orig3
+        let proc3Name = try senderStorage.saveProcessed(data: legacyV3Data, photoID: photos[3].id, fingerprint: "fp-v3", fileExtension: "png")
+        setup.senderLibrary.attachProtectedPoseResult(
+            photoID: photos[3].id,
+            processedFilename: proc3Name,
+            fingerprint: "fp-v3",
+            signature: ProtectedPoseSignature.make(styles: [.posture])
+        )
+        _ = try candidateStore.saveCandidate(
+            runID: UUID(),
+            candidateID: UUID(),
+            proposalIndex: 0,
+            photoID: photos[3].id,
+            intent: .posture,
+            originalFilename: photos[3].originalFilename,
+            originalDigest: EnhancementCoordinator.sha256Hex(for: orig3),
+            masterEnabled: true,
+            options: setup.senderLibrary.photos[3].options,
+            route: .direct,
+            pngData: candidateData
+        )
+
+        let plan = SendPlan(library: setup.senderLibrary)
+        await plan.loadVersions()
+        XCTAssertEqual(plan.matchingCount, 1)
+        XCTAssertEqual(plan.oldCount, 1)
+        plan.useExistingEdits()
+        XCTAssertEqual(plan.destinationSummary, "原相 3 張 · 修圖 1 張")
+
+        let pair = try await connectNearbyPair(
+            senderLibrary: setup.senderLibrary,
+            receiverLibrary: setup.receiverLibrary
+        )
+        var manifestedPayloads: [SyncPayload] = []
+        pair.network.onSentManifest = { manifestedPayloads.append($0) }
+
+        let delivery1 = Delivery()
+        delivery1.select(.nearbyPeer(pair.peer), photos: plan.photos)
+        try await acceptAndAwaitNearbySend(receiverSession: pair.receiver, expectedInvitationCount: 4) {
+            await delivery1.send(plan: plan, session: pair.sender)
+        }
+
+        XCTAssertTrue(delivery1.fullyConfirmed)
+        XCTAssertEqual(manifestedPayloads.count, 1)
+        let sentItems = manifestedPayloads[0].items
+        XCTAssertEqual(sentItems.map(\.variant), [.original, .processed, .original, .original])
+        XCTAssertEqual(
+            sentItems.map(\.sha256),
+            [
+                SyncPayload.sha256Hex(for: orig0),
+                SyncPayload.sha256Hex(for: adoptedRedesignData),
+                SyncPayload.sha256Hex(for: orig2),
+                SyncPayload.sha256Hex(for: orig3)
+            ]
+        )
+
+        // 接收端 .received 語義不變（即使接收端關閉自然修姿）
+        XCTAssertEqual(setup.receiverLibrary.photos.count, 4)
+        XCTAssertEqual(setup.receiverLibrary.photos[1].processedOrigin, .received)
+        setup.receiverLibrary.setOption(photo: setup.receiverLibrary.photos[1].id, option: .pose, value: false)
+        XCTAssertNotNil(setup.receiverLibrary.photos[1].defaultProcessedFilename(masterEnabled: true))
+        XCTAssertNil(setup.receiverLibrary.photos[1].defaultProcessedFilename(masterEnabled: false))
+
+        await senderProbe.assertIdle()
     }
 
     private func waitUntil(

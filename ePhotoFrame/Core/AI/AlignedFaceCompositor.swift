@@ -26,7 +26,7 @@ public struct AlignedFaceCompositorResult: Sendable {
     public let pngData: Data
     public let didCompositeFace: Bool
     public let skipReason: AlignedFaceCompositeSkipReason?
-    public let compositePixelBounds: ProtectedPoseCompositor.PixelRect?
+    public let compositePixelBounds: OrientedImageCodec.PixelRect?
     public let postCompositeFaceMetrics: FaceFidelityMetrics
     public let outputDimensions: ImageDimensions
     public let outputBitsPerComponent: Int
@@ -36,7 +36,7 @@ public struct AlignedFaceCompositorResult: Sendable {
         pngData: Data,
         didCompositeFace: Bool,
         skipReason: AlignedFaceCompositeSkipReason?,
-        compositePixelBounds: ProtectedPoseCompositor.PixelRect?,
+        compositePixelBounds: OrientedImageCodec.PixelRect?,
         postCompositeFaceMetrics: FaceFidelityMetrics,
         outputDimensions: ImageDimensions,
         outputBitsPerComponent: Int,
@@ -215,7 +215,7 @@ public enum AlignedFaceCompositor {
 
         var didComposite = false
         var finalSkipReason = skipReason
-        var compositeBounds: ProtectedPoseCompositor.PixelRect? = nil
+        var compositeBounds: OrientedImageCodec.PixelRect? = nil
 
         // 4. 若符合條件，計算眉至下巴（不含頸與髮際）之原相凸包，對齊至候選新臉位置並局部渲染原相臉區後就地合成
         if finalSkipReason == nil {
@@ -332,8 +332,8 @@ public enum AlignedFaceCompositor {
 
     struct CompositePlan {
         let candInnerFacePolygon: [PoseFidelityEvaluator.Vec2]
-        let candDestBounds: ProtectedPoseCompositor.PixelRect
-        let origSourceRegion: ProtectedPoseCompositor.PixelRect
+        let candDestBounds: OrientedImageCodec.PixelRect
+        let origSourceRegion: OrientedImageCodec.PixelRect
         let candToOrig: PoseFidelityEvaluator.SimilarityTransform2D
     }
 
@@ -400,7 +400,7 @@ public enum AlignedFaceCompositor {
         let maxX = min(width, Int(ceil(hull.map(\.x).max() ?? 0)))
         let minY = max(0, Int(floor(hull.map(\.y).min() ?? 0)))
         let maxY = min(height, Int(ceil(hull.map(\.y).max() ?? 0)))
-        let destBounds = ProtectedPoseCompositor.PixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+        let destBounds = OrientedImageCodec.PixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
         guard destBounds.width > 2, destBounds.height > 2 else {
             return nil
         }
@@ -417,7 +417,7 @@ public enum AlignedFaceCompositor {
         let oMaxX = min(width, Int(ceil((mappedOrigCorners.map(\.x).max() ?? 0) + 3.0)))
         let oMinY = max(0, Int(floor((mappedOrigCorners.map(\.y).min() ?? 0) - 3.0)))
         let oMaxY = min(height, Int(ceil((mappedOrigCorners.map(\.y).max() ?? 0) + 3.0)))
-        let origSourceRegion = ProtectedPoseCompositor.PixelRect(minX: oMinX, minY: oMinY, maxX: oMaxX, maxY: oMaxY)
+        let origSourceRegion = OrientedImageCodec.PixelRect(minX: oMinX, minY: oMinY, maxX: oMaxX, maxY: oMaxY)
         guard origSourceRegion.width > 2, origSourceRegion.height > 2 else {
             return nil
         }
@@ -560,7 +560,7 @@ public enum AlignedFaceCompositor {
         origRegionOriginX: Int,
         origRegionOriginY: Int,
         candPolygon: [PoseFidelityEvaluator.Vec2],
-        destBounds: ProtectedPoseCompositor.PixelRect,
+        destBounds: OrientedImageCodec.PixelRect,
         candToOrig: PoseFidelityEvaluator.SimilarityTransform2D
     ) {
         let width = destFormat.width
@@ -674,7 +674,7 @@ public enum AlignedFaceCompositor {
         origRegionOriginX: Int,
         origRegionOriginY: Int,
         candPolygon: [PoseFidelityEvaluator.Vec2],
-        destBounds: ProtectedPoseCompositor.PixelRect,
+        destBounds: OrientedImageCodec.PixelRect,
         candToOrig: PoseFidelityEvaluator.SimilarityTransform2D,
         maxChannelValue: Double
     ) -> (gains: SIMD3<Double>, offsets: SIMD3<Double>) {
@@ -782,7 +782,7 @@ public enum AlignedFaceCompositor {
         let minY = max(0, Int(floor((1.0 - (candidateFace.boundingBox.maxY + padH)) * CGFloat(format.height))))
         let maxY = min(format.height, Int(ceil((1.0 - (candidateFace.boundingBox.minY - padH)) * CGFloat(format.height))))
 
-        let region = ProtectedPoseCompositor.PixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+        let region = OrientedImageCodec.PixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
         guard region.width >= 8, region.height >= 8 else {
             throw AlignedFaceCompositorError.postCompositeVerificationFailed
         }

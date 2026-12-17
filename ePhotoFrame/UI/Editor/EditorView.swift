@@ -4,6 +4,9 @@ struct EditorView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var stripHeight: CGFloat = 60
+    @State private var controlsHeight: CGFloat = 224
+    @State private var sendBarHeight: CGFloat = 84
 
     static let importNote = "匯入只存本機，不會自動修姿或傳送。"
 
@@ -42,16 +45,22 @@ struct EditorView: View {
                         .padding(.top, Theme.Space.xl)
                     } else {
                         VStack(spacing: Theme.Space.md) {
-                            // Leave room above the pinned send bar for the full start button.
-                            let reserve = Theme.Space.editorControls + (resumeTitle == nil ? 0 : Theme.Space.resumeRow)
+                            // Measure wrapping, batch totals and resume actions. Leave a gap
+                            // between Start and the send bar even when the selected mode changes.
+                            let reserve = stripHeight + controlsHeight + sendBarHeight
+                                + 2 * Theme.Space.sm + 2 * Theme.Space.md
                             let available = max(3 * Theme.Space.tap, geometry.size.height - reserve)
                             gallery(width: width, wide: false, maxHeight: inlineActions ? nil : available)
-                            EnhancementCard(photo: photo, wide: false, enhance: enhance)
+                            CompactPoseControls(photo: photo, enhance: enhance)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }
                             if inlineActions {
                                 resumeButton
                                 sendButton
                                 roomButton(wide: true)
                             }
+                            Text(Self.importNote)
+                                .font(Theme.Typography.body)
+                                .foregroundStyle(Theme.Text.secondary)
                             privacyNote
                         }
                         .padding(.top, Theme.Space.sm)
@@ -75,6 +84,7 @@ struct EditorView: View {
                         .padding(.vertical, Theme.Space.md)
                         .background(.bar)
                         .overlay(alignment: .top) { Divider() }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sendBarHeight = $0 }
                     }
                 }
             } else {
@@ -127,10 +137,15 @@ struct EditorView: View {
                 .frame(height: min(width * 0.75, maxHeight ?? .infinity))
                 .shadow(color: Theme.Elevation.shadow, radius: Theme.Elevation.radius, y: 5)
             ThumbnailStrip(width: width, wide: wide, addPhotos: addPhotos, enhancing: enhancing)
-            Text(Self.importNote)
-                .font(Theme.Typography.detail)
-                .foregroundStyle(Theme.Text.secondary)
-                .multilineTextAlignment(.center)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                    if !wide { stripHeight = $0 }
+                }
+            if wide {
+                Text(Self.importNote)
+                    .font(Theme.Typography.detail)
+                    .foregroundStyle(Theme.Text.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .frame(width: width)
     }
@@ -138,7 +153,8 @@ struct EditorView: View {
     private var privacyNote: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Label("同步、傳送及輪播毋須開啟 AI 或設定 Key。", systemImage: "paperplane")
-            Label("按「開始修姿」並確認後，才會上傳原相至 Gemini 或你確認的代理。每張最多一次請求，可能收費。", systemImage: "lock.shield")
+            Label("「開始修姿」會先在本機免費檢查。你確認後，才會把原相、所需的姿勢引導圖及修圖結果直接或經自訂代理送到 Google Gemini。", systemImage: "lock.shield")
+            Label(RouteCopy.fees, systemImage: "number.circle")
         }
         .font(Theme.Typography.detail)
         .foregroundStyle(Theme.Text.secondary)
@@ -218,6 +234,146 @@ struct EditorView: View {
         .accessibilityLabel("客廳的 iPad，實景預覽")
         .accessibilityHint("全螢幕預覽這張相片在相框中的效果")
         .disabled(preview?.display == nil)
+    }
+}
+
+/// On a phone the mode, its cost and Start share the space above the send bar.
+/// The same selection as the iPad sidebar accounts for individual overrides.
+private struct CompactPoseControls: View {
+    @Environment(LibraryStore.self) private var library
+    @Environment(EditorEdits.self) private var edits
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var allPhotos = false
+    @State private var pending: Change?
+
+    let photo: Photo
+    let enhance: (EnhanceSession.Scope) -> Void
+
+    private enum Change {
+        case toggle(Bool)
+        case mode(PoseIntent)
+    }
+
+    var body: some View {
+        let options = allPhotos ? library.aiSettings.batchOptions : photo.options
+        let enabled = library.aiSettings.masterEnabled && options.hasAnyEnabled
+        let intent = options.poseIntent
+        let selection = EditorEnhancementSelection(library: library, allPhotos: allPhotos)
+        let customized = library.photos.filter(\.isCustomized).count
+        let header = typeSize > .large
+            ? AnyLayout(VStackLayout(spacing: Theme.Space.sm))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.md))
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            header {
+                Toggle("自然修姿", isOn: Binding(get: { enabled }, set: { request(.toggle($0)) }))
+                    .font(Theme.Typography.action)
+                    .toggleStyle(GallerySwitch())
+                    .fixedSize(horizontal: typeSize <= .large, vertical: true)
+                    .accessibilityHint(allPhotos ? "更改批次設定，不會上傳" : "只更改這張相片，不會上傳")
+                GallerySegments {
+                    GallerySegment(title: "這張相片", selected: !allPhotos) { allPhotos = false }
+                    GallerySegment(title: "全部 \(library.photos.count) 張", selected: allPhotos) { allPhotos = true }
+                        .accessibilityHint("按每張相片的設定批次修姿")
+                }
+            }
+            if enabled {
+                modes(intent)
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("\(intent.editorSummary) · \(intent.editorEstimate)")
+                    Text("\(intent.editorLimit)，可能收費")
+                        .foregroundStyle(Theme.Text.secondary)
+                }
+                .font(Theme.Typography.body.monospacedDigit())
+            } else {
+                Text("已保留 · \(intent.title)").foregroundStyle(Theme.Text.secondary)
+            }
+            if allPhotos && selection.scope != nil {
+                Text("整批最多 \(selection.maximumRequests) 次請求" + (customized > 0 ? "，已計入個別設定" : ""))
+                    .font(Theme.Typography.label.monospacedDigit())
+            }
+            if let reason = selection.disabledReason {
+                Text(reason).font(Theme.Typography.body).foregroundStyle(Theme.Text.secondary)
+            } else {
+                Label("先在本機免費檢查，確認後才上傳", systemImage: "lock.shield")
+                    .font(Theme.Typography.body)
+                    .foregroundStyle(Theme.Text.secondary)
+            }
+            Button {
+                let current = EditorEnhancementSelection(library: library, allPhotos: allPhotos)
+                if let scope = current.scope { enhance(scope) }
+            } label: {
+                Label(selection.title, systemImage: "wand.and.sparkles")
+                    .font(Theme.Typography.action)
+                    .padding(.vertical, Theme.Space.sm)
+                    .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                    .foregroundStyle(selection.scope == nil ? Theme.Text.secondary : Theme.Accent.gold)
+                    .background(Theme.Surface.inset, in: RoundedRectangle(cornerRadius: Theme.Radius.element))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selection.scope == nil)
+            .accessibilityHint(selection.disabledReason ?? "先在本機免費檢查，確認後才上傳")
+        }
+        .padding(Theme.Space.md)
+        .galleryPanel()
+        .alert("另有 \(customized) 張已個別設定，是否一併覆寫？",
+               isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+               presenting: pending) { change in
+            Button("只改未設定") { applyBatch(change, override: false) }
+            Button("全部覆寫", role: .destructive) { applyBatch(change, override: true) }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func modes(_ selection: PoseIntent) -> some View {
+        let layout = typeSize > .xLarge
+            ? AnyLayout(VStackLayout(spacing: Theme.Space.xs))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.xs))
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.element)
+        return layout {
+            ForEach(PoseIntent.allCases) { intent in
+                let selected = selection == intent
+                Button {
+                    request(.mode(intent))
+                } label: {
+                    HStack(spacing: Theme.Space.xs) {
+                        if selected { Image(systemName: "checkmark") }
+                        Text(intent.title).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(Theme.Typography.label)
+                    .frame(maxWidth: .infinity, minHeight: Theme.Space.tap)
+                    .foregroundStyle(selected ? Theme.Text.onGold : Theme.Text.primary)
+                    .background(selected ? Theme.Accent.gold : Theme.Surface.inset, in: shape)
+                    .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(intent.title)，\(intent.subtitle)")
+                .accessibilityValue("\(intent.editorEstimate)，\(intent.editorLimit)，可能收費")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint("只更改設定，不會上傳")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("修姿方式，單選")
+    }
+
+    private func request(_ change: Change) {
+        if allPhotos {
+            if library.photos.contains(where: \.isCustomized) { pending = change }
+            else { applyBatch(change, override: false) }
+        } else {
+            switch change {
+            case .toggle(let on): edits.changePhoto(photo, option: nil, enabled: on, in: library)
+            case .mode(let intent): edits.changePhotoPose(photo, intent: intent, in: library)
+            }
+        }
+    }
+
+    private func applyBatch(_ change: Change, override: Bool) {
+        switch change {
+        case .toggle(let on): edits.changeBatch(option: nil, enabled: on, override: override, in: library)
+        case .mode(let intent): edits.changeBatchPose(intent: intent, override: override, in: library)
+        }
     }
 }
 

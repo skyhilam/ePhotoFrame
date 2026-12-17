@@ -31,7 +31,7 @@ public enum EnhancementOptionKind: String, CaseIterable, Codable, Sendable, Iden
         case .expand:
             return "補齊背景，配合 4:3 相框比例"
         case .pose:
-            return "只調整肩膊以下姿勢，保留自然體態"
+            return "提供「矯正體態」、「優化擺姿」、「智能美姿」三種自然修姿模式"
         }
     }
 
@@ -43,45 +43,6 @@ public enum EnhancementOptionKind: String, CaseIterable, Codable, Sendable, Iden
             return "arrow.up.left.and.arrow.down.right"
         case .pose:
             return "figure.stand"
-        }
-    }
-}
-
-/// 單步有序 AI 修圖項目（目前生產路徑只會產生自然修姿；畫質修復與智能擴圖僅保留作舊資料與測試兼容）。
-public enum EnhancementStep: Equatable, Hashable, Sendable, Identifiable {
-    case quality
-    case expand
-    case pose(Set<PoseStyle>)
-
-    public var kind: EnhancementOptionKind {
-        switch self {
-        case .quality: return .quality
-        case .expand: return .expand
-        case .pose: return .pose
-        }
-    }
-
-    public var id: String { kind.rawValue }
-
-    /// 香港繁體中文顯示名稱。
-    public var title: String { kind.title }
-
-    /// 只有智能擴圖步驟需要向模型要求輸出 4:3 畫幅。
-    public var expandToFourByThree: Bool {
-        if case .expand = self { return true }
-        return false
-    }
-
-    /// 單步指紋組件；修姿樣式依 rawValue 排序，確保勾選次序不影響快取指紋。
-    public var fingerprintComponent: String {
-        switch self {
-        case .quality:
-            return "quality"
-        case .expand:
-            return "expand"
-        case .pose(let styles):
-            let sortedStyles = styles.map(\.rawValue).sorted().joined(separator: "+")
-            return sortedStyles.isEmpty ? "pose" : "pose:\(sortedStyles)"
         }
     }
 }
@@ -185,58 +146,12 @@ public enum PoseIntent: String, Codable, CaseIterable, Equatable, Hashable, Send
     }
 }
 
-/// 自然修姿可多選的獨立效果項目。
-public enum PoseStyle: String, CaseIterable, Codable, Sendable, Identifiable {
+/// 供舊版相簿資料解碼使用的過渡型別；現行修姿管線改用單選 `PoseIntent`。
+enum PoseStyle: String, CaseIterable, Codable, Sendable {
     case slim
     case posture
     case sculpt
     case arrange
-
-    public var id: String { rawValue }
-
-    /// 供介面顯示的組合規則簡短說明。
-    public static let combinationNote = "可自由多選或全關：只調整肩膊以下；同時選「自然顯瘦」與「明顯修身」會以較明顯強度修飾腰腹及四肢，不疊加過度；配搭修身時「矯正體姿」仍矯正寒背與圓肩；「優化擺姿」獨立運作。"
-
-    /// 香港繁體中文顯示名稱。
-    public var title: String {
-        switch self {
-        case .slim:
-            return "自然顯瘦"
-        case .posture:
-            return "矯正體姿"
-        case .sculpt:
-            return "明顯修身"
-        case .arrange:
-            return "優化擺姿"
-        }
-    }
-
-    /// 簡短說明文字。
-    public var subtitle: String {
-        switch self {
-        case .slim:
-            return "自然挺身、適度收腰腹，修飾手臂及腿部線條。"
-        case .posture:
-            return "改善寒背、圓肩及站姿，只調整肩膊以下；未選修身時保持原有身形。"
-        case .sculpt:
-            return "腰線更俐落、腿部修長、時尚人像比例，仍要自然可信。"
-        case .arrange:
-            return "微調手腳位置及重心，保留原有視角和動作意圖。"
-        }
-    }
-
-    public var systemImageName: String {
-        switch self {
-        case .slim:
-            return "figure"
-        case .posture:
-            return "figure.stand"
-        case .sculpt:
-            return "wand.and.sparkles"
-        case .arrange:
-            return "figure.arms.open"
-        }
-    }
 }
 
 /// 每張相片或批量的 AI 修圖項目開關；預設只開啟自然修姿並選用最低檔「矯正體態」（高清與擴圖欄位僅保留作舊資料解碼與寫回兼容）。
@@ -244,21 +159,18 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
     public var quality: Bool
     public var expand: Bool
     public var pose: Bool
-    public var poseStyles: Set<PoseStyle>
     public var poseIntent: PoseIntent
 
     public static let `default` = EnhancementOptions(
         quality: false,
         expand: false,
         pose: true,
-        poseStyles: [.posture],
         poseIntent: .posture
     )
     public static let allOff = EnhancementOptions(
         quality: false,
         expand: false,
         pose: false,
-        poseStyles: [.posture],
         poseIntent: .posture
     )
 
@@ -266,13 +178,11 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         quality: Bool = false,
         expand: Bool = false,
         pose: Bool = true,
-        poseStyles: Set<PoseStyle> = [.posture],
         poseIntent: PoseIntent = .posture
     ) {
         self.quality = quality
         self.expand = expand
         self.pose = pose
-        self.poseStyles = poseStyles
         self.poseIntent = poseIntent
     }
 
@@ -289,22 +199,14 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         let quality = try container.decodeIfPresent(Bool.self, forKey: .quality) ?? false
         let expand = try container.decodeIfPresent(Bool.self, forKey: .expand) ?? false
         let pose = try container.decode(Bool.self, forKey: .pose)
-        // 舊版沒有 poseIntent 或遇上不明字串時一律回落最低檔 .posture，並同步將 poseStyles 正規化為 [.posture]，
-        // 確保升級後首次開啟與重開後的指令、簽名及指紋一致；已附有效 poseIntent 的存檔則保留目前尚未退役的樣式。
+        // 舊版沒有 poseIntent 或遇上不明字串時一律回落最低檔 .posture，舊 poseStyles 僅於解碼期驗證後忽略。
+        _ = try? container.decodeIfPresent(Set<PoseStyle>.self, forKey: .poseStyles)
         let decodedIntentRaw = try container.decodeIfPresent(String.self, forKey: .poseIntent)
-        let decodedIntent = decodedIntentRaw.flatMap(PoseIntent.init(rawValue:))
-        let poseIntent = decodedIntent ?? .posture
-        let decodedStyles = try container.decodeIfPresent(Set<PoseStyle>.self, forKey: .poseStyles)
-        let poseStyles: Set<PoseStyle> = if decodedIntent != nil, let decodedStyles, !decodedStyles.isEmpty {
-            decodedStyles
-        } else {
-            [.posture]
-        }
+        let poseIntent = decodedIntentRaw.flatMap(PoseIntent.init(rawValue:)) ?? .posture
         self.init(
             quality: quality,
             expand: expand,
             pose: pose,
-            poseStyles: poseStyles,
             poseIntent: poseIntent
         )
     }
@@ -314,10 +216,6 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         try container.encode(quality, forKey: .quality)
         try container.encode(expand, forKey: .expand)
         try container.encode(pose, forKey: .pose)
-        // 第 4 部分退役舊樣式多選介面之前，如實寫出目前的 poseStyles（空集回落 ["posture"]，依 rawValue 排序）。
-        let stylesToEncode = (poseStyles.isEmpty ? [PoseStyle.posture] : Array(poseStyles))
-            .sorted { $0.rawValue < $1.rawValue }
-        try container.encode(stylesToEncode, forKey: .poseStyles)
         try container.encode(poseIntent, forKey: .poseIntent)
     }
 
@@ -338,11 +236,6 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         }
     }
 
-    /// 實際會生效的修姿選項；總開關關閉時回傳空集，保留原本記憶中的組合。
-    public var activePoseStyles: Set<PoseStyle> {
-        pose ? poseStyles : []
-    }
-
     /// 實際會生效的互斥修姿意圖；總開關關閉時回傳 `nil`，保留原本記憶中的檔位。
     public var activePoseIntent: PoseIntent? {
         pose ? poseIntent : nil
@@ -352,19 +245,9 @@ public struct EnhancementOptions: Codable, Equatable, Hashable, Sendable {
         activePoseIntent != nil
     }
 
-    /// 展開目前有效的修圖步驟；高清與擴圖已停用，因此只會產生 `[.pose(activePoseStyles)]` 或 `[]`。
-    public var orderedSteps: [EnhancementStep] {
-        let styles = activePoseStyles
-        return styles.isEmpty ? [] : [.pose(styles)]
-    }
-
-    /// 用作指紋計算的穩定字串表示（包含意圖、步驟次序、修姿樣式排序及 Prompt 版本）。
+    /// 用作指紋計算的穩定字串表示（包含意圖與新版編輯提示詞版本）。
     public var fingerprintComponent: String {
-        let steps = orderedSteps
-        let stepsComponent = steps.isEmpty
-            ? "none"
-            : steps.map(\.fingerprintComponent).joined(separator: ">")
         let intentComponent = activePoseIntent?.rawValue ?? "none"
-        return "intent=\(intentComponent);steps=\(stepsComponent);pv=\(PromptBuilder.version)"
+        return "intent=\(intentComponent);epv=\(PoseEditPromptBuilder.promptVersion)"
     }
 }

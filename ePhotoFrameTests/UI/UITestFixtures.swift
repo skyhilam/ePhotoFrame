@@ -32,20 +32,20 @@ extension TestFixtures {
 @MainActor
 final class SendIsolationProbe {
     private let client = RecordingImageEnhancingClient()
-    private let detector = ControllablePoseSubjectDetector.noPerson
+    private let analyzer = ControllablePoseBodyAnalyzer(analysis: PoseAnalysisFixtures.makeAnalysis(faces: [], bodies: []))
     private let coordinator: EnhancementCoordinator
 
     init(library: LibraryStore) {
         coordinator = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: UnexpectedKeyStore(), routeStore: UnexpectedEndpointStore(),
-            planner: EnhancementPlanner(subjectDetector: detector), client: client
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer), client: client
         )
     }
 
     func assertIdle(file: StaticString = #filePath, line: UInt = #line) async {
         let calls = await client.calls
         XCTAssertTrue(calls.isEmpty, file: file, line: line)
-        XCTAssertEqual(detector.callCount, 0, file: file, line: line)
+        XCTAssertEqual(analyzer.callCount, 0, file: file, line: line)
     }
 }
 

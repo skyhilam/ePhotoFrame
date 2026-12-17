@@ -48,7 +48,9 @@ enum TestFixtures {
         rightBackgroundColor: UIColor? = nil,
         headColor: UIColor = UIColor(red: 0.92, green: 0.76, blue: 0.65, alpha: 1.0),
         bodyColor: UIColor = UIColor(red: 0.22, green: 0.52, blue: 0.36, alpha: 1.0),
-        regions: PoseProtectionRegions = PoseSubjectDetection.defaultRegions,
+        faceBox: CGRect = PoseSubjectDetection.defaultFaceBox,
+        headBox: CGRect = PoseSubjectDetection.defaultHeadBox,
+        bodyBox: CGRect = PoseSubjectDetection.defaultBodyBox,
         format: TestImageFormat = .png
     ) -> Data {
         let rendererFormat = UIGraphicsImageRendererFormat()
@@ -69,15 +71,15 @@ enum TestFixtures {
                 cg.fill(CGRect(x: width / 2, y: 0, width: width - (width / 2), height: height))
             }
 
-            let bodyRect = topDownRect(fromVisionNormalized: regions.editableBodyBox, width: width, height: height)
+            let bodyRect = topDownRect(fromVisionNormalized: bodyBox, width: width, height: height)
             bodyColor.setFill()
             cg.fill(bodyRect)
 
-            let headRect = topDownRect(fromVisionNormalized: regions.protectedBox, width: width, height: height)
+            let headRect = topDownRect(fromVisionNormalized: headBox, width: width, height: height)
             headColor.setFill()
             cg.fill(headRect)
 
-            let faceRect = topDownRect(fromVisionNormalized: regions.faceBox, width: width, height: height)
+            let faceRect = topDownRect(fromVisionNormalized: faceBox, width: width, height: height)
             UIColor(red: 0.85, green: 0.60, blue: 0.50, alpha: 1.0).setFill()
             cg.fill(faceRect.insetBy(dx: 2, dy: 2))
         }
@@ -173,7 +175,7 @@ enum TestFixtures {
             cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
 
             // 高對比度條紋衣服（軀幹）
-            let bodyRect = topDownRect(fromVisionNormalized: PoseSubjectDetection.defaultRegions.editableBodyBox, width: width, height: height)
+            let bodyRect = topDownRect(fromVisionNormalized: PoseSubjectDetection.defaultBodyBox, width: width, height: height)
             UIColor(red: 0.16, green: 0.44, blue: 0.32, alpha: 1.0).setFill()
             cg.fill(bodyRect)
             UIColor.white.setFill()
@@ -275,21 +277,14 @@ enum TestFixtures {
 
 extension PoseSubjectDetection {
     static let defaultFaceBox = CGRect(x: 0.40, y: 0.66, width: 0.20, height: 0.18)
+    static let defaultHeadBox = CGRect(x: 0.33, y: 0.58, width: 0.34, height: 0.36)
+    static let defaultBodyBox = CGRect(x: 0.18, y: 0.05, width: 0.64, height: 0.50)
     static let defaultHumanBox = CGRect(x: 0.22, y: 0.08, width: 0.56, height: 0.84)
 
     static let defaultSingleSubject = PoseSubjectDetection(
         faces: [DetectedSubjectBox(boundingBox: defaultFaceBox, confidence: 0.96)],
         humans: [DetectedSubjectBox(boundingBox: defaultHumanBox, confidence: 0.95)]
     )
-
-    static var defaultRegions: PoseProtectionRegions {
-        switch PoseSubjectEligibility.evaluate(defaultSingleSubject) {
-        case .eligible(let regions):
-            return regions
-        case .skipped:
-            fatalError("Default single subject must be eligible")
-        }
-    }
 }
 
 /// 攔截 URLSession 請求的 mock protocol，確保所有測試不連真實網絡。
@@ -473,192 +468,6 @@ final class ControllablePoseSubjectDetector: PoseSubjectDetecting, @unchecked Se
     }
 }
 
-/// 與未更新範圍測試相容的偵測器包裝，底層採用新的 `PoseSubjectDetecting`。
-final class RecordingPersonDetector: PoseSubjectDetecting, @unchecked Sendable {
-    private let lock = NSLock()
-    private var containsPersonValue: Bool
-    private var images: [CGImage] = []
-
-    init(containsPerson: Bool) {
-        self.containsPersonValue = containsPerson
-    }
-
-    var callCount: Int {
-        lock.withLock { images.count }
-    }
-
-    var recordedInputs: [CGImage] {
-        lock.withLock { images }
-    }
-
-    func setResult(_ value: Bool) {
-        lock.withLock { containsPersonValue = value }
-    }
-
-    func detectSubjects(in uprightImage: CGImage) async throws -> PoseSubjectDetection {
-        let hasPerson = lock.withLock { () -> Bool in
-            images.append(uprightImage)
-            return containsPersonValue
-        }
-        return hasPerson ? .defaultSingleSubject : PoseSubjectDetection(faces: [], humans: [])
-    }
-}
-
-extension EnhancementPlanner {
-    init(personDetector: any PoseSubjectDetecting) {
-        self.init(subjectDetector: personDetector)
-    }
-}
-
-/// 假 client：根據原相把受保護頭面區塗成另一顏色、可修身體區改色，保留背景不變（亦支援模擬背景移位或畫幅變化）。
-actor PosePaintingImageClient: ImageEnhancingClient {
-    struct Call: Equatable, Sendable {
-        let imageData: Data
-        let mimeType: String
-        let prompt: String
-        let expandToFourByThree: Bool
-        let apiKey: String
-        let route: GeminiRoute
-    }
-
-    private(set) var calls: [Call] = []
-    private let regions: PoseProtectionRegions
-    private let headColor: UIColor
-    private let bodyColor: UIColor
-    private let backgroundShiftPixels: Int
-    private let overrideSize: CGSize?
-    private let format: TestImageFormat
-    private let delayNanoseconds: UInt64
-    private let customHandler: (@Sendable (Int, Call) async throws -> EnhancedImageResult)?
-
-    init(
-        regions: PoseProtectionRegions = PoseSubjectDetection.defaultRegions,
-        headColor: UIColor = .magenta,
-        bodyColor: UIColor = .systemGreen,
-        backgroundShiftPixels: Int = 0,
-        overrideSize: CGSize? = nil,
-        format: TestImageFormat = .png,
-        delayNanoseconds: UInt64 = 0,
-        customHandler: (@Sendable (Int, Call) async throws -> EnhancedImageResult)? = nil
-    ) {
-        self.regions = regions
-        self.headColor = headColor
-        self.bodyColor = bodyColor
-        self.backgroundShiftPixels = backgroundShiftPixels
-        self.overrideSize = overrideSize
-        self.format = format
-        self.delayNanoseconds = delayNanoseconds
-        self.customHandler = customHandler
-    }
-
-    func enhanceImage(
-        imageData: Data,
-        mimeType: String,
-        prompt: String,
-        expandToFourByThree: Bool,
-        apiKey: String,
-        route: GeminiRoute
-    ) async throws -> EnhancedImageResult {
-        let index = calls.count
-        let call = Call(
-            imageData: imageData,
-            mimeType: mimeType,
-            prompt: prompt,
-            expandToFourByThree: expandToFourByThree,
-            apiKey: apiKey,
-            route: route
-        )
-        calls.append(call)
-
-        if delayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: delayNanoseconds)
-        }
-
-        if let customHandler {
-            return try await customHandler(index, call)
-        }
-
-        return try Self.paintResponse(
-            for: imageData,
-            regions: regions,
-            headColor: headColor,
-            bodyColor: bodyColor,
-            backgroundShiftPixels: backgroundShiftPixels,
-            overrideSize: overrideSize,
-            format: format
-        )
-    }
-
-    static func paintResponse(
-        for inputData: Data,
-        regions: PoseProtectionRegions = PoseSubjectDetection.defaultRegions,
-        headColor: UIColor = .magenta,
-        bodyColor: UIColor = .systemGreen,
-        backgroundShiftPixels: Int = 0,
-        overrideSize: CGSize? = nil,
-        format: TestImageFormat = .png
-    ) throws -> EnhancedImageResult {
-        let upright = try OrientedImageCodec.decodeUpright(from: inputData)
-        let targetWidth = Int(overrideSize?.width ?? CGFloat(upright.width))
-        let targetHeight = Int(overrideSize?.height ?? CGFloat(upright.height))
-
-        let rendererFormat = UIGraphicsImageRendererFormat()
-        rendererFormat.scale = 1.0
-        rendererFormat.opaque = true
-        rendererFormat.preferredRange = .standard
-        let renderer = UIGraphicsImageRenderer(
-            size: CGSize(width: targetWidth, height: targetHeight),
-            format: rendererFormat
-        )
-        let rendered = renderer.image { ctx in
-            let cg = ctx.cgContext
-            // 先繪製原相（或橫向位移的背景以測試背景驗證失敗）
-            if backgroundShiftPixels != 0 {
-                UIColor.black.setFill()
-                cg.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-                UIImage(cgImage: upright.cgImage).draw(
-                    in: CGRect(x: backgroundShiftPixels, y: 0, width: targetWidth, height: targetHeight)
-                )
-                UIImage(cgImage: upright.cgImage).draw(
-                    in: CGRect(x: backgroundShiftPixels - targetWidth, y: 0, width: targetWidth, height: targetHeight)
-                )
-            } else {
-                UIImage(cgImage: upright.cgImage).draw(
-                    in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
-                )
-            }
-
-            let bodyRect = TestFixtures.topDownRect(
-                fromVisionNormalized: regions.editableBodyBox,
-                width: targetWidth,
-                height: targetHeight
-            )
-            bodyColor.setFill()
-            cg.fill(bodyRect)
-
-            let headRect = TestFixtures.topDownRect(
-                fromVisionNormalized: regions.protectedBox,
-                width: targetWidth,
-                height: targetHeight
-            )
-            headColor.setFill()
-            cg.fill(headRect)
-        }
-
-        let data: Data
-        let mime: String
-        switch format {
-        case .png:
-            data = rendered.pngData() ?? Data()
-            mime = "image/png"
-        case .jpeg:
-            data = rendered.jpegData(compressionQuality: 0.92) ?? Data()
-            mime = "image/jpeg"
-        }
-        return EnhancedImageResult(imageData: data, mimeType: mime)
-    }
-}
-
 actor RecordingImageEnhancingClient: ImageEnhancingClient {
     struct Call: Equatable, Sendable {
         let imageData: Data
@@ -682,7 +491,7 @@ actor RecordingImageEnhancingClient: ImageEnhancingClient {
             if let last = responses.last {
                 return last
             }
-            return try PosePaintingImageClient.paintResponse(for: call.imageData)
+            return EnhancedImageResult(imageData: call.imageData, mimeType: call.mimeType)
         }
     }
 
@@ -1438,6 +1247,100 @@ enum PosePipelineFixtures {
         )
     }
 
+    static func renderPostureImprovementPair(
+        width: Int = 240,
+        height: Int = 320
+    ) throws -> (original: (analyzed: PoseAnalyzedImage, pngData: Data), candidate: (analyzed: PoseAnalyzedImage, pngData: Data)) {
+        let orig = try renderSyntheticPortrait(
+            SyntheticPortraitSpec(
+                width: width,
+                height: height,
+                faceCenter: CGPoint(x: 0.43, y: 0.82),
+                joints: PoseAnalysisFixtures.makeStandingJoints(overrides: [
+                    .leftShoulder: CGPoint(x: 0.61, y: 0.74),
+                    .rightShoulder: CGPoint(x: 0.39, y: 0.68),
+                    .neck: CGPoint(x: 0.45, y: 0.74),
+                    .nose: CGPoint(x: 0.43, y: 0.82)
+                ])
+            )
+        )
+        let cand = try renderSyntheticPortrait(
+            SyntheticPortraitSpec(
+                width: width,
+                height: height,
+                faceCenter: CGPoint(x: 0.50, y: 0.85),
+                faceRollDegrees: 3.0,
+                joints: PoseAnalysisFixtures.makeStandingJoints(overrides: [
+                    .leftShoulder: CGPoint(x: 0.61, y: 0.71),
+                    .rightShoulder: CGPoint(x: 0.39, y: 0.71),
+                    .neck: CGPoint(x: 0.50, y: 0.75),
+                    .nose: CGPoint(x: 0.50, y: 0.85)
+                ])
+            )
+        )
+        return (orig, cand)
+    }
+
+    static func makeArrangePlanDictionary() -> [String: Any] {
+        makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.12]
+                    ],
+                    "summary": "輕抬左手臂令站姿更舒展自然。"
+                ]
+            ]
+        )
+    }
+
+    static func makeArrangePlan() -> PosePlan {
+        makeValidPlan(
+            postureIssues: [.none],
+            proposals: [
+                .init(
+                    jointTargets: [.init(joint: .leftWrist, direction: .upRight, amplitude: 0.12)],
+                    summary: "輕抬左手臂令站姿更舒展自然。"
+                )
+            ]
+        )
+    }
+
+    static func renderArrangeCandidate(
+        from originalAnalysis: PoseBodyAnalysis,
+        width: Int = 240,
+        height: Int = 320
+    ) throws -> (analyzed: PoseAnalyzedImage, pngData: Data) {
+        let origBody = originalAnalysis.primaryBody ?? AnalyzedBodyPose(joints: PoseAnalysisFixtures.makeStandingJoints())
+        let plan = makeArrangePlan()
+        let aspect = Double(width) / Double(max(1, height))
+        let target = PoseTargetSkeleton.compute(
+            from: origBody,
+            plan: plan,
+            proposalIndex: 0,
+            intent: .arrange,
+            aspectRatio: aspect
+        )
+        var joints = origBody.confidentJoints()
+        for (jointName, point) in target.joints {
+            if let existing = joints[jointName] {
+                joints[jointName] = AnalyzedJoint(location: point, confidence: existing.confidence)
+            }
+        }
+        let faceBox = originalAnalysis.primaryFace?.boundingBox ?? CGRect(x: 0.43, y: 0.765, width: 0.14, height: 0.11)
+        return try renderSyntheticPortrait(
+            SyntheticPortraitSpec(
+                width: width,
+                height: height,
+                faceCenter: CGPoint(x: faceBox.midX, y: faceBox.midY),
+                faceWidth: faceBox.width,
+                faceHeight: faceBox.height,
+                joints: joints
+            )
+        )
+    }
+
     static func makePlanDictionary(
         postureIssues: [String] = ["shoulder_tilt"],
         noClearImprovement: Bool = false,
@@ -1562,6 +1465,82 @@ enum PosePipelineFixtures {
             confidence: confidence,
             rejectReasons: []
         )
+    }
+
+    static func makeStaticPortraitAnalysis(
+        width: Int,
+        height: Int,
+        faceCenter: CGPoint = CGPoint(x: 0.50, y: 0.75),
+        faceWidth: CGFloat = 0.20,
+        faceHeight: CGFloat = 0.18
+    ) -> PoseBodyAnalysis {
+        let aspect = Double(width) / Double(max(1, height))
+        let landmarks = buildRotatedFaceLandmarks(
+            faceCenter: faceCenter,
+            faceWidth: faceWidth,
+            faceHeight: faceHeight,
+            rollDegrees: 0.0,
+            aspectRatio: aspect,
+            mouthOpenness: 0.25,
+            eyeOpenness: 0.42,
+            pupilOffset: 0.0,
+            eyebrowLift: 0.0
+        )
+        let faceBox = CGRect(
+            x: faceCenter.x - faceWidth * 0.5,
+            y: faceCenter.y - faceHeight * 0.5,
+            width: faceWidth,
+            height: faceHeight
+        )
+        let face = AnalyzedFace(
+            boundingBox: faceBox,
+            confidence: 0.96,
+            roll: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            landmarks: landmarks
+        )
+        return PoseBodyAnalysis(
+            imageDimensions: ImageDimensions(width: width, height: height),
+            focalLength35mm: 35.0,
+            faces: [face],
+            bodies: [AnalyzedBodyPose(joints: PoseAnalysisFixtures.makeStandingJoints(), confidence: 0.95)],
+            hands: [PoseAnalysisFixtures.makeHand()],
+            personMask: PoseAnalysisFixtures.makeMask(),
+            sharpness: PoseAnalysisFixtures.defaultSharpness,
+            sittingSupportHint: false
+        )
+    }
+
+    static func makeValidPlan(
+        postureIssues: [PostureIssue] = [.shoulderTilt],
+        noClearImprovement: Bool = false,
+        proposals: [PosePlan.Proposal]? = nil
+    ) -> PosePlan {
+        PosePlan(
+            scene: .init(environment: .indoor, sceneType: .homeInterior),
+            postureIssues: postureIssues,
+            bodySupport: .standing,
+            supports: [.init(type: .ground, position: .init(x: 0.50, y: 0.09), contactJoints: [.leftAnkle, .rightAnkle])],
+            heldObjects: [],
+            occlusions: [],
+            lighting: .init(direction: .front, quality: .soft),
+            movableJoints: [.leftShoulder, .rightShoulder, .leftElbow, .leftWrist, .rightElbow, .rightWrist, .neck, .nose],
+            fixedJoints: [.leftHip, .rightHip, .root, .leftAnkle, .rightAnkle],
+            noClearImprovement: noClearImprovement,
+            proposals: proposals ?? [
+                .init(jointTargets: [.init(joint: .leftShoulder, direction: .down, amplitude: 0.03)], summary: "微調肩線")
+            ]
+        )
+    }
+
+    static func makeDefaultStructuredClient() -> RecordingStructuredVisionClient {
+        RecordingStructuredVisionClient { _, call in
+            if call.responseTypeName == "PosePlan" {
+                return makeValidPlan()
+            }
+            return makePassingJudge()
+        }
     }
 
     static func makeMatchingAnalyzer(

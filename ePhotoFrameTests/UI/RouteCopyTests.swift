@@ -24,20 +24,24 @@ final class RouteCopyTests: XCTestCase {
         }
     }
 
-    func testSettingsSeparateSinglePoseRequestFromFrameTransfer() throws {
+    func testConsentDisclosesModeLimitsAndRequiresFreshApprovalForRetry() throws {
         let base = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
         for route in [GeminiRoute.direct, .custom(base)] {
             let copy = RouteCopy(route: route)
             for message in [RouteCopy.keyGuidance(for: route), copy.confirmation] {
                 XCTAssertTrue(message.contains("按「開始修姿」並確認後"))
-                XCTAssertTrue(message.contains("每張最多一次修姿請求，可能收費，失敗不會自動重試"))
+                XCTAssertTrue(message.contains("矯正體態、優化擺姿每張最多 3 次請求"))
+                XCTAssertTrue(message.contains("智能美姿每張最多 5 次請求"))
+                XCTAssertTrue(message.contains("可能收費，失敗不會自動重試"))
+                XCTAssertTrue(message.contains("修圖結果"))
+                XCTAssertFalse(message.contains("每張最多一次"))
                 XCTAssertTrue(message.contains("API Key 和原相"))
                 XCTAssertEqual(message.contains("代理可讀取 Key 及原相"), route.isCustom)
                 XCTAssertTrue(message.contains("同步、傳送到相框及輪播毋須開啟 AI 或設定 Key"))
                 XCTAssertFalse(message.contains("每步"))
                 XCTAssertFalse(message.contains("上一步"))
             }
-            XCTAssertTrue(copy.retry.contains("按「重試」會再發出一次可能收費的修姿請求"))
+            XCTAssertTrue(copy.retry.contains("重試前須重新確認上傳內容及請求上限"))
             XCTAssertTrue(copy.retry.contains(copy.uploadDetails))
             XCTAssertEqual(copy.retry.contains("代理可讀取 Key 及原相"), route.isCustom)
             XCTAssertTrue(copy.check.contains("只查詢模型資料，不傳送相片或提示詞"))
@@ -79,8 +83,9 @@ final class EnhancementRouteTests: XCTestCase {
     private func makeSession() -> EnhanceSession {
         let coordinator = EnhancementCoordinator(
             libraryStore: library, apiKeyStore: keys, routeStore: routes,
-            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
-            client: GeminiImageClient(session: MockURLProtocol.makeSession())
+            planner: EnhancementPlanner(bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: PoseAnalysisFixtures.makeAnalysis())),
+            client: GeminiImageClient(session: MockURLProtocol.makeSession()),
+            structuredClient: GeminiStructuredClient(session: MockURLProtocol.makeSession())
         )
         return EnhanceSession(library: library, enhancer: coordinator, keys: keys, routes: routes, scope: .all)
     }
@@ -169,7 +174,7 @@ final class EnhancementRouteTests: XCTestCase {
             XCTAssertEqual(issue.needsKey, needsKey)
             XCTAssertEqual(issue.allowsRetry, retry)
             XCTAssertEqual(session.route?.isCustom, proxy)
-            let message = issue.summary + issue.suggestion
+            let message = issue.position + issue.reason + issue.suggestion
             for token in ["private-detail", "白名單", "proxy.example.invalid", GeminiEndpoint.officialHost, "https://"] {
                 XCTAssertFalse(message.contains(token))
             }

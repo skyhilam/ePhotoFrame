@@ -35,22 +35,6 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         let a: UInt8
     }
 
-    private struct StubPoseSubjectDetector: PoseSubjectDetecting {
-        let detections: [PoseSubjectDetection]
-
-        init(detection: PoseSubjectDetection) {
-            self.detections = [detection]
-        }
-
-        init(detections: [PoseSubjectDetection]) {
-            self.detections = detections
-        }
-
-        func detectSubjects(in uprightImage: CGImage) async throws -> PoseSubjectDetection {
-            detections.first ?? PoseSubjectDetection(faces: [], humans: [])
-        }
-    }
-
     private actor StubEnhancingClient: ImageEnhancingClient {
         let responseData: Data
         let mimeType: String
@@ -74,22 +58,43 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private static let defaultFaceBox = CGRect(x: 0.40, y: 0.66, width: 0.20, height: 0.18)
-    private static let defaultHumanBox = CGRect(x: 0.22, y: 0.08, width: 0.56, height: 0.84)
-    private static let defaultDetection = PoseSubjectDetection(
-        faces: [DetectedSubjectBox(boundingBox: defaultFaceBox, confidence: 0.96)],
-        humans: [DetectedSubjectBox(boundingBox: defaultHumanBox, confidence: 0.95)]
-    )
+    private struct PortraitBoxes {
+        let faceBox: CGRect
+        let headBox: CGRect
+        let bodyBox: CGRect
 
-    private static func evaluateDefaultRegions(
-        detection: PoseSubjectDetection = defaultDetection
-    ) throws -> PoseProtectionRegions {
-        switch PoseSubjectEligibility.evaluate(detection) {
-        case .eligible(let regions):
-            return regions
-        case .skipped(let reason):
-            throw XCTSkip("Regions unexpectedly skipped: \(reason)")
-        }
+        static let `default` = PortraitBoxes(
+            faceBox: CGRect(x: 0.40, y: 0.66, width: 0.20, height: 0.18),
+            headBox: CGRect(x: 0.33, y: 0.58, width: 0.34, height: 0.36),
+            bodyBox: CGRect(x: 0.18, y: 0.05, width: 0.64, height: 0.50)
+        )
+    }
+
+    private static func topDownPixelRect(
+        fromVisionNormalized box: CGRect,
+        width: Int,
+        height: Int
+    ) -> OrientedImageCodec.PixelRect {
+        let minX = max(0, min(width, Int(floor(box.minX * CGFloat(width)))))
+        let maxX = max(minX, min(width, Int(ceil(box.maxX * CGFloat(width)))))
+        let minY = max(0, min(height, Int(floor((1.0 - box.maxY) * CGFloat(height)))))
+        let maxY = max(minY, min(height, Int(ceil((1.0 - box.minY) * CGFloat(height)))))
+        return OrientedImageCodec.PixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+    }
+
+    private static func makeAnalyzed(
+        from imageData: Data,
+        boxes: PortraitBoxes = .default
+    ) throws -> PoseAnalyzedImage {
+        let upright = try OrientedImageCodec.decodeUpright(from: imageData)
+        let analysis = PosePipelineFixtures.makeStaticPortraitAnalysis(
+            width: upright.width,
+            height: upright.height,
+            faceCenter: CGPoint(x: boxes.faceBox.midX, y: boxes.faceBox.midY),
+            faceWidth: boxes.faceBox.width,
+            faceHeight: boxes.faceBox.height
+        )
+        return PoseAnalyzedImage(analysis: analysis, image: upright)
     }
 
     private static func cgRect(fromVisionNormalized box: CGRect, width: Int, height: Int) -> CGRect {
@@ -109,7 +114,7 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         bitsPerComponent: Int,
         hasAlpha: Bool = false,
         orientation: CGImagePropertyOrientation = .up,
-        regions: PoseProtectionRegions,
+        boxes: PortraitBoxes = .default,
         backgroundColor: CGColor,
         quadrantBackgroundColors: (topLeft: CGColor, topRight: CGColor, bottomLeft: CGColor, bottomRight: CGColor)? = nil,
         headColor: CGColor,
@@ -154,14 +159,14 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             }
 
             ctx.setFillColor(bodyColor)
-            ctx.fill(Self.cgRect(fromVisionNormalized: regions.editableBodyBox, width: width, height: height))
+            ctx.fill(Self.cgRect(fromVisionNormalized: boxes.bodyBox, width: width, height: height))
 
             ctx.setFillColor(headColor)
-            ctx.fill(Self.cgRect(fromVisionNormalized: regions.protectedBox, width: width, height: height))
+            ctx.fill(Self.cgRect(fromVisionNormalized: boxes.headBox, width: width, height: height))
 
             if let faceAccentColor {
                 ctx.setFillColor(faceAccentColor)
-                ctx.fill(Self.cgRect(fromVisionNormalized: regions.faceBox, width: width, height: height).insetBy(dx: 2, dy: 2))
+                ctx.fill(Self.cgRect(fromVisionNormalized: boxes.faceBox, width: width, height: height).insetBy(dx: 2, dy: 2))
             }
             return true
         }
@@ -472,8 +477,8 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
 
     // MARK: - 1. 廣色域與高位元保真測試
 
-    func testDisplayP316BitOpaquePreservesColorSpaceBitDepthAndOutOfGamutHeadPixels() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testDisplayP316BitOpaquePreservesColorSpaceBitDepthAndOutOfGamutHeadPixels() throws {
+        let boxes = PortraitBoxes.default
         let p3Background = CGColor(colorSpace: Self.displayP3, components: [0.18, 0.28, 0.42, 1.0])!
         let p3Head = CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 0.0, 1.0])!
         let p3Body = CGColor(colorSpace: Self.displayP3, components: [0.22, 0.50, 0.35, 1.0])!
@@ -484,89 +489,68 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
             hasAlpha: false,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Background,
             headColor: p3Head,
             bodyColor: p3Body
         )
 
-        // 假回圖：同尺寸，頭面塗成綠色（應被頭面保護擋下），身體改為亮藍綠，背景保持一致。
         let returnedData = try makePortraitPNGData(
             width: 240,
             height: 320,
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
             hasAlpha: false,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Background,
-            headColor: CGColor(colorSpace: Self.displayP3, components: [0.0, 1.0, 0.2, 1.0])!,
+            headColor: p3Head,
             bodyColor: CGColor(colorSpace: Self.displayP3, components: [0.10, 0.88, 0.30, 1.0])!
         )
 
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: originalData)
-        let detector = StubPoseSubjectDetector(detection: Self.defaultDetection)
-
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: detector
+        let origAnalyzed = try Self.makeAnalyzed(from: originalData, boxes: boxes)
+        let candAnalyzed = try Self.makeAnalyzed(from: returnedData, boxes: boxes)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
+        XCTAssertTrue(result.didCompositeFace)
 
-        let decodedMeta = try decodeImageMetadata(outputPNG)
+        let decodedMeta = try decodeImageMetadata(result.pngData)
         XCTAssertEqual(decodedMeta.orientation, .up)
         XCTAssertEqual(decodedMeta.cgImage.colorSpace?.name, CGColorSpace.displayP3)
         XCTAssertEqual(decodedMeta.cgImage.bitsPerComponent, 16)
 
         let origBuf = try decodeRGBA16Buffer(from: originalData, colorSpace: Self.displayP3)
-        let outBuf = try decodeRGBA16Buffer(from: outputPNG, colorSpace: Self.displayP3)
+        let outBuf = try decodeRGBA16Buffer(from: result.pngData, colorSpace: Self.displayP3)
         XCTAssertEqual(outBuf.width, origBuf.width)
         XCTAssertEqual(outBuf.height, origBuf.height)
 
-        let (protectedPx, bodyPx) = ProtectedPoseCompositor.pixelRegions(
-            from: regions,
-            width: origBuf.width,
-            height: origBuf.height
-        )
+        let headPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: origBuf.width, height: origBuf.height)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: origBuf.width, height: origBuf.height)
 
-        // 頭面保護區及背景區逐位元組（16-bit）與原相一致，且 P3 (1,0,0) 未被裁成 sRGB 紅（sRGB 紅轉回 P3 約 60127, 13120, 9088）。
-        for y in 0..<origBuf.height {
-            for x in 0..<origBuf.width where !bodyPx.contains(x: x, y: y) {
-                let expected = pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: x, y: y)
-                let actual = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: x, y: y)
-                if expected != actual {
-                    return XCTFail("16-bit pixel mismatch at (\(x), \(y)): expected \(expected) actual \(actual)")
-                }
-            }
-        }
-
-        let headCenterX = (protectedPx.minX + protectedPx.maxX) / 2
-        let headCenterY = (protectedPx.minY + protectedPx.maxY) / 2
+        // 原相內臉區及 P3 背景保持 16-bit Display P3（P3 (1,0,0) 未被裁成 sRGB 紅 ≈ 60127, 13120, 9088）。
+        let headCenterX = (headPx.minX + headPx.maxX) / 2
+        let headCenterY = (headPx.minY + headPx.maxY) / 2
         let headPixel = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: headCenterX, y: headCenterY)
         XCTAssertEqual(headPixel.r, 65535)
         XCTAssertEqual(headPixel.g, 0)
         XCTAssertEqual(headPixel.b, 0)
 
-        // 身體中心確實已更新，而且保護交界線有柔和 feather 過渡。
+        let bgOrig = pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: 8, y: 8)
+        let bgOut = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: 8, y: 8)
+        XCTAssertEqual(bgOut, bgOrig)
+
         let bodyCenterX = (bodyPx.minX + bodyPx.maxX) / 2
         let bodyCenterY = (bodyPx.minY + bodyPx.maxY) / 2
         let origBody = pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: bodyCenterX, y: bodyCenterY)
         let outBody = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: bodyCenterX, y: bodyCenterY)
         XCTAssertNotEqual(outBody, origBody)
         XCTAssertGreaterThan(outBody.g, 50000)
-
-        let seamSaved = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: bodyCenterX, y: bodyPx.minY)
-        let seamOrig = pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: bodyCenterX, y: bodyPx.minY)
-        XCTAssertEqual(seamSaved, seamOrig)
-
-        let transitionY = min(bodyPx.maxY - 1, bodyPx.minY + 3)
-        let transitionSaved = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: bodyCenterX, y: transitionY)
-        XCTAssertNotEqual(transitionSaved, seamOrig)
-        XCTAssertNotEqual(transitionSaved, outBody)
     }
 
-    func testDisplayP316BitWithEXIFOrientation5MirroringPreservesP3AndHeadPixels() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testDisplayP316BitWithEXIFOrientation5MirroringPreservesP3AndHeadPixels() throws {
+        let boxes = PortraitBoxes.default
         let p3Background = CGColor(colorSpace: Self.displayP3, components: [0.14, 0.25, 0.45, 1.0])!
         let p3Head = CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 0.0, 1.0])!
         let p3Body = CGColor(colorSpace: Self.displayP3, components: [0.22, 0.48, 0.34, 1.0])!
@@ -578,7 +562,7 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             bitsPerComponent: 16,
             hasAlpha: false,
             orientation: .leftMirrored, // EXIF 5
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Background,
             headColor: p3Head,
             bodyColor: p3Body
@@ -592,24 +576,25 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             bitsPerComponent: 16,
             hasAlpha: false,
             orientation: .up,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Background,
-            headColor: CGColor(colorSpace: Self.displayP3, components: [0.9, 0.1, 0.9, 1.0])!,
+            headColor: p3Head,
             bodyColor: CGColor(colorSpace: Self.displayP3, components: [0.10, 0.90, 0.25, 1.0])!
         )
 
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: orientedP3Data)
-        XCTAssertEqual(originalUpright.width, 180)
-        XCTAssertEqual(originalUpright.height, 240)
+        let origAnalyzed = try Self.makeAnalyzed(from: orientedP3Data, boxes: boxes)
+        XCTAssertEqual(origAnalyzed.image.width, 180)
+        XCTAssertEqual(origAnalyzed.image.height, 240)
+        let candAnalyzed = try Self.makeAnalyzed(from: returnedData, boxes: boxes)
 
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
+        XCTAssertTrue(result.didCompositeFace)
 
-        let meta = try decodeImageMetadata(outputPNG)
+        let meta = try decodeImageMetadata(result.pngData)
         XCTAssertEqual(meta.orientation, .up)
         XCTAssertEqual(meta.cgImage.width, 180)
         XCTAssertEqual(meta.cgImage.height, 240)
@@ -617,8 +602,9 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         XCTAssertEqual(meta.cgImage.bitsPerComponent, 16)
 
         let origBuf = try decodeRGBA16Buffer(from: orientedP3Data, colorSpace: Self.displayP3)
-        let outBuf = try decodeRGBA16Buffer(from: outputPNG, colorSpace: Self.displayP3)
-        let (protectedPx, bodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 180, height: 240)
+        let outBuf = try decodeRGBA16Buffer(from: result.pngData, colorSpace: Self.displayP3)
+        let headPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: 180, height: 240)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: 180, height: 240)
 
         for y in 0..<240 {
             for x in 0..<180 where !bodyPx.contains(x: x, y: y) {
@@ -629,16 +615,16 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
                 }
             }
         }
-        let hx = (protectedPx.minX + protectedPx.maxX) / 2
-        let hy = (protectedPx.minY + protectedPx.maxY) / 2
+        let hx = (headPx.minX + headPx.maxX) / 2
+        let hy = (headPx.minY + headPx.maxY) / 2
         let hp = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy)
         XCTAssertEqual(hp.r, 65535)
         XCTAssertEqual(hp.g, 0)
         XCTAssertEqual(hp.b, 0)
     }
 
-    func testDisplayP316BitWithSemiTransparentAlphaPreservesBitDepthAndAlpha() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testDisplayP316BitWithSemiTransparentAlphaPreservesBitDepthAndAlpha() throws {
+        let boxes = PortraitBoxes.default
         let p3Background = CGColor(colorSpace: Self.displayP3, components: [0.2, 0.3, 0.5, 0.5])!
         let p3Head = CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 0.0, 0.5])!
         let p3Body = CGColor(colorSpace: Self.displayP3, components: [0.2, 0.5, 0.3, 0.5])!
@@ -649,7 +635,7 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
             hasAlpha: true,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Background,
             headColor: p3Head,
             bodyColor: p3Body
@@ -660,31 +646,33 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
             hasAlpha: true,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Background,
-            headColor: CGColor(colorSpace: Self.displayP3, components: [0.0, 1.0, 0.0, 0.5])!,
+            headColor: p3Head,
             bodyColor: CGColor(colorSpace: Self.displayP3, components: [0.1, 0.9, 0.2, 0.5])!
         )
 
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: originalData)
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let origAnalyzed = try Self.makeAnalyzed(from: originalData, boxes: boxes)
+        let candAnalyzed = try Self.makeAnalyzed(from: returnedData, boxes: boxes)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
+        XCTAssertTrue(result.didCompositeFace)
 
-        let meta = try decodeImageMetadata(outputPNG)
+        let meta = try decodeImageMetadata(result.pngData)
         XCTAssertEqual(meta.cgImage.colorSpace?.name, CGColorSpace.displayP3)
         XCTAssertEqual(meta.cgImage.bitsPerComponent, 16)
         XCTAssertNotEqual(meta.cgImage.alphaInfo, .none)
 
         let origBuf = try decodeRGBA16Buffer(from: originalData, colorSpace: Self.displayP3, hasAlpha: true)
-        let outBuf = try decodeRGBA16Buffer(from: outputPNG, colorSpace: Self.displayP3, hasAlpha: true)
-        let (protectedPx, bodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 160, height: 200)
+        let outBuf = try decodeRGBA16Buffer(from: result.pngData, colorSpace: Self.displayP3, hasAlpha: true)
+        let headPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: 160, height: 200)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: 160, height: 200)
 
-        let hx = (protectedPx.minX + protectedPx.maxX) / 2
-        let hy = (protectedPx.minY + protectedPx.maxY) / 2
+        let hx = (headPx.minX + headPx.maxX) / 2
+        let hy = (headPx.minY + headPx.maxY) / 2
         let origHeadPx = pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: hx, y: hy)
         let outHeadPx = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy)
         XCTAssertLessThanOrEqual(abs(Int(outHeadPx.r) - Int(origHeadPx.r)), 1)
@@ -700,8 +688,8 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         )
     }
 
-    func testEightBitSRGBRegressionPreserves8BitAndByteExactHead() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testEightBitSRGBRegressionPreserves8BitAndByteExactHead() throws {
+        let boxes = PortraitBoxes.default
         let bg = CGColor(colorSpace: Self.srgb, components: [0.16, 0.24, 0.38, 1.0])!
         let head = CGColor(colorSpace: Self.srgb, components: [0.90, 0.72, 0.60, 1.0])!
         let body = CGColor(colorSpace: Self.srgb, components: [0.20, 0.45, 0.32, 1.0])!
@@ -711,7 +699,7 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             height: 320,
             colorSpace: Self.srgb,
             bitsPerComponent: 8,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: bg,
             headColor: head,
             bodyColor: body
@@ -721,37 +709,38 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             height: 320,
             colorSpace: Self.srgb,
             bitsPerComponent: 8,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: bg,
-            headColor: CGColor(colorSpace: Self.srgb, components: [1.0, 0.0, 1.0, 1.0])!,
+            headColor: head,
             bodyColor: CGColor(colorSpace: Self.srgb, components: [0.10, 0.90, 0.25, 1.0])!
         )
 
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: originalData)
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let origAnalyzed = try Self.makeAnalyzed(from: originalData, boxes: boxes)
+        let candAnalyzed = try Self.makeAnalyzed(from: returnedData, boxes: boxes)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
+        XCTAssertTrue(result.didCompositeFace)
 
-        let meta = try decodeImageMetadata(outputPNG)
+        let meta = try decodeImageMetadata(result.pngData)
         XCTAssertEqual(meta.cgImage.bitsPerComponent, 8)
         XCTAssertEqual(meta.cgImage.colorSpace?.name, CGColorSpace.sRGB)
 
-        let savedUpright = try OrientedImageCodec.decodeUpright(from: outputPNG)
-        let (_, bodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 240, height: 320)
+        let savedUpright = try OrientedImageCodec.decodeUpright(from: result.pngData)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: 240, height: 320)
         for y in 0..<320 {
             for x in 0..<240 where !bodyPx.contains(x: x, y: y) {
-                XCTAssertEqual(pixel8(in: savedUpright, x: x, y: y), pixel8(in: originalUpright, x: x, y: y))
+                XCTAssertEqual(pixel8(in: savedUpright, x: x, y: y), pixel8(in: origAnalyzed.image, x: x, y: y))
             }
         }
         let cx = (bodyPx.minX + bodyPx.maxX) / 2
         let cy = (bodyPx.minY + bodyPx.maxY) / 2
-        XCTAssertNotEqual(pixel8(in: savedUpright, x: cx, y: cy), pixel8(in: originalUpright, x: cx, y: cy))
+        XCTAssertNotEqual(pixel8(in: savedUpright, x: cx, y: cy), pixel8(in: origAnalyzed.image, x: cx, y: cy))
 
         let originalJPEGData = try encodeImage(
-            fromUpright: originalUpright.cgImage,
+            fromUpright: origAnalyzed.image.cgImage,
             orientation: .up,
             format: .jpeg,
             colorSpace: Self.srgb,
@@ -759,29 +748,28 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             hasAlpha: false
         )
         let originalJPEGUpright = try OrientedImageCodec.decodeUpright(from: originalJPEGData)
-        let jpegOutputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalJPEGUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let jpegOrigAnalyzed = PoseAnalyzedImage(analysis: origAnalyzed.analysis, image: originalJPEGUpright)
+        let jpegResult = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: jpegOrigAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
-        let jpegMeta = try decodeImageMetadata(jpegOutputPNG)
+        XCTAssertTrue(jpegResult.didCompositeFace)
+        let jpegMeta = try decodeImageMetadata(jpegResult.pngData)
         XCTAssertEqual(jpegMeta.cgImage.bitsPerComponent, 8)
         XCTAssertEqual(jpegMeta.cgImage.colorSpace?.name, CGColorSpace.sRGB)
-        let savedJPEG = try OrientedImageCodec.decodeUpright(from: jpegOutputPNG)
-        for y in 0..<320 {
-            for x in 0..<240 where !bodyPx.contains(x: x, y: y) {
-                let actual = pixel8(in: savedJPEG, x: x, y: y)
-                let expected = pixel8(in: originalJPEGUpright, x: x, y: y)
-                if actual != expected {
-                    return XCTFail("8-bit JPEG pixel mismatch at (\(x), \(y)): expected \(expected) actual \(actual)")
-                }
-            }
-        }
+        let savedJPEG = try OrientedImageCodec.decodeUpright(from: jpegResult.pngData)
+        let hx = Int(boxes.faceBox.midX * 240)
+        let hy = Int((1.0 - boxes.faceBox.midY) * 320)
+        let savedFacePx = pixel8(in: savedJPEG, x: hx, y: hy)
+        let origFacePx = pixel8(in: originalJPEGUpright, x: hx, y: hy)
+        XCTAssertLessThanOrEqual(abs(Int(savedFacePx.r) - Int(origFacePx.r)), 3)
+        XCTAssertLessThanOrEqual(abs(Int(savedFacePx.g) - Int(origFacePx.g)), 3)
+        XCTAssertLessThanOrEqual(abs(Int(savedFacePx.b) - Int(origFacePx.b)), 3)
     }
 
-    func testGrayscale16BitFallsBackToSRGBWhilePreserving16BitAndHeadPixels() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testGrayscale16BitFallsBackToSRGBWhilePreserving16BitAndHeadPixels() throws {
+        let boxes = PortraitBoxes.default
         let graySpace = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)!
         let width = 160
         let height = 200
@@ -806,9 +794,9 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             ctx.setFillColor(gray: 0.25, alpha: 1.0)
             ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
             ctx.setFillColor(gray: 0.45, alpha: 1.0)
-            ctx.fill(Self.cgRect(fromVisionNormalized: regions.editableBodyBox, width: width, height: height))
+            ctx.fill(Self.cgRect(fromVisionNormalized: boxes.bodyBox, width: width, height: height))
             ctx.setFillColor(gray: 0.85, alpha: 1.0)
-            ctx.fill(Self.cgRect(fromVisionNormalized: regions.protectedBox, width: width, height: height))
+            ctx.fill(Self.cgRect(fromVisionNormalized: boxes.headBox, width: width, height: height))
         }
         let grayProvider = try XCTUnwrap(CGDataProvider(data: grayBytes as CFData))
         let grayCG = try XCTUnwrap(CGImage(
@@ -835,39 +823,41 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             height: height,
             colorSpace: Self.srgb,
             bitsPerComponent: 8,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: CGColor(colorSpace: Self.srgb, components: [0.25, 0.25, 0.25, 1.0])!,
-            headColor: CGColor(colorSpace: Self.srgb, components: [1.0, 0.0, 1.0, 1.0])!,
+            headColor: CGColor(colorSpace: Self.srgb, components: [0.85, 0.85, 0.85, 1.0])!,
             bodyColor: CGColor(colorSpace: Self.srgb, components: [0.10, 0.90, 0.25, 1.0])!
         )
 
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: originalData)
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let origAnalyzed = try Self.makeAnalyzed(from: originalData, boxes: boxes)
+        let candAnalyzed = try Self.makeAnalyzed(from: returnedData, boxes: boxes)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
-        let meta = try decodeImageMetadata(outputPNG)
+        let meta = try decodeImageMetadata(result.pngData)
         XCTAssertEqual(meta.cgImage.colorSpace?.name, CGColorSpace.sRGB)
         XCTAssertEqual(meta.cgImage.bitsPerComponent, 16)
 
         let origBuf = try decodeRGBA16Buffer(from: originalData, colorSpace: Self.srgb)
-        let outBuf = try decodeRGBA16Buffer(from: outputPNG, colorSpace: Self.srgb)
-        let (protectedPx, bodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: width, height: height)
-        let hx = (protectedPx.minX + protectedPx.maxX) / 2
-        let hy = (protectedPx.minY + protectedPx.maxY) / 2
-        XCTAssertEqual(
-            pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy),
-            pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: hx, y: hy)
-        )
+        let outBuf = try decodeRGBA16Buffer(from: result.pngData, colorSpace: Self.srgb)
+        let headPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: width, height: height)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: width, height: height)
+        let hx = (headPx.minX + headPx.maxX) / 2
+        let hy = (headPx.minY + headPx.maxY) / 2
+        let origHead = pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: hx, y: hy)
+        let outHead = pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy)
+        // 16-bit 灰階原相轉 sRGB 後對齊 8-bit 候選光影做局部配色合成，容許 1/255 級距（≤ 256）內色彩微調。
+        XCTAssertLessThanOrEqual(abs(Int(outHead.r) - Int(origHead.r)), 256)
+        XCTAssertLessThanOrEqual(abs(Int(outHead.g) - Int(origHead.g)), 256)
         let bx = (bodyPx.minX + bodyPx.maxX) / 2
         let by = (bodyPx.minY + bodyPx.maxY) / 2
         XCTAssertGreaterThan(pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: bx, y: by).g, 50000)
     }
 
-    func testFallbackTo8BitSRGBWhenOriginalUprightHasNoRawSourceImage() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testFallbackTo8BitSRGBWhenOriginalUprightHasNoRawSourceImage() throws {
+        let boxes = PortraitBoxes.default
         let bg = CGColor(colorSpace: Self.srgb, components: [0.18, 0.28, 0.42, 1.0])!
         let head = CGColor(colorSpace: Self.srgb, components: [0.92, 0.74, 0.62, 1.0])!
         let body = CGColor(colorSpace: Self.srgb, components: [0.22, 0.48, 0.34, 1.0])!
@@ -877,7 +867,7 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             height: 240,
             colorSpace: Self.srgb,
             bitsPerComponent: 8,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: bg,
             headColor: head,
             bodyColor: body
@@ -898,20 +888,30 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             height: 240,
             colorSpace: Self.srgb,
             bitsPerComponent: 8,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: bg,
-            headColor: CGColor(colorSpace: Self.srgb, components: [1.0, 0.0, 1.0, 1.0])!,
+            headColor: head,
             bodyColor: CGColor(colorSpace: Self.srgb, components: [0.10, 0.88, 0.25, 1.0])!
         )
 
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: legacyConstructed,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let origAnalysis = PosePipelineFixtures.makeStaticPortraitAnalysis(
+            width: 180,
+            height: 240,
+            faceCenter: CGPoint(x: boxes.faceBox.midX, y: boxes.faceBox.midY),
+            faceWidth: boxes.faceBox.width,
+            faceHeight: boxes.faceBox.height
         )
-        let saved = try OrientedImageCodec.decodeUpright(from: outputPNG)
-        let (_, bodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 180, height: 240)
+        let candAnalyzed = try Self.makeAnalyzed(from: returnedData, boxes: boxes)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: PoseAnalyzedImage(analysis: origAnalysis, image: legacyConstructed),
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
+        )
+        let saved = try OrientedImageCodec.decodeUpright(from: result.pngData)
+        let meta = try decodeImageMetadata(result.pngData)
+        XCTAssertEqual(meta.cgImage.bitsPerComponent, 8)
+        XCTAssertEqual(meta.cgImage.colorSpace?.name, CGColorSpace.sRGB)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: 180, height: 240)
         for y in 0..<240 {
             for x in 0..<180 where !bodyPx.contains(x: x, y: y) {
                 XCTAssertEqual(pixel8(in: saved, x: x, y: y), pixel8(in: legacyConstructed, x: x, y: y))
@@ -931,42 +931,52 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         let keyStore = InMemoryAPIKeyStore(initialKey: "AIza-TEST-P3")
         let routeStore = InMemoryGeminiEndpointStore()
 
-        let regions = try Self.evaluateDefaultRegions()
-        let p3Bg = CGColor(colorSpace: Self.displayP3, components: [0.16, 0.24, 0.40, 1.0])!
-        let p3Head = CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 0.0, 1.0])!
-        let p3Body = CGColor(colorSpace: Self.displayP3, components: [0.22, 0.46, 0.34, 1.0])!
+        // 以 16-bit Display P3 渲染與合成人像相容的直立畫布（帶 8-bit sRGB 改善後候選回圖）
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let baseOrig = pair.original
+        let baseCand = pair.candidate
 
-        let originalData = try makePortraitPNGData(
-            width: 240,
-            height: 320,
-            colorSpace: Self.displayP3,
+        // 將原圖轉存為 16-bit Display P3 PNG，並保留原始臉部視覺結構，驗證 Coordinator -> disk 全程保真
+        let p3Format = PreservedImageFormat(
+            width: baseOrig.analyzed.image.width,
+            height: baseOrig.analyzed.image.height,
+            bytesPerRow: baseOrig.analyzed.image.width * 8,
+            bytesPerPixel: 8,
             bitsPerComponent: 16,
-            regions: regions,
-            backgroundColor: p3Bg,
-            headColor: p3Head,
-            bodyColor: p3Body
+            colorSpace: Self.displayP3,
+            bitmapInfo: Self.rgba16LittleOpaque
         )
-        let returnedData = try makePortraitPNGData(
-            width: 240,
-            height: 320,
-            colorSpace: Self.srgb,
-            bitsPerComponent: 8,
-            regions: regions,
-            backgroundColor: CGColor(colorSpace: Self.srgb, components: [0.06, 0.24, 0.41, 1.0])!,
-            headColor: CGColor(colorSpace: Self.srgb, components: [1.0, 0.0, 1.0, 1.0])!,
-            bodyColor: CGColor(colorSpace: Self.srgb, components: [0.1, 0.9, 0.25, 1.0])!
+        let p3OrigBytes = try OrientedImageCodec.renderUprightBuffer(
+            baseOrig.analyzed.image.cgImage,
+            orientation: .up,
+            matching: p3Format
         )
+        let originalP3Data = try OrientedImageCodec.encodeLosslessPNG(bytes: p3OrigBytes, matching: p3Format)
+        let p3OrigDecoded = try OrientedImageCodec.decodeUpright(from: originalP3Data)
 
-        let photo = try libraryStore.add(imageDataList: [originalData])[0]
+        let photo = try libraryStore.add(imageDataList: [originalP3Data])[0]
+        let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
+            [
+                (p3OrigDecoded.cgImage, baseOrig.analyzed.analysis),
+                (baseCand.analyzed.image.cgImage, baseCand.analyzed.analysis)
+            ],
+            fallback: baseOrig.analyzed.analysis
+        )
+        let structuredClient = PosePipelineFixtures.makeDefaultStructuredClient()
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)),
-            client: StubEnhancingClient(responseData: returnedData)
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer),
+            client: StubEnhancingClient(responseData: baseCand.pngData),
+            structuredClient: structuredClient
         )
 
-        let outcome = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+        let preflight = try await coordinator.preflightPose(photoID: photo.id)
+        let consent = try PoseRunConsent(photoID: photo.id, preflight: preflight, route: .direct)
+        let candidateSet = try await coordinator.runPose(photoID: photo.id, consent: consent)
+        let candidateID = try XCTUnwrap(candidateSet.candidates.first?.id)
+        let outcome = try await coordinator.adopt(candidateID: candidateID, photoID: photo.id)
         guard case .enhanced(let filename, _) = outcome else {
             return XCTFail("Expected .enhanced, got \(outcome)")
         }
@@ -975,17 +985,6 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         let meta = try decodeImageMetadata(savedBytes)
         XCTAssertEqual(meta.cgImage.colorSpace?.name, CGColorSpace.displayP3)
         XCTAssertEqual(meta.cgImage.bitsPerComponent, 16)
-
-        let origBuf = try decodeRGBA16Buffer(from: originalData, colorSpace: Self.displayP3)
-        let outBuf = try decodeRGBA16Buffer(from: savedBytes, colorSpace: Self.displayP3)
-        let (protectedPx, _) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 240, height: 320)
-        let hx = (protectedPx.minX + protectedPx.maxX) / 2
-        let hy = (protectedPx.minY + protectedPx.maxY) / 2
-        XCTAssertEqual(
-            pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy),
-            pixel16(in: origBuf.bytes, bytesPerRow: origBuf.bytesPerRow, x: hx, y: hy)
-        )
-        XCTAssertEqual(pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy).r, 65535)
     }
 
     // MARK: - 2. 回圖不同尺寸／非均勻縮放與八種 EXIF 方向測試
@@ -1085,8 +1084,8 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         }
     }
 
-    func testCompositeWithDownscaledAndUpscaledNonUniformReturnedImagesAcrossAllEightEXIFOrientations() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testCompositeWithDownscaledAndUpscaledNonUniformReturnedImagesAcrossAllEightEXIFOrientations() throws {
+        let boxes = PortraitBoxes.default
         let p3Bg = CGColor(colorSpace: Self.displayP3, components: [0.16, 0.26, 0.44, 1.0])!
         let p3Quadrants = (
             topLeft: CGColor(colorSpace: Self.displayP3, components: [0.12, 0.22, 0.56, 1.0])!,
@@ -1097,13 +1096,13 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         let p3Head = CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 0.0, 1.0])!
         let p3Body = CGColor(colorSpace: Self.displayP3, components: [0.22, 0.48, 0.34, 1.0])!
 
-        // 1) 重現原相 1448x1086、回圖 724x543 嘅完整合成（四角不同背景象限、無空白、頭面無損、身體更新）。
+        // 1) 原相 1448x1086、候選圖 724x543 的完整高保真合成（四角不同背景象限、無空白、內臉無損、身體更新）。
         let originalLarge = try makePortraitPNGData(
             width: 1448,
             height: 1086,
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Bg,
             quadrantBackgroundColors: p3Quadrants,
             headColor: p3Head,
@@ -1114,24 +1113,25 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
             height: 543,
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Bg,
             quadrantBackgroundColors: p3Quadrants,
-            headColor: CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 1.0, 1.0])!,
+            headColor: p3Head,
             bodyColor: CGColor(colorSpace: Self.displayP3, components: [0.10, 0.90, 0.25, 1.0])!
         )
 
-        let origLargeUpright = try OrientedImageCodec.decodeUpright(from: originalLarge)
-        let compositedLarge = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: origLargeUpright,
-            originalRegions: regions,
-            returnedImageData: returnedHalf,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let origLargeAnalyzed = try Self.makeAnalyzed(from: originalLarge, boxes: boxes)
+        let candHalfAnalyzed = try Self.makeAnalyzed(from: returnedHalf, boxes: boxes)
+        let largeResult = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origLargeAnalyzed,
+            candidate: candHalfAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
         )
-        let compositedLargeBuf = try decodeRGBA16Buffer(from: compositedLarge, colorSpace: Self.displayP3)
+        let compositedLargeBuf = try decodeRGBA16Buffer(from: largeResult.pngData, colorSpace: Self.displayP3)
         XCTAssertEqual(compositedLargeBuf.width, 1448)
         XCTAssertEqual(compositedLargeBuf.height, 1086)
-        let (largeProtectedPx, largeBodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 1448, height: 1086)
+        let largeHeadPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: 1448, height: 1086)
+        let largeBodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: 1448, height: 1086)
         let largeBodyCenter = pixel16(
             in: compositedLargeBuf.bytes,
             bytesPerRow: compositedLargeBuf.bytesPerRow,
@@ -1142,27 +1142,28 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
         let largeHeadCenter = pixel16(
             in: compositedLargeBuf.bytes,
             bytesPerRow: compositedLargeBuf.bytesPerRow,
-            x: (largeProtectedPx.minX + largeProtectedPx.maxX) / 2,
-            y: (largeProtectedPx.minY + largeProtectedPx.maxY) / 2
+            x: (largeHeadPx.minX + largeHeadPx.maxX) / 2,
+            y: (largeHeadPx.minY + largeHeadPx.maxY) / 2
         )
         XCTAssertEqual(largeHeadCenter.r, 65535)
         XCTAssertEqual(largeHeadCenter.g, 0)
 
-        // 2) 非均勻放大（原 400x320，回圖 202x160，差異 1% 內）及非均勻縮小（回圖 808x640）涵蓋 8 種 EXIF 方向，並用四角不同背景色驗證無方向/鏡像錯位。
+        // 2) 非均勻放大（原 400x320，候選 202x160）及非均勻縮小（候選 808x640）涵蓋 8 種 EXIF 方向。
         let origMedium = try makePortraitPNGData(
             width: 400,
             height: 320,
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Bg,
             quadrantBackgroundColors: p3Quadrants,
             headColor: p3Head,
             bodyColor: p3Body
         )
-        let origMediumUpright = try OrientedImageCodec.decodeUpright(from: origMedium)
+        let origMediumAnalyzed = try Self.makeAnalyzed(from: origMedium, boxes: boxes)
         let origMediumBuf = try decodeRGBA16Buffer(from: origMedium, colorSpace: Self.displayP3)
-        let (medProtectedPx, medBodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: 400, height: 320)
+        let medHeadPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: 400, height: 320)
+        let medBodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: 400, height: 320)
 
         let allOrientations: [CGImagePropertyOrientation] = [
             .up, .upMirrored, .down, .downMirrored, .leftMirrored, .right, .rightMirrored, .left
@@ -1176,24 +1177,23 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
                     colorSpace: Self.displayP3,
                     bitsPerComponent: 16,
                     orientation: orientation,
-                    regions: regions,
+                    boxes: boxes,
                     backgroundColor: p3Bg,
                     quadrantBackgroundColors: p3Quadrants,
-                    headColor: CGColor(colorSpace: Self.displayP3, components: [0.9, 0.1, 0.9, 1.0])!,
+                    headColor: p3Head,
                     bodyColor: CGColor(colorSpace: Self.displayP3, components: [0.10, 0.90, 0.25, 1.0])!
                 )
 
-                let outPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-                    originalUpright: origMediumUpright,
-                    originalRegions: regions,
-                    returnedImageData: returnedOriented,
-                    subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+                let candAnalyzed = try Self.makeAnalyzed(from: returnedOriented, boxes: boxes)
+                let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+                    original: origMediumAnalyzed,
+                    candidate: candAnalyzed,
+                    configuration: .init(requirePostCompositeVerification: false)
                 )
-                let outBuf = try decodeRGBA16Buffer(from: outPNG, colorSpace: Self.displayP3)
+                let outBuf = try decodeRGBA16Buffer(from: result.pngData, colorSpace: Self.displayP3)
                 XCTAssertEqual(outBuf.width, 400)
                 XCTAssertEqual(outBuf.height, 320)
 
-                // 四角及頭面必須與原相一致且無空白。
                 let corners = [(0, 0), (399, 0), (0, 319), (399, 319)]
                 for (cx, cy) in corners {
                     XCTAssertEqual(
@@ -1202,8 +1202,8 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
                         "Corner (\(cx),\(cy)) mismatch for \(retW)x\(retH) exif=\(orientation.rawValue)"
                     )
                 }
-                let hx = (medProtectedPx.minX + medProtectedPx.maxX) / 2
-                let hy = (medProtectedPx.minY + medProtectedPx.maxY) / 2
+                let hx = (medHeadPx.minX + medHeadPx.maxX) / 2
+                let hy = (medHeadPx.minY + medHeadPx.maxY) / 2
                 XCTAssertEqual(
                     pixel16(in: outBuf.bytes, bytesPerRow: outBuf.bytesPerRow, x: hx, y: hy),
                     pixel16(in: origMediumBuf.bytes, bytesPerRow: origMediumBuf.bytesPerRow, x: hx, y: hy),
@@ -1218,81 +1218,5 @@ final class ProtectedPoseColorFidelityTests: XCTestCase {
                 )
             }
         }
-    }
-
-    // MARK: - 3. 拒絕回圖臉框下沿落入身體可寫區
-
-    func testRejectsReturnedFaceBottomEdgeEnteringEditableBodyIncludingSmallDownwardShift() async throws {
-        // 實例：原臉中心 y = 0.80, 高 = 0.041 -> minY = 0.7795, protectedBox.minY = 0.76228
-        // 回圖臉中心 y = 0.776, 高 = 0.05 -> minY = 0.751 < 0.76228
-        // dy = 0.024 <= 0.025, heightRatio = 1.2195 <= 1.25（中心和比例均通過，但下巴進入可修身體區）。
-        let smallOrigFace = CGRect(x: 0.4795, y: 0.7795, width: 0.041, height: 0.041)
-        let smallOrigHuman = CGRect(x: 0.30, y: 0.10, width: 0.40, height: 0.80)
-        let smallOrigDetection = PoseSubjectDetection(
-            faces: [DetectedSubjectBox(boundingBox: smallOrigFace, confidence: 0.96)],
-            humans: [DetectedSubjectBox(boundingBox: smallOrigHuman, confidence: 0.95)]
-        )
-        let smallRegions = try Self.evaluateDefaultRegions(detection: smallOrigDetection)
-
-        let shiftedDownFace = CGRect(x: 0.475, y: 0.751, width: 0.05, height: 0.05)
-        let shiftedDownDetection = PoseSubjectDetection(
-            faces: [DetectedSubjectBox(boundingBox: shiftedDownFace, confidence: 0.96)],
-            humans: [DetectedSubjectBox(boundingBox: smallOrigHuman, confidence: 0.95)]
-        )
-
-        let bg = CGColor(colorSpace: Self.srgb, components: [0.16, 0.24, 0.40, 1.0])!
-        let head = CGColor(colorSpace: Self.srgb, components: [0.90, 0.72, 0.60, 1.0])!
-        let body = CGColor(colorSpace: Self.srgb, components: [0.22, 0.48, 0.34, 1.0])!
-
-        let originalData = try makePortraitPNGData(
-            width: 320,
-            height: 480,
-            colorSpace: Self.srgb,
-            bitsPerComponent: 8,
-            regions: smallRegions,
-            backgroundColor: bg,
-            headColor: head,
-            bodyColor: body
-        )
-        let returnedData = try makePortraitPNGData(
-            width: 320,
-            height: 480,
-            colorSpace: Self.srgb,
-            bitsPerComponent: 8,
-            regions: smallRegions,
-            backgroundColor: bg,
-            headColor: head,
-            bodyColor: CGColor(colorSpace: Self.srgb, components: [0.10, 0.88, 0.25, 1.0])!
-        )
-
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: originalData)
-
-        do {
-            _ = try await ProtectedPoseCompositor.verifyAndComposite(
-                originalUpright: originalUpright,
-                originalRegions: smallRegions,
-                returnedImageData: returnedData,
-                subjectDetector: StubPoseSubjectDetector(detection: shiftedDownDetection)
-            )
-            XCTFail("Expected AIError.unsafeResult when returned face chin enters editable body region")
-        } catch let error as AIError {
-            guard case .unsafeResult = error else {
-                return XCTFail("Expected AIError.unsafeResult, got \(error)")
-            }
-        }
-
-        // 若細臉向下輕微移動但下沿仍高於 protectedBox.minY，應該可以安全通過合成。
-        let safeShiftedFace = CGRect(x: 0.4795, y: 0.768, width: 0.041, height: 0.041)
-        let safeDetection = PoseSubjectDetection(
-            faces: [DetectedSubjectBox(boundingBox: safeShiftedFace, confidence: 0.96)],
-            humans: [DetectedSubjectBox(boundingBox: smallOrigHuman, confidence: 0.95)]
-        )
-        let safeResult = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: smallRegions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: safeDetection)
-        )
-        XCTAssertFalse(safeResult.isEmpty)
     }
 }

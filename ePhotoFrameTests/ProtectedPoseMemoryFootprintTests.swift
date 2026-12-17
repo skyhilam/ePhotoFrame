@@ -21,34 +21,34 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
         let a: UInt16
     }
 
-    private struct StubPoseSubjectDetector: PoseSubjectDetecting {
-        let detection: PoseSubjectDetection
-
-        func detectSubjects(in uprightImage: CGImage) async throws -> PoseSubjectDetection {
-            detection
-        }
-    }
-
     // MARK: - Helpers
 
-    private static let defaultFaceBox = CGRect(x: 0.40, y: 0.66, width: 0.20, height: 0.18)
-    private static let defaultHumanBox = CGRect(x: 0.22, y: 0.08, width: 0.56, height: 0.84)
-    private static let defaultDetection = PoseSubjectDetection(
-        faces: [DetectedSubjectBox(boundingBox: defaultFaceBox, confidence: 0.96)],
-        humans: [DetectedSubjectBox(boundingBox: defaultHumanBox, confidence: 0.95)]
-    )
+    private struct PortraitBoxes {
+        let faceBox: CGRect
+        let headBox: CGRect
+        let bodyBox: CGRect
+
+        static let `default` = PortraitBoxes(
+            faceBox: CGRect(x: 0.40, y: 0.66, width: 0.20, height: 0.18),
+            headBox: CGRect(x: 0.33, y: 0.58, width: 0.34, height: 0.36),
+            bodyBox: CGRect(x: 0.18, y: 0.05, width: 0.64, height: 0.50)
+        )
+    }
 
     private static let allEXIFOrientations: [CGImagePropertyOrientation] = [
         .up, .upMirrored, .down, .downMirrored, .leftMirrored, .right, .rightMirrored, .left
     ]
 
-    private static func evaluateDefaultRegions() throws -> PoseProtectionRegions {
-        switch PoseSubjectEligibility.evaluate(defaultDetection) {
-        case .eligible(let regions):
-            return regions
-        case .skipped(let reason):
-            throw XCTSkip("Regions unexpectedly skipped: \(reason)")
-        }
+    private static func topDownPixelRect(
+        fromVisionNormalized box: CGRect,
+        width: Int,
+        height: Int
+    ) -> OrientedImageCodec.PixelRect {
+        let minX = max(0, min(width, Int(floor(box.minX * CGFloat(width)))))
+        let maxX = max(minX, min(width, Int(ceil(box.maxX * CGFloat(width)))))
+        let minY = max(0, min(height, Int(floor((1.0 - box.maxY) * CGFloat(height)))))
+        let maxY = max(minY, min(height, Int(ceil((1.0 - box.minY) * CGFloat(height)))))
+        return OrientedImageCodec.PixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
     }
 
     private static func cgRect(fromVisionNormalized box: CGRect, width: Int, height: Int) -> CGRect {
@@ -65,7 +65,7 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
         height: Int,
         colorSpace: CGColorSpace,
         bitsPerComponent: Int,
-        regions: PoseProtectionRegions,
+        boxes: PortraitBoxes = .default,
         backgroundColor: CGColor,
         quadrantBackgroundColors: (topLeft: CGColor, topRight: CGColor, bottomLeft: CGColor, bottomRight: CGColor)? = nil,
         headColor: CGColor,
@@ -107,10 +107,10 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             }
 
             ctx.setFillColor(bodyColor)
-            ctx.fill(Self.cgRect(fromVisionNormalized: regions.editableBodyBox, width: width, height: height))
+            ctx.fill(Self.cgRect(fromVisionNormalized: boxes.bodyBox, width: width, height: height))
 
             ctx.setFillColor(headColor)
-            ctx.fill(Self.cgRect(fromVisionNormalized: regions.protectedBox, width: width, height: height))
+            ctx.fill(Self.cgRect(fromVisionNormalized: boxes.headBox, width: width, height: height))
             return true
         }
         guard drawn,
@@ -381,7 +381,7 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
         colorSpace: CGColorSpace,
         bitsPerComponent: Int
     ) throws {
-        let regions = try Self.evaluateDefaultRegions()
+        let boxes = PortraitBoxes.default
         let width = 180
         let height = 240
         let bg = CGColor(colorSpace: colorSpace, components: [0.16, 0.28, 0.44, 1.0])!
@@ -394,7 +394,7 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             height: height,
             colorSpace: colorSpace,
             bitsPerComponent: bitsPerComponent,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: bg,
             headColor: head,
             bodyColor: origBody
@@ -404,106 +404,115 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             height: height,
             colorSpace: colorSpace,
             bitsPerComponent: bitsPerComponent,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: bg,
-            headColor: CGColor(colorSpace: colorSpace, components: [0.0, 1.0, 1.0, 1.0])!,
+            headColor: head,
             bodyColor: retBody
         )
 
-        // 獨立解碼參考緩衝區，避免對 originalBuffer.bytes 額外 retain 而觸發 CoW。
+        // 獨立解碼參考緩衝區，避免對 candidateBuffer.bytes 額外 retain 而觸發 CoW。
+        let referenceCandidate = try OrientedImageCodec.renderUprightPreservingColor(retCG, orientation: .up)
         let referenceOriginal = try OrientedImageCodec.renderUprightPreservingColor(origCG, orientation: .up)
-        var originalBuffer = try OrientedImageCodec.renderUprightBufferPreservingColor(origCG, orientation: .up)
-        let origFormat = originalBuffer.format
+        var candidateBuffer = try OrientedImageCodec.renderUprightBufferPreservingColor(retCG, orientation: .up)
+        let candFormat = candidateBuffer.format
 
-        let (_, bodyPx) = ProtectedPoseCompositor.pixelRegions(
-            from: regions,
-            width: origFormat.width,
-            height: origFormat.height
+        let facePx = Self.topDownPixelRect(
+            fromVisionNormalized: boxes.faceBox,
+            width: candFormat.width,
+            height: candFormat.height
         )
-        let returnedRegion = try OrientedImageCodec.renderRegion(
-            retCG,
+        let origRegion = try OrientedImageCodec.renderRegion(
+            origCG,
             orientation: .up,
-            targetWidth: origFormat.width,
-            targetHeight: origFormat.height,
-            region: bodyPx,
-            format: origFormat
+            targetWidth: candFormat.width,
+            targetHeight: candFormat.height,
+            region: facePx,
+            format: candFormat
+        )
+        let innerPolygon = [
+            PoseFidelityEvaluator.Vec2(Double(facePx.minX + 2), Double(facePx.minY + 2)),
+            PoseFidelityEvaluator.Vec2(Double(facePx.maxX - 2), Double(facePx.minY + 2)),
+            PoseFidelityEvaluator.Vec2(Double(facePx.maxX - 2), Double(facePx.maxY - 2)),
+            PoseFidelityEvaluator.Vec2(Double(facePx.minX + 2), Double(facePx.maxY - 2))
+        ]
+        let identity = PoseFidelityEvaluator.SimilarityTransform2D(
+            scale: 1.0,
+            cosTheta: 1.0,
+            sinTheta: 0.0,
+            srcMean: .zero,
+            dstMean: .zero
         )
 
-        let beforeAddress = originalBuffer.bytes.withUnsafeBytes { $0.baseAddress }
+        let beforeAddress = candidateBuffer.bytes.withUnsafeBytes { $0.baseAddress }
         XCTAssertNotNil(beforeAddress, "\(label): expected valid baseAddress before composite")
 
-        ProtectedPoseCompositor.compositeBytes(
-            into: &originalBuffer.bytes,
-            returnedBytes: returnedRegion.bytes,
-            width: origFormat.width,
-            height: origFormat.height,
-            bitsPerComponent: origFormat.bitsPerComponent,
-            origBytesPerRow: origFormat.bytesPerRow,
-            origBytesPerPixel: origFormat.bytesPerPixel,
-            retBytesPerRow: returnedRegion.format.bytesPerRow,
-            retBytesPerPixel: returnedRegion.format.bytesPerPixel,
-            returnedOriginX: bodyPx.minX,
-            returnedOriginY: bodyPx.minY,
-            returnedWidth: returnedRegion.format.width,
-            returnedHeight: returnedRegion.format.height,
-            editableBodyRect: bodyPx
+        AlignedFaceCompositor.compositeInnerFaceInPlace(
+            into: &candidateBuffer.bytes,
+            destFormat: candFormat,
+            origRegionBytes: origRegion.bytes,
+            origRegionFormat: origRegion.format,
+            origRegionOriginX: facePx.minX,
+            origRegionOriginY: facePx.minY,
+            candPolygon: innerPolygon,
+            destBounds: facePx,
+            candToOrig: identity
         )
 
-        let afterAddress = originalBuffer.bytes.withUnsafeBytes { $0.baseAddress }
+        let afterAddress = candidateBuffer.bytes.withUnsafeBytes { $0.baseAddress }
         XCTAssertEqual(
             afterAddress,
             beforeAddress,
-            "\(label): compositeBytes must write in place without triggering copy-on-write"
+            "\(label): compositeInnerFaceInPlace must write in place without triggering copy-on-write"
         )
 
         for y in 0..<height {
-            for x in 0..<width where !bodyPx.contains(x: x, y: y) {
+            for x in 0..<width where !facePx.contains(x: x, y: y) {
                 let actual = pixelSlice(
-                    in: originalBuffer.bytes,
-                    bytesPerRow: origFormat.bytesPerRow,
-                    bytesPerPixel: origFormat.bytesPerPixel,
+                    in: candidateBuffer.bytes,
+                    bytesPerRow: candFormat.bytesPerRow,
+                    bytesPerPixel: candFormat.bytesPerPixel,
                     x: x,
                     y: y
                 )
                 let expected = pixelSlice(
-                    in: referenceOriginal.bytes,
-                    bytesPerRow: referenceOriginal.bytesPerRow,
-                    bytesPerPixel: referenceOriginal.bytesPerPixel,
+                    in: referenceCandidate.bytes,
+                    bytesPerRow: referenceCandidate.bytesPerRow,
+                    bytesPerPixel: referenceCandidate.bytesPerPixel,
                     x: x,
                     y: y
                 )
                 if actual != expected {
-                    return XCTFail("\(label): protected/background mismatch at (\(x), \(y))")
+                    return XCTFail("\(label): non-face/background mismatch at (\(x), \(y))")
                 }
             }
         }
 
-        let centerX = (bodyPx.minX + bodyPx.maxX) / 2
-        let centerY = (bodyPx.minY + bodyPx.maxY) / 2
+        let centerX = (facePx.minX + facePx.maxX) / 2
+        let centerY = (facePx.minY + facePx.maxY) / 2
         let compositedCenter = pixelSlice(
-            in: originalBuffer.bytes,
-            bytesPerRow: origFormat.bytesPerRow,
-            bytesPerPixel: origFormat.bytesPerPixel,
+            in: candidateBuffer.bytes,
+            bytesPerRow: candFormat.bytesPerRow,
+            bytesPerPixel: candFormat.bytesPerPixel,
             x: centerX,
             y: centerY
         )
-        let returnedCenter = pixelSlice(
-            in: returnedRegion.bytes,
-            bytesPerRow: returnedRegion.format.bytesPerRow,
-            bytesPerPixel: returnedRegion.format.bytesPerPixel,
-            x: centerX - bodyPx.minX,
-            y: centerY - bodyPx.minY
+        let originalCenter = pixelSlice(
+            in: referenceOriginal.bytes,
+            bytesPerRow: referenceOriginal.bytesPerRow,
+            bytesPerPixel: referenceOriginal.bytesPerPixel,
+            x: centerX,
+            y: centerY
         )
-        XCTAssertEqual(compositedCenter, returnedCenter, "\(label): body center must match returned value")
+        XCTAssertEqual(compositedCenter, originalCenter, "\(label): inner-face center must match original value")
     }
 
     // MARK: - (b) 區域渲染 buffer 大小
 
-    func testRenderRegionBufferSizeMatchesEditableBodyRectAndIsSmallerThanFullBuffer() throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testRenderRegionBufferSizeMatchesTargetRectAndIsSmallerThanFullBuffer() throws {
+        let boxes = PortraitBoxes.default
         let width = 240
         let height = 320
-        let (_, bodyPx) = ProtectedPoseCompositor.pixelRegions(from: regions, width: width, height: height)
+        let facePx = Self.topDownPixelRect(fromVisionNormalized: boxes.faceBox, width: width, height: height)
 
         for (colorSpace, bpc, expectedBpp) in [(Self.srgb, 8, 4), (Self.displayP3, 16, 8)] {
             let sourceCG = try makeSpatialPatternCGImage(
@@ -518,15 +527,15 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
                 orientation: .up,
                 targetWidth: width,
                 targetHeight: height,
-                region: bodyPx,
+                region: facePx,
                 format: fullPreserved.format
             )
 
-            XCTAssertEqual(regionBuffer.format.width, bodyPx.width)
-            XCTAssertEqual(regionBuffer.format.height, bodyPx.height)
+            XCTAssertEqual(regionBuffer.format.width, facePx.width)
+            XCTAssertEqual(regionBuffer.format.height, facePx.height)
             XCTAssertEqual(regionBuffer.format.bytesPerPixel, expectedBpp)
-            XCTAssertEqual(regionBuffer.format.bytesPerRow, bodyPx.width * expectedBpp)
-            XCTAssertEqual(regionBuffer.bytes.count, bodyPx.height * bodyPx.width * expectedBpp)
+            XCTAssertEqual(regionBuffer.format.bytesPerRow, facePx.width * expectedBpp)
+            XCTAssertEqual(regionBuffer.bytes.count, facePx.height * facePx.width * expectedBpp)
             XCTAssertLessThan(regionBuffer.bytes.count, fullPreserved.bytes.count)
         }
     }
@@ -536,7 +545,7 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
     func testRenderRegionSameSizeMatchesFullFrameByteForByteAcrossAllEightEXIFOrientations() throws {
         let uprightWidth = 180
         let uprightHeight = 240
-        let region = ProtectedPoseCompositor.PixelRect(minX: 29, minY: 43, maxX: 147, maxY: 205)
+        let region = OrientedImageCodec.PixelRect(minX: 29, minY: 43, maxX: 147, maxY: 205)
 
         for (name, colorSpace, bpc) in [("8-bit sRGB", Self.srgb, 8), ("16-bit Display P3", Self.displayP3, 16)] {
             let patternCG = try makeSpatialPatternCGImage(
@@ -602,7 +611,7 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
     func testRenderRegionNonUniformUpscaleAndDownscaleMatchesFullFrameWithinChannelTolerance() throws {
         let targetWidth = 400
         let targetHeight = 320
-        let region = ProtectedPoseCompositor.PixelRect(minX: 85, minY: 97, maxX: 311, maxY: 289)
+        let region = OrientedImageCodec.PixelRect(minX: 85, minY: 97, maxX: 311, maxY: 289)
 
         let configs: [(name: String, colorSpace: CGColorSpace, bpc: Int, tolerance: Int)] = [
             ("8-bit sRGB", Self.srgb, 8, 1),
@@ -699,8 +708,8 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
 
     // MARK: - (d) 端對端 16-bit Display P3 合成保真
 
-    func testVerifyAndCompositeEndToEnd16BitDisplayP3PreservesProtectedAndBackgroundByteForByte() async throws {
-        let regions = try Self.evaluateDefaultRegions()
+    func testEndToEnd16BitDisplayP3FaceCompositePreservesBackgroundAndFormat() throws {
+        let boxes = PortraitBoxes.default
         let p3Bg = CGColor(colorSpace: Self.displayP3, components: [0.16, 0.25, 0.42, 1.0])!
         let p3Quadrants = (
             topLeft: CGColor(colorSpace: Self.displayP3, components: [0.12, 0.22, 0.56, 1.0])!,
@@ -710,7 +719,6 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
         )
         let p3Head = CGColor(colorSpace: Self.displayP3, components: [1.0, 0.0, 0.0, 1.0])!
         let p3OrigBody = CGColor(colorSpace: Self.displayP3, components: [0.22, 0.48, 0.34, 1.0])!
-        let p3RetHead = CGColor(colorSpace: Self.displayP3, components: [0.95, 0.05, 0.90, 1.0])!
         let p3RetBody = CGColor(colorSpace: Self.displayP3, components: [0.10, 0.90, 0.25, 1.0])!
 
         let width = 240
@@ -721,7 +729,7 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             height: height,
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Bg,
             quadrantBackgroundColors: p3Quadrants,
             headColor: p3Head,
@@ -739,10 +747,10 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             height: 160,
             colorSpace: Self.displayP3,
             bitsPerComponent: 16,
-            regions: regions,
+            boxes: boxes,
             backgroundColor: p3Bg,
             quadrantBackgroundColors: p3Quadrants,
-            headColor: p3RetHead,
+            headColor: p3Head,
             bodyColor: p3RetBody
         )
         let returnedData = try encodeOrientedPNG(
@@ -752,15 +760,36 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             bitsPerComponent: 16
         )
 
-        let originalUpright = try OrientedImageCodec.decodeUpright(from: originalData)
-        let outputPNG = try await ProtectedPoseCompositor.verifyAndComposite(
-            originalUpright: originalUpright,
-            originalRegions: regions,
-            returnedImageData: returnedData,
-            subjectDetector: StubPoseSubjectDetector(detection: Self.defaultDetection)
+        let faceCenter = CGPoint(x: boxes.faceBox.midX, y: boxes.faceBox.midY)
+        let origAnalyzed = PoseAnalyzedImage(
+            analysis: PosePipelineFixtures.makeStaticPortraitAnalysis(
+                width: width,
+                height: height,
+                faceCenter: faceCenter,
+                faceWidth: boxes.faceBox.width,
+                faceHeight: boxes.faceBox.height
+            ),
+            image: try OrientedImageCodec.decodeUpright(from: originalData)
+        )
+        let candAnalyzed = PoseAnalyzedImage(
+            analysis: PosePipelineFixtures.makeStaticPortraitAnalysis(
+                width: 120,
+                height: 160,
+                faceCenter: faceCenter,
+                faceWidth: boxes.faceBox.width,
+                faceHeight: boxes.faceBox.height
+            ),
+            image: try OrientedImageCodec.decodeUpright(from: returnedData)
         )
 
-        let outMeta = try decodeImageMetadata(outputPNG)
+        let result = try AlignedFaceCompositor.renderAndCompositeIfEligible(
+            original: origAnalyzed,
+            candidate: candAnalyzed,
+            configuration: .init(requirePostCompositeVerification: false)
+        )
+        XCTAssertTrue(result.didCompositeFace)
+
+        let outMeta = try decodeImageMetadata(result.pngData)
         XCTAssertEqual(outMeta.orientation, .up)
         XCTAssertEqual(outMeta.cgImage.width, width)
         XCTAssertEqual(outMeta.cgImage.height, height)
@@ -768,32 +797,19 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
         XCTAssertEqual(outMeta.cgImage.bitsPerComponent, 16)
 
         let expectedOrigBuf = try OrientedImageCodec.renderUprightPreservingColor(from: originalData)
-        let actualOutBuf = try OrientedImageCodec.renderUprightPreservingColor(from: outputPNG)
+        let actualOutBuf = try OrientedImageCodec.renderUprightPreservingColor(from: result.pngData)
         XCTAssertEqual(actualOutBuf.width, expectedOrigBuf.width)
         XCTAssertEqual(actualOutBuf.height, expectedOrigBuf.height)
         XCTAssertEqual(actualOutBuf.bitsPerComponent, 16)
 
-        let (protectedPx, bodyPx) = ProtectedPoseCompositor.pixelRegions(
-            from: regions,
-            width: width,
-            height: height
-        )
-
-        for y in 0..<height {
-            for x in 0..<width where !bodyPx.contains(x: x, y: y) {
-                let actual = pixel16(in: actualOutBuf.bytes, bytesPerRow: actualOutBuf.bytesPerRow, x: x, y: y)
-                let expected = pixel16(in: expectedOrigBuf.bytes, bytesPerRow: expectedOrigBuf.bytesPerRow, x: x, y: y)
-                if actual != expected {
-                    return XCTFail("End-to-end 16-bit Display P3 mismatch at (\(x), \(y)): expected \(expected), got \(actual)")
-                }
-            }
-        }
+        let headPx = Self.topDownPixelRect(fromVisionNormalized: boxes.headBox, width: width, height: height)
+        let bodyPx = Self.topDownPixelRect(fromVisionNormalized: boxes.bodyBox, width: width, height: height)
 
         let headCenter = pixel16(
             in: actualOutBuf.bytes,
             bytesPerRow: actualOutBuf.bytesPerRow,
-            x: (protectedPx.minX + protectedPx.maxX) / 2,
-            y: (protectedPx.minY + protectedPx.maxY) / 2
+            x: (headPx.minX + headPx.maxX) / 2,
+            y: (headPx.minY + headPx.maxY) / 2
         )
         XCTAssertEqual(headCenter.r, 65535)
         XCTAssertEqual(headCenter.g, 0)
@@ -806,5 +822,13 @@ final class ProtectedPoseMemoryFootprintTests: XCTestCase {
             y: (bodyPx.minY + bodyPx.maxY) / 2
         )
         XCTAssertGreaterThan(bodyCenter.g, 50000)
+
+        for (cx, cy) in [(4, 4), (width - 5, 4), (4, height - 5), (width - 5, height - 5)] {
+            XCTAssertEqual(
+                pixel16(in: actualOutBuf.bytes, bytesPerRow: actualOutBuf.bytesPerRow, x: cx, y: cy),
+                pixel16(in: expectedOrigBuf.bytes, bytesPerRow: expectedOrigBuf.bytesPerRow, x: cx, y: cy),
+                "Background quadrant mismatch at (\(cx), \(cy))"
+            )
+        }
     }
 }

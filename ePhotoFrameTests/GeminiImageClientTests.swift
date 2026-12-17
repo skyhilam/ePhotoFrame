@@ -824,28 +824,6 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertNil(decision)
     }
 
-    func testPromptBuilderProducesSingleFeaturePromptPerStep() throws {
-        let labels = ["畫質修復", "智能擴圖", "自然修姿"]
-        let defaultSteps = EnhancementOptions.default.orderedSteps
-        XCTAssertEqual(defaultSteps, [.pose([.posture])])
-        let defaultPrompt = PromptBuilder.buildPrompt(for: try XCTUnwrap(defaultSteps.first))
-        XCTAssertEqual(labels.filter { defaultPrompt.contains($0) }, ["自然修姿"])
-
-        XCTAssertTrue(EnhancementOptions(quality: true, expand: false, pose: false).orderedSteps.isEmpty)
-        XCTAssertTrue(EnhancementOptions(quality: true, expand: true, pose: false).orderedSteps.isEmpty)
-
-        let stepCases: [(EnhancementStep, String)] = [
-            (.quality, "畫質修復"),
-            (.expand, "智能擴圖"),
-            (.pose([.posture]), "自然修姿")
-        ]
-        for (step, expectedLabel) in stepCases {
-            let prompt = PromptBuilder.buildPrompt(for: step)
-            let matchedLabels = labels.filter { prompt.contains($0) }
-            XCTAssertEqual(matchedLabels, [expectedLabel], "Step \(step) should contain only \(expectedLabel): \(prompt)")
-        }
-    }
-
     func testEnhanceImageMultiImageInputPreservesOrderAndFormat() async throws {
         let originalImage = Data("original-photo-bytes".utf8)
         let skeletonGuideImage = Data("skeleton-guide-bytes".utf8)

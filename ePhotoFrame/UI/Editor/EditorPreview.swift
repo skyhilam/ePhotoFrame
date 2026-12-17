@@ -55,12 +55,12 @@ struct EditorPreview {
                 switch photo.processedOrigin {
                 case .received:
                     matches = true
-                case .protectedPose:
-                    let steps = photo.options.orderedSteps
-                    if !steps.isEmpty {
-                        let fingerprint = EnhancementCoordinator.makeFingerprint(originalData: data, steps: steps)
-                        matches = photo.hasMatchingProcessedVersion(for: fingerprint)
-                    }
+                case .protectedPose(let signature):
+                    guard let intent = photo.options.activePoseIntent,
+                          signature == ProtectedPoseSignature.make(intent: intent) else { break }
+                    let digest = EnhancementCoordinator.sha256Hex(for: data)
+                    let fingerprint = EnhancementCoordinator.makePoseFingerprint(originalDigest: digest, intent: intent)
+                    matches = photo.hasMatchingProcessedVersion(for: fingerprint)
                 case .legacyLocal, .none:
                     matches = false
                 }

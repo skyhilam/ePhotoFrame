@@ -492,16 +492,17 @@ final class PoseBodyAnalysisTests: XCTestCase {
         XCTAssertLessThan(blurredFaceVar, PoseInputGate.minimumLaplacianVariance)
         XCTAssertGreaterThan(sharpFaceVar, blurredFaceVar * 3.0)
 
+        let torsoRect = CGRect(x: 0.25, y: 0.10, width: 0.50, height: 0.45)
         let sharpTorsoVar = try XCTUnwrap(
             VisionPoseBodyAnalyzer.computeLaplacianVariance(
                 in: sharpUpright.cgImage,
-                normalizedRect: PoseSubjectDetection.defaultRegions.editableBodyBox
+                normalizedRect: torsoRect
             )
         )
         let blurredTorsoVar = try XCTUnwrap(
             VisionPoseBodyAnalyzer.computeLaplacianVariance(
                 in: blurredUpright.cgImage,
-                normalizedRect: PoseSubjectDetection.defaultRegions.editableBodyBox
+                normalizedRect: torsoRect
             )
         )
         XCTAssertGreaterThan(sharpTorsoVar, PoseInputGate.minimumLaplacianVariance)
