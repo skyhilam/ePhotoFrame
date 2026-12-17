@@ -268,6 +268,21 @@ public final class LibraryStore {
         persistAndCleanup()
     }
 
+    /// 設定單張相片的「自然修姿」開關及互斥意圖檔位，並標記為已個別設定。
+    public func setPoseIntent(photo id: UUID, enabled: Bool, intent: PoseIntent) {
+        guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
+
+        var updated = photos[index]
+        updated.options.pose = enabled
+        updated.options.poseIntent = intent
+
+        guard updated.options != photos[index].options else { return }
+        updated.isCustomized = true
+        recordUndoSnapshot()
+        photos[index] = updated
+        persistAndCleanup()
+    }
+
     /// 批量套用單項修圖設定。預設只套用至未個別設定的相片，並回傳被略過的已個別設定相片數。
     @discardableResult
     public func applyToAll(
@@ -276,33 +291,9 @@ public final class LibraryStore {
         overrideCustomized: Bool = false
     ) -> Int {
         guard option == .pose else { return 0 }
-        var skippedCount = 0
-        var updatedPhotos = photos
-        var anyPhotoChanged = false
-
-        for index in updatedPhotos.indices {
-            if updatedPhotos[index].isCustomized && !overrideCustomized {
-                skippedCount += 1
-                continue
-            }
-            if updatedPhotos[index].options[option] != value {
-                updatedPhotos[index].options[option] = value
-                anyPhotoChanged = true
-            }
+        return applyBatchOptionsMutation(overrideCustomized: overrideCustomized) { options in
+            options[option] = value
         }
-
-        var updatedSettings = aiSettings
-        let batchChanged = updatedSettings.batchOptions[option] != value
-        updatedSettings.batchOptions[option] = value
-
-        if anyPhotoChanged || batchChanged {
-            recordUndoSnapshot()
-            photos = updatedPhotos
-            aiSettings = updatedSettings
-            persistAndCleanup()
-        }
-
-        return skippedCount
     }
 
     /// 批量套用「自然修姿」開關及多選組合。預設略過已個別設定的相片並更新 batchOptions；若 styles 為空集則視同關閉並保留上次非空組合。
@@ -312,6 +303,35 @@ public final class LibraryStore {
         styles: Set<PoseStyle>,
         overrideCustomized: Bool = false
     ) -> Int {
+        applyBatchOptionsMutation(overrideCustomized: overrideCustomized) { options in
+            let resolved = Self.resolvedPose(
+                enabled: enabled,
+                styles: styles,
+                fallback: options.poseStyles
+            )
+            options.pose = resolved.pose
+            options.poseStyles = resolved.styles
+        }
+    }
+
+    /// 批量套用「自然修姿」開關及互斥意圖檔位。預設略過已個別設定的相片並回傳略過數，同時更新 `batchOptions`。
+    @discardableResult
+    public func applyPoseIntentToAll(
+        enabled: Bool,
+        intent: PoseIntent,
+        overrideCustomized: Bool = false
+    ) -> Int {
+        applyBatchOptionsMutation(overrideCustomized: overrideCustomized) { options in
+            options.pose = enabled
+            options.poseIntent = intent
+        }
+    }
+
+    @discardableResult
+    private func applyBatchOptionsMutation(
+        overrideCustomized: Bool,
+        mutate: (inout EnhancementOptions) -> Void
+    ) -> Int {
         var skippedCount = 0
         var updatedPhotos = photos
         var anyPhotoChanged = false
@@ -321,29 +341,19 @@ public final class LibraryStore {
                 skippedCount += 1
                 continue
             }
-            let resolved = Self.resolvedPose(
-                enabled: enabled,
-                styles: styles,
-                fallback: updatedPhotos[index].options.poseStyles
-            )
-            if updatedPhotos[index].options.pose != resolved.pose ||
-                updatedPhotos[index].options.poseStyles != resolved.styles {
-                updatedPhotos[index].options.pose = resolved.pose
-                updatedPhotos[index].options.poseStyles = resolved.styles
+            var candidate = updatedPhotos[index].options
+            mutate(&candidate)
+            if candidate != updatedPhotos[index].options {
+                updatedPhotos[index].options = candidate
                 anyPhotoChanged = true
             }
         }
 
         var updatedSettings = aiSettings
-        let resolvedBatch = Self.resolvedPose(
-            enabled: enabled,
-            styles: styles,
-            fallback: updatedSettings.batchOptions.poseStyles
-        )
-        let batchChanged = updatedSettings.batchOptions.pose != resolvedBatch.pose ||
-            updatedSettings.batchOptions.poseStyles != resolvedBatch.styles
-        updatedSettings.batchOptions.pose = resolvedBatch.pose
-        updatedSettings.batchOptions.poseStyles = resolvedBatch.styles
+        var candidateBatch = updatedSettings.batchOptions
+        mutate(&candidateBatch)
+        let batchChanged = candidateBatch != updatedSettings.batchOptions
+        updatedSettings.batchOptions = candidateBatch
 
         if anyPhotoChanged || batchChanged {
             recordUndoSnapshot()

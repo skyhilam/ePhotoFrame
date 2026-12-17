@@ -216,8 +216,18 @@ final class DefaultVersionPolicyTests: XCTestCase {
         )
 
         // 2. .protectedPose 簽名相符（無關 Set 排序）：masterEnabled=true 且 pose 開時採用；masterEnabled=false 時退回原相
-        let activeStyles: Set<PoseStyle> = [.slim, .posture]
-        let matchingOptions = EnhancementOptions(quality: false, expand: false, pose: true, poseStyles: [.posture, .slim])
+        XCTAssertEqual(
+            ProtectedPoseSignature.make(styles: [.slim, .posture]),
+            ProtectedPoseSignature.make(styles: [.posture, .slim])
+        )
+        let activeStyles: Set<PoseStyle> = [.posture]
+        let matchingOptions = EnhancementOptions(
+            quality: false,
+            expand: false,
+            pose: true,
+            poseStyles: [.posture],
+            poseIntent: .posture
+        )
         let matchingSig = ProtectedPoseSignature.make(styles: activeStyles)
         let protectedMatch = try makePhoto(origin: .protectedPose(signature: matchingSig), options: matchingOptions)
         try await assertDefaultSelection(
@@ -236,7 +246,9 @@ final class DefaultVersionPolicyTests: XCTestCase {
 
         // 3. .protectedPose 簽名不符（樣式、pipeline、prompt、model 或 revision 任一改變）-> 不預設採用
         let mismatchedSignatures = [
-            ProtectedPoseSignature.make(styles: [.posture]),
+            ProtectedPoseSignature.make(styles: [.slim]),
+            ProtectedPoseSignature.make(styles: [.arrange]),
+            ProtectedPoseSignature.make(styles: [.slim, .posture]),
             ProtectedPoseSignature.make(styles: activeStyles, pipelineVersion: 2),
             ProtectedPoseSignature.make(styles: activeStyles, promptVersion: 3),
             ProtectedPoseSignature.make(styles: activeStyles, model: "legacy-model"),
@@ -252,10 +264,16 @@ final class DefaultVersionPolicyTests: XCTestCase {
             )
         }
 
-        // 4. .protectedPose 但 pose 關或 poseStyles 為空（即使有舊 quality/expand）-> 不預設採用
+        // 4. .protectedPose 但 pose 關（即使有舊 quality/expand 或較高 poseIntent）或 poseStyles 為空 -> 不預設採用
         let poseOff = try makePhoto(
             origin: .protectedPose(signature: matchingSig),
-            options: EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: activeStyles)
+            options: EnhancementOptions(
+                quality: true,
+                expand: true,
+                pose: false,
+                poseStyles: activeStyles,
+                poseIntent: .redesign
+            )
         )
         try await assertDefaultSelection(
             for: poseOff.photo,
@@ -274,7 +292,7 @@ final class DefaultVersionPolicyTests: XCTestCase {
             masterEnabled: true,
             expectProcessedDefault: false,
             expectedPreviewResult: .stale,
-            expectedSkippedReasons: [.allOptionsDisabled]
+            expectedSkippedReasons: []
         )
 
         // 5. .legacyLocal（即使指紋與目前設定一致）-> 絕不預設採用
@@ -395,5 +413,104 @@ final class DefaultVersionPolicyTests: XCTestCase {
         XCTAssertEqual(loaded.changeNotice, EditorPreview.unchanged)
         XCTAssertEqual(countingStorage.loadOriginalDataCalls, 1)
         XCTAssertEqual(countingStorage.loadProcessedDataCalls, 1)
+    }
+
+    func testLegacyUpgradeAndPoseStyleSelectionRemainConsistentAcrossSaveAndReopen() throws {
+        // 1. 尚在使用的多選樣式設定儲存並重開後，不可靜默變回 [.posture] 或令已處理受保護版本失效
+        let activeDir = try TestFixtures.makeTemporaryDirectory(prefix: "PoseStylePersist")
+        defer { try? FileManager.default.removeItem(at: activeDir) }
+
+        let activeStore = LibraryStore(storage: PhotoStorage(baseDirectory: activeDir))
+        let added = try activeStore.add(imageDataList: [originalBytes])
+        let photoID = added[0].id
+        activeStore.setPose(photo: photoID, enabled: true, styles: [.slim, .arrange])
+
+        let expectedSteps: [EnhancementStep] = [.pose([.slim, .arrange])]
+        let fp = EnhancementCoordinator.makeFingerprint(originalData: originalBytes, steps: expectedSteps)
+        let sig = ProtectedPoseSignature.make(styles: [.slim, .arrange])
+        let procName = try activeStore.storage.saveProcessed(
+            data: processedBytes,
+            photoID: photoID,
+            fingerprint: fp,
+            fileExtension: "png"
+        )
+        activeStore.attachProtectedPoseResult(
+            photoID: photoID,
+            processedFilename: procName,
+            fingerprint: fp,
+            signature: sig
+        )
+        XCTAssertEqual(activeStore.photos[0].defaultProcessedFilename(masterEnabled: true), procName)
+
+        let reopenedActive = LibraryStore(storage: PhotoStorage(baseDirectory: activeDir))
+        let reopenedOptions = try XCTUnwrap(reopenedActive.photos.first?.options)
+        XCTAssertEqual(reopenedOptions.poseStyles, [.slim, .arrange])
+        XCTAssertEqual(reopenedOptions.activePoseStyles, [.slim, .arrange])
+        XCTAssertEqual(reopenedOptions.orderedSteps, expectedSteps)
+        XCTAssertEqual(
+            EnhancementCoordinator.makeFingerprint(originalData: originalBytes, effectiveOptions: reopenedOptions),
+            fp
+        )
+        XCTAssertEqual(reopenedActive.photos[0].defaultProcessedFilename(masterEnabled: true), procName)
+
+        // 2. 舊版未含 poseIntent 的 manifest：首開即正規化為 [.posture]，不採用舊瘦身/修身版，重開後指紋一致
+        let legacyDir = try TestFixtures.makeTemporaryDirectory(prefix: "LegacyUpgradePolicy")
+        defer { try? FileManager.default.removeItem(at: legacyDir) }
+
+        let legacyStorage = PhotoStorage(baseDirectory: legacyDir)
+        let legacyID = UUID()
+        let legacyOrig = try legacyStorage.saveOriginal(data: originalBytes, preferredExtension: "png", id: legacyID)
+        let legacyFP = EnhancementCoordinator.makeFingerprint(originalData: originalBytes, steps: [.pose([.slim, .arrange])])
+        let legacyProc = try legacyStorage.saveProcessed(
+            data: processedBytes,
+            photoID: legacyID,
+            fingerprint: legacyFP,
+            fileExtension: "png"
+        )
+        let legacySig = ProtectedPoseSignature.make(styles: [.slim, .arrange])
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "aiSettings": {
+            "masterEnabled": true,
+            "batchOptions": { "quality": true, "expand": true, "pose": true, "poseStyles": ["arrange", "slim", "sculpt"] }
+          },
+          "photos": [
+            {
+              "id": "\(legacyID.uuidString)",
+              "createdAt": "2026-01-01T00:00:00Z",
+              "originalFilename": "\(legacyOrig)",
+              "processedFilename": "\(legacyProc)",
+              "processedFingerprint": "\(legacyFP)",
+              "processedOrigin": { "protectedPose": { "signature": "\(legacySig)" } },
+              "options": { "quality": true, "expand": true, "pose": true, "poseStyles": ["arrange", "slim", "sculpt"] },
+              "isCustomized": true
+            }
+          ]
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: legacyStorage.libraryFileURL, options: [.atomic])
+
+        let upgradedStore = LibraryStore(storage: legacyStorage)
+        XCTAssertEqual(upgradedStore.aiSettings.batchOptions.activePoseStyles, [.posture])
+        XCTAssertEqual(upgradedStore.aiSettings.batchOptions.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(upgradedStore.photos[0].options.activePoseStyles, [.posture])
+        XCTAssertEqual(upgradedStore.photos[0].options.orderedSteps, [.pose([.posture])])
+        XCTAssertNil(upgradedStore.photos[0].defaultProcessedFilename(masterEnabled: true))
+        let upgradedFP = EnhancementCoordinator.makeFingerprint(
+            originalData: originalBytes,
+            effectiveOptions: upgradedStore.photos[0].options
+        )
+
+        upgradedStore.setMaster(false)
+        upgradedStore.setMaster(true)
+
+        let reopenedUpgraded = LibraryStore(storage: PhotoStorage(baseDirectory: legacyDir))
+        XCTAssertEqual(reopenedUpgraded.photos[0].options.activePoseStyles, [.posture])
+        XCTAssertEqual(reopenedUpgraded.photos[0].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(
+            EnhancementCoordinator.makeFingerprint(originalData: originalBytes, effectiveOptions: reopenedUpgraded.photos[0].options),
+            upgradedFP
+        )
     }
 }

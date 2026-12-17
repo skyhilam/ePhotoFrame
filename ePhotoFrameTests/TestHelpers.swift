@@ -1,8 +1,10 @@
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
+import Vision
 @testable import ePhotoFrame
 
 enum TestImageFormat {
@@ -88,11 +90,12 @@ enum TestFixtures {
         }
     }
 
-    /// 把直立 RGBA8 CGImage 反向編碼成指定 EXIF 方向（支援 1...8 含鏡像 2/4/5/7）的原始檔案位元組。
+    /// 把直立 RGBA8 CGImage 反向編碼成指定 EXIF 方向（支援 1...8 含鏡像 2/4/5/7）及可選 35mm 等效焦距的原始檔案位元組。
     static func makeOrientedData(
         fromUpright uprightImage: CGImage,
         orientation: CGImagePropertyOrientation,
-        format: TestImageFormat = .jpeg
+        format: TestImageFormat = .jpeg,
+        focalLength35mm: Double? = nil
     ) throws -> Data {
         let uprightWidth = uprightImage.width
         let uprightHeight = uprightImage.height
@@ -134,6 +137,11 @@ enum TestFixtures {
         var props: [CFString: Any] = [
             kCGImagePropertyOrientation: Int(orientation.rawValue)
         ]
+        if let focalLength35mm {
+            props[kCGImagePropertyExifDictionary] = [
+                kCGImagePropertyExifFocalLenIn35mmFilm: Int(round(focalLength35mm))
+            ]
+        }
         if format == .jpeg {
             props[kCGImageDestinationLossyCompressionQuality] = 0.98
         }
@@ -142,6 +150,76 @@ enum TestFixtures {
             throw OrientedImageCodecError.encodingFailed
         }
         return mutableData as Data
+    }
+
+    /// 建立具清晰五官、衣服紋理及可選高斯模糊的合成直立人像圖，用於測試實機／Simulator Laplacian 模糊檢測與方向轉換。
+    static func makeTexturedPortraitData(
+        width: Int = 360,
+        height: Int = 480,
+        blurRadius: Double = 0,
+        format: TestImageFormat = .png
+    ) -> Data {
+        let rendererFormat = UIGraphicsImageRendererFormat()
+        rendererFormat.scale = 1.0
+        rendererFormat.opaque = true
+        rendererFormat.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: width, height: height),
+            format: rendererFormat
+        )
+        let sharpImage = renderer.image { context in
+            let cg = context.cgContext
+            UIColor(red: 0.22, green: 0.34, blue: 0.48, alpha: 1.0).setFill()
+            cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+            // 高對比度條紋衣服（軀幹）
+            let bodyRect = topDownRect(fromVisionNormalized: PoseSubjectDetection.defaultRegions.editableBodyBox, width: width, height: height)
+            UIColor(red: 0.16, green: 0.44, blue: 0.32, alpha: 1.0).setFill()
+            cg.fill(bodyRect)
+            UIColor.white.setFill()
+            var y = bodyRect.minY + 6
+            while y < bodyRect.maxY - 6 {
+                cg.fill(CGRect(x: bodyRect.minX + 6, y: y, width: max(8, bodyRect.width - 12), height: 4))
+                y += 14
+            }
+
+            // 臉部與清晰五官特徵（眼、鼻、嘴）
+            let faceRect = topDownRect(fromVisionNormalized: PoseSubjectDetection.defaultFaceBox, width: width, height: height)
+            UIColor(red: 0.92, green: 0.76, blue: 0.65, alpha: 1.0).setFill()
+            cg.fillEllipse(in: faceRect)
+
+            UIColor.black.setFill()
+            let eyeW = max(4, faceRect.width * 0.14)
+            let eyeH = max(3, faceRect.height * 0.09)
+            cg.fillEllipse(in: CGRect(x: faceRect.minX + faceRect.width * 0.25, y: faceRect.minY + faceRect.height * 0.32, width: eyeW, height: eyeH))
+            cg.fillEllipse(in: CGRect(x: faceRect.minX + faceRect.width * 0.61, y: faceRect.minY + faceRect.height * 0.32, width: eyeW, height: eyeH))
+            UIColor(red: 0.55, green: 0.20, blue: 0.20, alpha: 1.0).setFill()
+            cg.fill(CGRect(x: faceRect.minX + faceRect.width * 0.34, y: faceRect.minY + faceRect.height * 0.72, width: faceRect.width * 0.32, height: max(3, faceRect.height * 0.08)))
+        }
+
+        let finalImage: UIImage
+        if blurRadius > 0, let ciInput = CIImage(image: sharpImage),
+           let filter = CIFilter(name: "CIGaussianBlur") {
+            let clamped = ciInput.clampedToExtent()
+            filter.setValue(clamped, forKey: kCIInputImageKey)
+            filter.setValue(blurRadius, forKey: kCIInputRadiusKey)
+            let ciContext = CIContext(options: [.useSoftwareRenderer: true])
+            if let output = filter.outputImage?.cropped(to: ciInput.extent),
+               let cgOut = ciContext.createCGImage(output, from: ciInput.extent) {
+                finalImage = UIImage(cgImage: cgOut)
+            } else {
+                finalImage = sharpImage
+            }
+        } else {
+            finalImage = sharpImage
+        }
+
+        switch format {
+        case .jpeg:
+            return finalImage.jpegData(compressionQuality: 0.92) ?? Data()
+        case .png:
+            return finalImage.pngData() ?? Data()
+        }
     }
 
     static func topDownRect(fromVisionNormalized box: CGRect, width: Int, height: Int) -> CGRect {
@@ -678,5 +756,313 @@ final class MockSlideshowClock: SlideshowClock {
             accumulated -= activeInterval
             handler()
         }
+    }
+}
+
+/// 供 `PoseBodyAnalysis` 與 `PoseInputGate` 測試使用的骨架、人臉特徵點、人物遮罩建構器與假分析器。
+enum PoseAnalysisFixtures {
+    static let defaultDimensions = ImageDimensions(width: 900, height: 1200)
+    static let defaultFaceBox = CGRect(x: 0.44, y: 0.78, width: 0.12, height: 0.10)
+    static let defaultSharpness = RegionSharpnessMetrics(
+        faceLaplacianVariance: 140.0,
+        torsoLaplacianVariance: 95.0
+    )
+
+    static func makeFaceLandmarks(
+        in faceBox: CGRect = defaultFaceBox,
+        confidence: Float = 0.95,
+        includeEyes: Bool = true,
+        includeNose: Bool = true,
+        includeMouth: Bool = true
+    ) -> AnalyzedFaceLandmarks {
+        func pt(_ rx: CGFloat, _ ry: CGFloat) -> AnalyzedLandmarkPoint {
+            AnalyzedLandmarkPoint(
+                location: CGPoint(
+                    x: faceBox.minX + rx * faceBox.width,
+                    y: faceBox.minY + ry * faceBox.height
+                ),
+                confidence: confidence
+            )
+        }
+
+        return AnalyzedFaceLandmarks(
+            leftEye: includeEyes ? [pt(0.28, 0.62), pt(0.35, 0.65), pt(0.42, 0.62), pt(0.35, 0.59)] : [],
+            rightEye: includeEyes ? [pt(0.58, 0.62), pt(0.65, 0.65), pt(0.72, 0.62), pt(0.65, 0.59)] : [],
+            leftPupil: includeEyes ? [pt(0.35, 0.62)] : [],
+            rightPupil: includeEyes ? [pt(0.65, 0.62)] : [],
+            leftEyebrow: includeEyes ? [pt(0.24, 0.74), pt(0.35, 0.76), pt(0.44, 0.74)] : [],
+            rightEyebrow: includeEyes ? [pt(0.56, 0.74), pt(0.65, 0.76), pt(0.76, 0.74)] : [],
+            nose: includeNose ? [pt(0.43, 0.44), pt(0.50, 0.42), pt(0.57, 0.44)] : [],
+            noseCrest: includeNose ? [pt(0.50, 0.60), pt(0.50, 0.52), pt(0.50, 0.45)] : [],
+            outerLips: includeMouth ? [pt(0.36, 0.25), pt(0.50, 0.28), pt(0.64, 0.25), pt(0.50, 0.21)] : [],
+            innerLips: includeMouth ? [pt(0.40, 0.25), pt(0.50, 0.26), pt(0.60, 0.25), pt(0.50, 0.23)] : [],
+            faceContour: [pt(0.14, 0.55), pt(0.25, 0.22), pt(0.50, 0.06), pt(0.75, 0.22), pt(0.86, 0.55)],
+            confidence: confidence
+        )
+    }
+
+    static func makeFace(
+        boundingBox: CGRect = defaultFaceBox,
+        confidence: Float = 0.96,
+        roll: Double? = 0.0,
+        yaw: Double? = 0.0,
+        pitch: Double? = 0.0,
+        withLandmarks: Bool = true
+    ) -> AnalyzedFace {
+        AnalyzedFace(
+            boundingBox: boundingBox,
+            confidence: confidence,
+            roll: roll,
+            yaw: yaw,
+            pitch: pitch,
+            landmarks: withLandmarks ? makeFaceLandmarks(in: boundingBox, confidence: confidence) : nil
+        )
+    }
+
+    /// 建立標準直立全身 19 關節字典（左下角原點 0...1），可再以參數微調旋轉或剔除關節。
+    static func makeStandingJoints(
+        centerX: CGFloat = 0.50,
+        confidence: Float = 0.94,
+        omitting: Set<VNHumanBodyPoseObservation.JointName> = [],
+        overrides: [VNHumanBodyPoseObservation.JointName: CGPoint] = [:]
+    ) -> [VNHumanBodyPoseObservation.JointName: AnalyzedJoint] {
+        var coords: [VNHumanBodyPoseObservation.JointName: CGPoint] = [
+            .nose: CGPoint(x: centerX, y: 0.83),
+            .leftEye: CGPoint(x: centerX + 0.025, y: 0.85),
+            .rightEye: CGPoint(x: centerX - 0.025, y: 0.85),
+            .leftEar: CGPoint(x: centerX + 0.045, y: 0.84),
+            .rightEar: CGPoint(x: centerX - 0.045, y: 0.84),
+            .neck: CGPoint(x: centerX, y: 0.74),
+            .leftShoulder: CGPoint(x: centerX + 0.11, y: 0.71),
+            .rightShoulder: CGPoint(x: centerX - 0.11, y: 0.71),
+            .leftElbow: CGPoint(x: centerX + 0.15, y: 0.58),
+            .rightElbow: CGPoint(x: centerX - 0.15, y: 0.58),
+            .leftWrist: CGPoint(x: centerX + 0.17, y: 0.46),
+            .rightWrist: CGPoint(x: centerX - 0.17, y: 0.46),
+            .root: CGPoint(x: centerX, y: 0.46),
+            .leftHip: CGPoint(x: centerX + 0.08, y: 0.46),
+            .rightHip: CGPoint(x: centerX - 0.08, y: 0.46),
+            .leftKnee: CGPoint(x: centerX + 0.08, y: 0.27),
+            .rightKnee: CGPoint(x: centerX - 0.08, y: 0.27),
+            .leftAnkle: CGPoint(x: centerX + 0.08, y: 0.09),
+            .rightAnkle: CGPoint(x: centerX - 0.08, y: 0.09)
+        ]
+
+        for (name, pt) in overrides {
+            coords[name] = pt
+        }
+        for name in omitting {
+            coords.removeValue(forKey: name)
+        }
+        return coords.mapValues { AnalyzedJoint(location: $0, confidence: confidence) }
+    }
+
+    static func makeHalfBodyJoints(
+        centerX: CGFloat = 0.50,
+        confidence: Float = 0.94,
+        omitting: Set<VNHumanBodyPoseObservation.JointName> = []
+    ) -> [VNHumanBodyPoseObservation.JointName: AnalyzedJoint] {
+        let lowerBody: Set<VNHumanBodyPoseObservation.JointName> = [
+            .leftKnee, .rightKnee, .leftAnkle, .rightAnkle
+        ]
+        return makeStandingJoints(
+            centerX: centerX,
+            confidence: confidence,
+            omitting: lowerBody.union(omitting)
+        )
+    }
+
+    static func makeSittingJoints(
+        centerX: CGFloat = 0.46,
+        confidence: Float = 0.93,
+        includeAnkles: Bool = false
+    ) -> [VNHumanBodyPoseObservation.JointName: AnalyzedJoint] {
+        var omitting: Set<VNHumanBodyPoseObservation.JointName> = []
+        if !includeAnkles {
+            omitting.formUnion([.leftAnkle, .rightAnkle])
+        }
+        return makeStandingJoints(
+            centerX: centerX,
+            confidence: confidence,
+            omitting: omitting,
+            overrides: [
+                .leftKnee: CGPoint(x: centerX + 0.20, y: 0.44),
+                .rightKnee: CGPoint(x: centerX + 0.14, y: 0.43),
+                .leftAnkle: CGPoint(x: centerX + 0.21, y: 0.22),
+                .rightAnkle: CGPoint(x: centerX + 0.15, y: 0.22)
+            ]
+        )
+    }
+
+    /// 依比例化像素座標旋轉指定骨架與臉部（逆時針 `degrees` 為正），模擬正常相機傾斜或肩髖同向斜角。
+    static func makeRotatedAnalysis(
+        tiltDegrees: Double,
+        dimensions: ImageDimensions = defaultDimensions,
+        sceneTiltDegrees: Double? = nil,
+        extraShoulderTiltDegrees: Double = 0,
+        torsoLeanDegrees: Double = 0,
+        headHorizontalOffset: CGFloat = 0,
+        yaw: Double? = 0.0
+    ) -> PoseBodyAnalysis {
+        let aspect = max(0.1, dimensions.aspectRatio)
+        let pivot = CGPoint(x: 0.50, y: 0.46)
+
+        func rotate(_ pt: CGPoint, by deg: Double) -> CGPoint {
+            let rad = deg * .pi / 180.0
+            let px = (pt.x - pivot.x) * aspect
+            let py = pt.y - pivot.y
+            let rx = px * cos(rad) - py * sin(rad)
+            let ry = px * sin(rad) + py * cos(rad)
+            return CGPoint(x: pivot.x + rx / aspect, y: pivot.y + ry)
+        }
+
+        let baseJoints = makeStandingJoints()
+        var rotatedJoints: [VNHumanBodyPoseObservation.JointName: AnalyzedJoint] = [:]
+
+        for (name, joint) in baseJoints {
+            var p = joint.location
+            if name == .nose || name == .leftEye || name == .rightEye || name == .leftEar || name == .rightEar {
+                p.x += headHorizontalOffset
+            }
+            if torsoLeanDegrees != 0 && (name == .neck || name == .leftShoulder || name == .rightShoulder ||
+                name == .nose || name == .leftEye || name == .rightEye || name == .leftEar || name == .rightEar) {
+                p = rotate(p, by: torsoLeanDegrees)
+            }
+            if extraShoulderTiltDegrees != 0 && (name == .leftShoulder || name == .rightShoulder) {
+                let sCenter = CGPoint(x: 0.50, y: 0.71)
+                let rad = extraShoulderTiltDegrees * .pi / 180.0
+                let dx = (p.x - sCenter.x) * aspect
+                let dy = p.y - sCenter.y
+                p = CGPoint(
+                    x: sCenter.x + (dx * cos(rad) - dy * sin(rad)) / aspect,
+                    y: sCenter.y + (dx * sin(rad) + dy * cos(rad))
+                )
+            }
+            rotatedJoints[name] = AnalyzedJoint(location: rotate(p, by: tiltDegrees), confidence: joint.confidence)
+        }
+
+        let nosePt = rotatedJoints[.nose]?.location ?? rotate(CGPoint(x: 0.50 + headHorizontalOffset, y: 0.83), by: tiltDegrees)
+        let faceBox = CGRect(x: nosePt.x - 0.06, y: nosePt.y - 0.05, width: 0.12, height: 0.10)
+        let face = makeFace(
+            boundingBox: faceBox,
+            roll: tiltDegrees * .pi / 180.0,
+            yaw: yaw
+        )
+
+        return makeAnalysis(
+            dimensions: dimensions,
+            faces: [face],
+            bodies: [AnalyzedBodyPose(joints: rotatedJoints, confidence: 0.94)],
+            sceneTiltDegrees: sceneTiltDegrees
+        )
+    }
+
+    static func makeMask(
+        width: Int = 64,
+        height: Int = 80,
+        foregroundRect: CGRect = CGRect(x: 0.28, y: 0.06, width: 0.44, height: 0.86),
+        fillValue: UInt8 = 255
+    ) -> PersonSegmentationMask {
+        var bytes = Data(count: width * height)
+        let x0 = max(0, Int(floor(foregroundRect.minX * Double(width))))
+        let x1 = min(width, Int(ceil(foregroundRect.maxX * Double(width))))
+        let y0 = max(0, Int(floor((1.0 - foregroundRect.maxY) * Double(height))))
+        let y1 = min(height, Int(ceil((1.0 - foregroundRect.minY) * Double(height))))
+
+        bytes.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    ptr[y * width + x] = fillValue
+                }
+            }
+        }
+        return PersonSegmentationMask(width: width, height: height, bytes: bytes)
+    }
+
+    static func makeHand(
+        chirality: HandChirality = .left,
+        origin: CGPoint = CGPoint(x: 0.67, y: 0.45),
+        confidence: Float = 0.90
+    ) -> AnalyzedHandPose {
+        var joints: [VNHumanHandPoseObservation.JointName: AnalyzedJoint] = [:]
+        for (idx, name) in AnalyzedHandPose.supportedJointNames.enumerated() {
+            let offset = CGFloat(idx % 5) * 0.008
+            let row = CGFloat(idx / 5) * 0.010
+            joints[name] = AnalyzedJoint(
+                location: CGPoint(x: origin.x + offset, y: origin.y - row),
+                confidence: confidence
+            )
+        }
+        return AnalyzedHandPose(chirality: chirality, joints: joints, confidence: confidence)
+    }
+
+    static func makeAnalysis(
+        dimensions: ImageDimensions = defaultDimensions,
+        focalLength35mm: Double? = 35.0,
+        faces: [AnalyzedFace] = [makeFace()],
+        bodies: [AnalyzedBodyPose] = [AnalyzedBodyPose(joints: makeStandingJoints(), confidence: 0.95)],
+        hands: [AnalyzedHandPose]? = [makeHand()],
+        personMask: PersonSegmentationMask? = makeMask(),
+        maskSource: MaskSource? = nil,
+        sharpness: RegionSharpnessMetrics? = defaultSharpness,
+        sceneTiltDegrees: Double? = nil,
+        sittingSupportHint: Bool = false
+    ) -> PoseBodyAnalysis {
+        PoseBodyAnalysis(
+            imageDimensions: dimensions,
+            focalLength35mm: focalLength35mm,
+            faces: faces,
+            bodies: bodies,
+            hands: hands,
+            personMask: personMask,
+            maskSource: maskSource,
+            sharpness: sharpness,
+            sceneTiltDegrees: sceneTiltDegrees,
+            sittingSupportHint: sittingSupportHint
+        )
+    }
+}
+
+/// 可控的假全身分析器，供單元測試驗證注入替身行為與傳入的直立影像、焦距。
+final class ControllablePoseBodyAnalyzer: PoseBodyAnalyzing, @unchecked Sendable {
+    typealias Handler = @Sendable (CGImage, Double?) throws -> PoseBodyAnalysis
+
+    private let lock = NSLock()
+    private var handler: Handler
+    private var images: [CGImage] = []
+    private var focalLengths: [Double?] = []
+
+    init(analysis: PoseBodyAnalysis) {
+        self.handler = { _, _ in analysis }
+    }
+
+    init(error: any Error) {
+        self.handler = { _, _ in throw error }
+    }
+
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    var callCount: Int {
+        lock.withLock { images.count }
+    }
+
+    var recordedImages: [CGImage] {
+        lock.withLock { images }
+    }
+
+    var recordedFocalLengths: [Double?] {
+        lock.withLock { focalLengths }
+    }
+
+    func analyze(in uprightImage: CGImage, focalLength35mm: Double?) async throws -> PoseBodyAnalysis {
+        let currentHandler: Handler = lock.withLock {
+            images.append(uprightImage)
+            focalLengths.append(focalLength35mm)
+            return handler
+        }
+        return try currentHandler(uprightImage, focalLength35mm)
     }
 }

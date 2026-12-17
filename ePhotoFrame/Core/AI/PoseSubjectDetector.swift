@@ -81,7 +81,7 @@ public final class VisionPoseSubjectDetector: PoseSubjectDetecting, @unchecked S
     }
 
     #if targetEnvironment(simulator)
-    private static func configureCPUComputeDevice(for request: VNRequest) {
+    static func configureCPUComputeDevice(for request: VNRequest) {
         guard let stageDevices = try? request.supportedComputeStageDevices,
               let mainDevices = stageDevices[.main],
               let cpuDevice = mainDevices.first(where: {
