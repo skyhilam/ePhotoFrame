@@ -172,6 +172,55 @@ final class EnhanceSessionTests: XCTestCase {
         await assertRequestCount(3)
     }
 
+    func testSendPlanRecognizesAllPoseIntentsAlongsideLegacyAndReceivedEditsAfterReopening() async throws {
+        let intents = PoseIntent.allCases
+        let photos = try library.add(imageDataList: Array(repeating: try XCTUnwrap(original), count: intents.count + 2))
+        let storage = library.storage
+        for (photo, intent) in zip(photos, intents) {
+            library.setPoseIntent(photo: photo.id, enabled: true, intent: intent)
+            let fingerprint = EnhancementCoordinator.makePoseFingerprint(originalData: original, intent: intent)
+            let filename = try storage.saveProcessed(
+                data: corrected, photoID: photo.id, fingerprint: fingerprint, fileExtension: "png"
+            )
+            library.attachProtectedPoseResult(
+                photoID: photo.id, processedFilename: filename, fingerprint: fingerprint,
+                signature: ProtectedPoseSignature.make(intent: intent)
+            )
+        }
+        let legacy = photos[intents.count]
+        let oldFingerprint = EnhancementCoordinator.makeFingerprint(originalData: original, effectiveOptions: .default)
+        let oldName = try storage.saveProcessed(
+            data: corrected, photoID: legacy.id, fingerprint: oldFingerprint, fileExtension: "png"
+        )
+        library.attachProtectedPoseResult(
+            photoID: legacy.id, processedFilename: oldName, fingerprint: oldFingerprint,
+            signature: ProtectedPoseSignature.make(styles: [.posture])
+        )
+        let received = photos[intents.count + 1]
+        let receivedName = try storage.saveProcessed(
+            data: corrected, photoID: received.id, fingerprint: "remote", fileExtension: "png"
+        )
+        library.attachProcessedResult(photoID: received.id, processedFilename: receivedName, fingerprint: "remote")
+
+        let reopened = LibraryStore(storage: storage)
+        let plan = SendPlan(library: reopened)
+        await plan.loadVersions()
+        XCTAssertEqual(plan.matchingCount, photos.count)
+        XCTAssertEqual(plan.oldCount, 0)
+        plan.useExistingEdits()
+        XCTAssertEqual(Set(plan.selectedEdits.keys), Set(photos.map(\.id)))
+
+        reopened.setPoseIntent(photo: photos[0].id, enabled: true, intent: .redesign)
+        let changed = SendPlan(library: reopened)
+        await changed.loadVersions()
+        XCTAssertEqual(changed.results[photos[0].id], .stale)
+        changed.review()
+        XCTAssertFalse(changed.usesEdit(photos[0].id))
+        changed.selectEdit(true, for: photos[0].id)
+        XCTAssertTrue(changed.usesEdit(photos[0].id))
+        await assertRequestCount(0)
+    }
+
     func testPreviewRequiresMatchingPoseSignatureAndOriginalFingerprintForEveryIntent() async throws {
         let storage = library.storage
         var photo = try library.add(imageDataList: [original])[0]
@@ -185,6 +234,18 @@ final class EnhanceSessionTests: XCTestCase {
             photo.processedFingerprint = fingerprint
             let current = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
             XCTAssertEqual(current.result, .reusedCached, intent.title)
+            XCTAssertEqual(PhotoCanvas.badgeText(
+                result: current.result, matchesSettings: current.matchesSettings,
+                changeNotice: current.changeNotice, holding: false
+            ), "用修圖 · 符合目前設定")
+
+            if intent != .posture {
+                photo.processedFingerprint = EnhancementCoordinator.makeFingerprint(
+                    originalData: original, effectiveOptions: .default
+                )
+                let wrongPipeline = await EditorPreview.load(photo, masterEnabled: true, storage: storage)
+                XCTAssertEqual(wrongPipeline.result, .stale)
+            }
 
             photo.processedFingerprint = EnhancementCoordinator.makePoseFingerprint(originalData: corrected, intent: intent)
             let replaced = await EditorPreview.load(photo, masterEnabled: true, storage: storage)

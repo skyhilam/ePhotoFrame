@@ -55,11 +55,22 @@ struct EditorPreview {
                 switch photo.processedOrigin {
                 case .received:
                     matches = true
-                case .protectedPose:
-                    let steps = photo.options.orderedSteps
-                    if !steps.isEmpty {
-                        let fingerprint = EnhancementCoordinator.makeFingerprint(originalData: data, steps: steps)
+                case .protectedPose(let signature):
+                    guard let intent = photo.options.activePoseIntent else { break }
+                    let digest = EnhancementCoordinator.sha256Hex(for: data)
+                    let current = signature == ProtectedPoseSignature.make(intent: intent)
+                    if current {
+                        let fingerprint = EnhancementCoordinator.makePoseFingerprint(originalDigest: digest, intent: intent)
                         matches = photo.hasMatchingProcessedVersion(for: fingerprint)
+                    }
+                    // Older protected edits used a style fingerprint. Transitional
+                    // posture records can already carry the default intent signature.
+                    // Never accept a style fingerprint for arrange or redesign.
+                    if !matches, intent == .posture, !current || photo.options.activePoseStyles == [.posture] {
+                        let legacy = EnhancementCoordinator.makeFingerprint(
+                            originalDigest: digest, steps: photo.options.orderedSteps
+                        )
+                        matches = photo.hasMatchingProcessedVersion(for: legacy)
                     }
                 case .legacyLocal, .none:
                     matches = false

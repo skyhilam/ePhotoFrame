@@ -42,9 +42,6 @@ enum Theme {
         static let lg: CGFloat = 20
         static let xl: CGFloat = 32
         static let tap: CGFloat = 44
-        // Thumbnail strip, import note, pose controls through Start and pinned send bar.
-        static let editorControls: CGFloat = 368
-        static let resumeRow: CGFloat = 60
         static let maxWidth: CGFloat = 1180
     }
 
