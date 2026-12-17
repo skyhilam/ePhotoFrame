@@ -11,7 +11,7 @@ enum RouteCopy {
     static let proxyGuidance = "只使用你信任的 HTTPS 代理。設定只存於此裝置。"
     static let keyStorage = "Key 只存於此裝置的 Keychain，不會同步至 iCloud。"
     static let frameTransfer = "同步、傳送到相框及輪播毋須開啟 AI 或設定 Key，也不會使用修姿路線。"
-    static let fees = "每張最多一次修姿請求，可能收費，失敗不會自動重試。"
+    static let fees = "矯正體態、優化擺姿每張最多 3 次請求，智能美姿每張最多 5 次請求。沿用已有版本或本機略過的相片為 0 次。可能收費，失敗不會自動重試。"
 
     static func keyGuidance(for route: GeminiRoute?) -> String {
         let usage = route.map { RouteCopy(route: $0).upload } ?? "儲存 Key 不會上傳相片。"
@@ -25,7 +25,7 @@ enum RouteCopy {
     }
 
     var uploadDetails: String {
-        "API Key 和原相會\(delivery)。" + (self == .proxy ? "代理可讀取 Key 及原相。" : "")
+        "API Key 和原相、修圖結果及所需的姿勢引導圖會\(delivery)。" + (self == .proxy ? "代理可讀取 Key 及原相、引導圖和修圖結果。" : "")
     }
 
     var upload: String {
@@ -44,7 +44,7 @@ enum RouteCopy {
     }
 
     var retry: String {
-        "按「重試」會再發出一次可能收費的修姿請求。\(uploadDetails)"
+        "重試前須重新確認上傳內容及請求上限，可能另行收費。\(uploadDetails)"
     }
 }
 

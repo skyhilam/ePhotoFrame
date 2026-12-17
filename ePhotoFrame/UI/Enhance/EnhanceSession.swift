@@ -1,22 +1,23 @@
 import Foundation
 import Observation
 
-/// A fixed selection and its settings, owned by one presentation of the editor.
+/// One presentation owns one selection, one consent and at most one pending photo.
 @MainActor @Observable
 final class EnhanceSession {
     enum Scope { case single(UUID), all }
-    enum Phase { case checking, missingKey, consent, processing, issue, completed }
+    enum Phase { case checking, missingKey, consent, processing, review, paused, saving, issue, completed }
 
     enum Result: Equatable {
-        case enhanced(Photo, [EnhancementSkipReason])
+        case enhanced(Photo)
         case cached(Photo)
-        case skipped([EnhancementSkipReason])
+        case skipped([PoseSkipReason], suggestion: PoseIntent?)
+        case original(String)
         case failed(String)
         case stopped
 
         var edit: Photo? {
             switch self {
-            case .enhanced(let photo, _), .cached(let photo): photo
+            case .enhanced(let photo), .cached(let photo): photo
             default: nil
             }
         }
@@ -24,7 +25,7 @@ final class EnhanceSession {
 
     struct Upload: Identifiable {
         let photo: Photo
-        let plan: EnhancementPreflight
+        let plan: PosePreflight
         var id: UUID { photo.id }
     }
 
@@ -33,30 +34,29 @@ final class EnhanceSession {
         let photoPosition: String
         let error: AIError?
         let duringCheck: Bool
+        var detail: String? = nil
 
         var position: String {
-            duringCheck ? photoPosition : "\(photoPosition) · 自然修姿"
+            duringCheck ? photoPosition : "\(photoPosition) · \(photo.options.poseIntent.title)"
         }
 
-        var summary: String { duringCheck ? reason : "自然修姿 · \(reason)" }
-
         var reason: String {
+            if let detail { return detail }
             switch error {
-            case .unsafeResult(let detail):
-                "修姿結果未通過保護檢查（\(detail)）。未有儲存，原相及已有版本不變，此請求可能已收費。"
-            case .settingsChanged:
-                "相片或修姿設定已更改，已停止處理。"
-            case .offline:
-                "目前離線或網絡連接中斷，未能修姿。"
-            default:
-                error?.localizedDescription ?? "未能讀取或儲存相片。"
+            case .unsafeResult: return "修姿結果未能通過自動檢查，原相及已有版本不變。"
+            case .settingsChanged: return "相片已移除或設定已更改，已停止處理。"
+            case .offline: return "目前離線或網絡連接中斷，未能修姿。"
+            case .structuredResponseInvalid, .invalidResponse: return "未能讀取 Gemini 的分析或檢查結果。"
+            case .modelRefused: return "Gemini 拒絕處理這張相片。"
+            case .planNotApplicable: return "這張相片不適合目前的修姿方式。"
+            default: return error?.localizedDescription ?? "未能讀取或儲存相片。"
             }
         }
 
         var suggestion: String {
             switch error {
-            case .unsafeResult: "可略過這張，或手動重試。"
             case .settingsChanged: "請返回相片頁核對相片及修姿選項。"
+            case .librarySaveFailed: "請檢查裝置的可用空間。重新修姿前須再次同意上傳。"
             default: error?.recoverySuggestion ?? "請檢查裝置的可用空間，或返回相片頁重新加入原相。"
             }
         }
@@ -78,7 +78,7 @@ final class EnhanceSession {
         }
     }
 
-    let photos: [Photo]
+    private(set) var photos: [Photo]
     let keys: any APIKeyStore
     private let library: LibraryStore
     private let enhancer: EnhancementCoordinator
@@ -92,10 +92,11 @@ final class EnhanceSession {
     private(set) var issue: Issue?
     private(set) var route: GeminiRoute?
     private(set) var notice: String?
-    private(set) var stopped = false
-    private var approvedRoute: GeminiRoute?
+    private(set) var review: PoseCandidateSet?
+    private(set) var selectedID: UUID?
+    private var approval: PoseRunConsent?
+    private var waiter: Task<PoseCandidateSet, Error>?
     private var running = false
-    private var waiter: Task<EnhancementOutcome, Error>?
 
     init(
         library: LibraryStore, enhancer: EnhancementCoordinator, keys: any APIKeyStore,
@@ -112,15 +113,13 @@ final class EnhanceSession {
         }
     }
 
-    var requestCount: Int { uploads.reduce(0) { $0 + $1.plan.requestCount } }
+    var requestCount: Int { uploads.reduce(0) { $0 + $1.plan.maxRequests } }
     var current: Upload? { uploads.indices.contains(processed) ? uploads[processed] : nil }
-    var progress: EnhancementProgress? {
-        guard let current else { return nil }
-        return enhancer.progress(for: current.id)
-    }
+    var position: String { "第 \(processed + 1)／\(uploads.count) 張" }
+    var candidateStore: PoseCandidateStore { enhancer.candidateStore }
+    var stage: PosePipelineStage? { current.flatMap { enhancer.poseStageByPhotoID[$0.id] } }
 
-    // Driven by the sheet's phase task. Re-entering a suspended phase cannot
-    // create a second loop, even if the view is refreshed during a request.
+    // SwiftUI starts a new task for each phase. A refresh cannot duplicate a request.
     func run() async {
         guard !running, !Task.isCancelled else { return }
         running = true
@@ -128,6 +127,7 @@ final class EnhanceSession {
         switch phase {
         case .checking: await check()
         case .processing: await process()
+        case .saving: await save()
         default: break
         }
     }
@@ -152,14 +152,14 @@ final class EnhanceSession {
             guard results[photo.id] == nil else { continue }
             do {
                 try validate(photo)
-                let plan = try await enhancer.preflight(photoID: photo.id)
+                let plan = try await enhancer.preflightPose(photoID: photo.id)
                 guard phase == .checking, !Task.isCancelled else { return }
                 try validate(photo)
                 switch plan {
                 case .cached(let filename, let fingerprint):
                     results[photo.id] = .cached(try edit(photo, filename, fingerprint))
-                case .skipped(let reasons):
-                    results[photo.id] = .skipped(reasons)
+                case .skipped(let reasons, let suggestion):
+                    results[photo.id] = .skipped(reasons, suggestion: suggestion)
                 case .needsRequests:
                     uploads.append(Upload(photo: photo, plan: plan))
                 }
@@ -176,7 +176,6 @@ final class EnhanceSession {
         do {
             route = try routes.loadRoute()
         } catch {
-            route = nil
             fail(first.photo, error: .routeUnavailable, checking: true)
             return
         }
@@ -187,63 +186,155 @@ final class EnhanceSession {
         }
     }
 
+    func downgrade(_ photo: Photo, edits: EditorEdits) {
+        guard phase == .consent || phase == .completed || phase == .missingKey,
+              case .skipped(_, .posture) = results[photo.id],
+              let index = photos.firstIndex(of: photo) else { return }
+        do {
+            try validate(photo)
+            edits.changePhotoPose(photo, intent: .posture, in: library)
+            guard let updated = library.photos.first(where: { $0.id == photo.id }),
+                  updated.options.activePoseIntent == .posture else { throw AIError.settingsChanged }
+            photos[index] = updated
+            results[photo.id] = nil
+            recheck("已為這張相片改用矯正體態，請核對新的上傳安排。")
+        } catch {
+            fail(photo, error: .settingsChanged, checking: true)
+        }
+    }
+
     func consent(to displayedRoute: GeminiRoute) {
-        guard phase == .consent, displayedRoute == route else { return }
-        approvedRoute = displayedRoute
+        guard phase == .consent, displayedRoute == route,
+              let consent = PoseRunConsent.makeIfNeeded(
+                preflightResults: uploads.map { ($0.id, $0.plan) }, route: displayedRoute
+              ), consent.totalMax == requestCount, consent.photoIDs == uploads.map(\.id) else { return }
+        approval = consent
         notice = nil
         phase = .processing
     }
 
     private func process() async {
-        guard let approvedRoute else { return }
+        guard let approval else { return }
         while let upload = current {
             guard phase == .processing, !Task.isCancelled else { return }
             let photo = upload.photo
             do {
-                try validate(photo)
-                // Cancel just this waiter. Other windows can share Core's request.
-                let task = Task { [enhancer] in
+                let task = Task {
                     try Task.checkCancellation()
-                    try self.validate(photo)
-                    return try await enhancer.enhance(photoID: photo.id, approvedRoute: approvedRoute)
+                    try validate(photo)
+                    return try await enhancer.runPose(photoID: photo.id, consent: approval)
                 }
                 waiter = task
                 defer { waiter = nil }
-                let outcome = try await withTaskCancellationHandler {
+                let set = try await withTaskCancellationHandler {
                     try await task.value
                 } onCancel: {
                     task.cancel()
                 }
-                guard phase == .processing, !Task.isCancelled else { return }
-                switch outcome {
-                case .enhanced(let filename, let fingerprint):
-                    let reasons: [EnhancementSkipReason]
-                    if case .needsRequests(_, _, let skipped) = upload.plan { reasons = skipped }
-                    else { reasons = [] }
-                    results[photo.id] = .enhanced(try edit(photo, filename, fingerprint), reasons)
-                case .reusedCached(let filename, let fingerprint):
-                    results[photo.id] = .cached(try edit(photo, filename, fingerprint))
-                case .usedOriginal(let reasons):
-                    results[photo.id] = .skipped(reasons)
+                guard phase == .processing, !Task.isCancelled else {
+                    enhancer.discard(runID: set.runID)
+                    return
                 }
+                review = set
+                try validate(photo)
+                switch set.stopReason {
+                case .reusedCached(let name, let fingerprint):
+                    results[photo.id] = .cached(try edit(photo, name, fingerprint))
+                case .skipped(let reasons, let suggestion):
+                    results[photo.id] = .skipped(reasons, suggestion: suggestion)
+                case .noClearImprovement:
+                    results[photo.id] = .original("未見明確可改善的地方，沒有再修圖。")
+                case .planNotApplicable(let reason):
+                    fail(photo, error: .planNotApplicable(reason: reason), detail: reason)
+                    return
+                case .allCandidatesRejected:
+                    fail(photo, error: .noUsableCandidate, detail: set.rejectionSummary)
+                    return
+                case nil:
+                    guard !set.candidates.isEmpty else { throw AIError.noUsableCandidate }
+                    phase = .review
+                    return
+                }
+                clearReview()
                 processed += 1
             } catch {
                 guard phase == .processing, !Task.isCancelled else { return }
-                switch error {
-                case AIError.consentRequired:
-                    recheck("連線路線已更改，請重新確認上傳原相。")
-                case AIError.cancelled, is CancellationError:
-                    stop()
-                default:
-                    fail(photo, error: error as? AIError, checking: false)
-                }
+                handle(error, for: photo)
                 return
             }
         }
         phase = .completed
     }
 
-    // ComparisonView.Local compares the full saved Photo, including processedOrigin.
+    func pauseReview() {
+        guard phase == .review else { return }
+        selectedID = nil
+        phase = .paused
+    }
+
+    func returnToReview() {
+        guard phase == .paused else { return }
+        phase = .review
+        checkReview()
+    }
+
+    func checkReview() {
+        guard phase == .review || phase == .paused, let photo = current?.photo, let review else { return }
+        do {
+            try validate(photo)
+            guard let liveRoute = try? routes.loadRoute() else { throw AIError.routeUnavailable }
+            guard liveRoute == approval?.route else { throw AIError.consentRequired }
+            guard review.candidates.allSatisfy({
+                candidateStore.candidateExists(runID: review.runID, candidateID: $0.id)
+            }) else { throw PosePipelineError.candidateUnavailable }
+        } catch {
+            handle(error, for: photo)
+        }
+    }
+
+    func select(_ id: UUID?) {
+        guard phase == .review, id == nil || review?.candidates.contains(where: { $0.id == id }) == true else { return }
+        selectedID = id
+    }
+
+    func adoptSelected() {
+        guard phase == .review, selectedID != nil else { return }
+        phase = .saving
+    }
+
+    private func save() async {
+        guard let photo = current?.photo, let selectedID else { return }
+        do {
+            try validate(photo)
+            let outcome = try await enhancer.adopt(candidateID: selectedID, photoID: photo.id)
+            guard phase == .saving else { return }
+            guard case .enhanced(let name, let fingerprint) = outcome else { throw AIError.librarySaveFailed }
+            finishReview(.enhanced(try edit(photo, name, fingerprint)))
+        } catch {
+            guard phase == .saving else { return }
+            handle(error, for: photo)
+        }
+    }
+
+    func keepOriginal() {
+        guard phase == .review else { return }
+        finishReview(.original("未有選用候選，已有版本不變。"))
+    }
+
+    private func finishReview(_ result: Result) {
+        guard let current else { return }
+        results[current.id] = result
+        clearReview()
+        processed += 1
+        phase = self.current == nil ? .completed : .processing
+    }
+
+    private func clearReview() {
+        if let review { enhancer.discard(runID: review.runID) }
+        review = nil
+        selectedID = nil
+    }
+
     private func edit(_ photo: Photo, _ filename: String, _ fingerprint: String) throws -> Photo {
         let saved = try validate(photo)
         guard saved.processedFilename == filename, saved.processedFingerprint == fingerprint else {
@@ -252,20 +343,35 @@ final class EnhanceSession {
         return saved
     }
 
-    private func fail(_ photo: Photo, error: AIError?, checking: Bool) {
+    private func handle(_ error: Error, for photo: Photo) {
+        switch error {
+        case AIError.consentRequired:
+            recheck("連線路線已更改，已清除未選用的候選。請重新確認上傳安排。")
+        case AIError.cancelled, is CancellationError:
+            stop()
+        case PosePipelineError.candidateUnavailable:
+            fail(photo, error: .noUsableCandidate, detail: "候選已過期，未有儲存。請重新檢查或保留原相。")
+        case LibraryStoreError.photoNotFound:
+            fail(photo, error: .settingsChanged)
+        default:
+            fail(photo, error: error as? AIError)
+        }
+    }
+
+    private func fail(_ photo: Photo, error: AIError?, checking: Bool = false, detail: String? = nil) {
+        clearReview()
+        approval = nil
+        if error == .routeUnavailable { route = nil }
         let index = checking ? photos.firstIndex(where: { $0.id == photo.id }) ?? 0 : processed
         let position = "第 \(index + 1)／\(checking ? photos.count : uploads.count) 張"
-        if error == .routeUnavailable {
-            route = nil
-            approvedRoute = nil
-        }
-        issue = Issue(photo: photo, photoPosition: position, error: error, duringCheck: checking)
+        issue = Issue(photo: photo, photoPosition: position, error: error, duringCheck: checking, detail: detail)
         phase = .issue
     }
 
     private func recheck(_ message: String? = nil) {
+        clearReview()
         notice = message
-        approvedRoute = nil
+        approval = nil
         route = nil
         issue = nil
         phase = .checking
@@ -278,28 +384,31 @@ final class EnhanceSession {
 
     func resume(skipping: Bool) {
         guard phase == .issue, let issue, skipping || issue.allowsRetry else { return }
-        if skipping {
-            results[issue.photo.id] = .failed("已略過 · \(issue.summary)")
-        }
-        self.issue = nil
-        if issue.duringCheck || approvedRoute == nil {
-            recheck()
-        } else {
-            if skipping { processed += 1 }
-            phase = .processing
-        }
+        if skipping { results[issue.photo.id] = .failed(issue.reason) }
+        recheck()
     }
 
     func stop() {
         guard phase != .completed else { return }
         waiter?.cancel()
-        stopped = true
-        if let issue {
-            results[issue.photo.id] = .failed(issue.summary)
-        }
+        recheck("已停止修姿。已選用的版本會保留，已送出的請求仍可能收費。")
+    }
+
+    func discardAll() {
+        waiter?.cancel()
+        clearReview()
+        approval = nil
+        if let issue { results[issue.photo.id] = .failed(issue.reason) }
         for photo in photos where results[photo.id] == nil {
             results[photo.id] = .stopped
         }
         phase = .completed
+    }
+}
+
+extension PoseCandidateSet {
+    var rejectionSummary: String {
+        let reasons = localizedRejectionReasons.joined(separator: "、")
+        return "自動檢查淘汰了 \(rejectedCandidates.count) 張候選。" + reasons
     }
 }

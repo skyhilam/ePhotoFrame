@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 
 struct PhotoCanvas: View {
@@ -34,9 +35,9 @@ struct PhotoCanvas: View {
             return "無法讀取修圖。\(preview.redo)"
         }
         if preview?.canRequestEdit == true {
-            return "按「開始修姿」並確認。完成後即可拖動分隔線，比較原相和修姿結果。"
+            return "按「開始修姿」並確認上傳，再點選候選，拖動分隔線比較原相。"
         }
-        return "請在「相片」開啟「自然修姿」，按「開始修姿」並確認。完成後即可比較。"
+        return "請在「相片」開啟「自然修姿」，按「開始修姿」並確認上傳，即可比較候選。"
     }
 
     @State private var showingStatus = false
@@ -325,5 +326,72 @@ struct PhotoSplit: View {
             .scaledToFit()
             .frame(width: size.width, height: size.height)
             .background(.black)
+    }
+}
+
+/// Read only the displayed pair, directly from disk. A temporary candidate must
+/// never enter the library thumbnail cache or be identified as a saved edit.
+struct PoseComparison: View {
+    let photo: Photo
+    let candidateURL: URL?
+    var onReady: () -> Void = {}
+    @Environment(LibraryStore.self) private var library
+    @State private var pair: (original: CGImage, edit: CGImage)?
+    @State private var failed = false
+    @State private var split: CGFloat = 0.5
+
+    var body: some View {
+        if !library.photos.contains(photo) {
+            Label("相片或設定已更改，請返回相片頁查看最新版本。", systemImage: "exclamationmark.triangle")
+        } else if let pair {
+            let ratio = CGFloat(pair.original.width) / CGFloat(pair.original.height)
+            PhotoSplit(original: pair.original, processed: pair.edit, split: $split)
+                .aspectRatio(max(0.75, ratio), contentMode: .fit)
+                .frame(maxHeight: 560)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card))
+                .focusable()
+                .onKeyPress(.leftArrow) { adjust(-0.1); return .handled }
+                .onKeyPress(.rightArrow) { adjust(0.1); return .handled }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("左邊原相，右邊修圖")
+                .accessibilityValue("分隔線位置 \(Int((split * 100).rounded()))%")
+                .accessibilityAdjustableAction { adjust($0 == .increment ? 0.1 : -0.1) }
+            Text("左邊原相 · 右邊修圖，拖動分隔線比較")
+                .font(Theme.Typography.body)
+                .foregroundStyle(Theme.Text.secondary)
+        } else if failed {
+            Label("無法載入比較，請返回相片頁重新檢查。", systemImage: "exclamationmark.triangle")
+        } else {
+            ProgressView("正在載入比較…")
+                .frame(minHeight: 180)
+                .task {
+                    let storage = library.storage
+                    let original = storage.originalURL(for: photo.originalFilename)
+                    let edited = candidateURL ?? photo.processedFilename.map { storage.processedURL(for: $0) }
+                    let images = await Task.detached(priority: .userInitiated) { () -> (CGImage, CGImage)? in
+                        guard let edited, let left = Self.preview(original), let right = Self.preview(edited) else { return nil }
+                        return (left, right)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    pair = images
+                    failed = images == nil
+                    if images != nil { onReady() }
+                }
+        }
+    }
+
+    private func adjust(_ delta: CGFloat) {
+        split = min(1, max(0, split + delta))
+    }
+
+    nonisolated private static func preview(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }
