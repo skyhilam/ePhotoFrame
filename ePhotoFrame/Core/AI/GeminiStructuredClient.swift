@@ -259,7 +259,7 @@ public final class GeminiStructuredClient: StructuredVisionClient, @unchecked Se
         let bodyData: Data
         do {
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.withoutEscapingSlashes]
+            encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
             bodyData = try encoder.encode(requestBody)
         } catch {
             throw AIError.invalidResponse

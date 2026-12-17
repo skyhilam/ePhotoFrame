@@ -196,8 +196,14 @@ final class GeminiStructuredClientTests: XCTestCase {
 
             let bodyData = try XCTUnwrap(item.bodyData)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            XCTAssertEqual(Set(json.keys), ["model", "store", "input", "response_format"])
+            XCTAssertNil(json["generationConfig"])
+            XCTAssertNil(json["responseSchema"])
+            XCTAssertNil(json["response_json_schema"])
             XCTAssertEqual(json["model"] as? String, "gemini-3.8-flash")
-            XCTAssertEqual(json["store"] as? Bool, false)
+            let storeNumber = try XCTUnwrap(json["store"] as? NSNumber)
+            XCTAssertEqual(CFGetTypeID(storeNumber), CFBooleanGetTypeID())
+            XCTAssertEqual(storeNumber.boolValue, false)
 
             let input = try XCTUnwrap(json["input"] as? [[String: Any]])
             XCTAssertEqual(input.count, 1 + expectedImages.count)
@@ -211,10 +217,167 @@ final class GeminiStructuredClientTests: XCTestCase {
             }
 
             let format = try XCTUnwrap(json["response_format"] as? [String: Any])
+            XCTAssertEqual(Set(format.keys), ["type", "mime_type", "schema"])
+            XCTAssertNil(format["responseSchema"])
+            XCTAssertNil(format["response_json_schema"])
             XCTAssertEqual(format["type"] as? String, "text")
             XCTAssertEqual(format["mime_type"] as? String, "application/json")
             let sentSchema = try XCTUnwrap(format["schema"] as? NSDictionary)
             XCTAssertEqual(sentSchema, expectedSchemaObject)
+            Self.assertNumericSchemaConstraintsAreJSONNumbers(in: sentSchema)
+        }
+    }
+
+    /// 以 MockURLProtocol（合成資料、假 Key 與 example.invalid 主機）核對三檔規劃與驗收簡化 schema 經 direct 與 custom 路線送出的真實 HTTP payload（僅屬本機 mock 測試，不代表真實服務驗證）。
+    func testSimplifiedPoseSchemasOverDirectAndCustomRoutesURLProtocol() async throws {
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [(GeminiRoute, String)] = [
+            (.direct, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            (.custom(customBase), "https://proxy.example.invalid/v1beta/interactions")
+        ]
+
+        let syntheticImage = ImageInput(data: Data("synthetic-upright-bytes".utf8), mimeType: "image/jpeg")
+
+        let validJudgePayload: [String: Any] = [
+            "identity_same": true,
+            "expression_same": true,
+            "gaze_same": true,
+            "body_shape_same": true,
+            "head_body_ratio_ok": true,
+            "hands_ok": true,
+            "feet_grounded": true,
+            "supports_continuous": true,
+            "held_objects_intact": true,
+            "clothing_logo_intact": true,
+            "background_lines_ok": true,
+            "occlusion_fill_ok": true,
+            "lighting_shadow_ok": true,
+            "pose_changed": true,
+            "pose_improved": true,
+            "confidence": 0.93,
+            "reject_reasons": []
+        ]
+        let judgeResponseData = try Self.makeInteractionsJSON(
+            status: "completed",
+            steps: [[
+                "type": "model_output",
+                "content": [[
+                    "type": "text",
+                    "text": String(decoding: try JSONSerialization.data(withJSONObject: validJudgePayload, options: [.sortedKeys]), as: UTF8.self)
+                ]]
+            ]]
+        )
+
+        for (route, expectedURL) in routes {
+            for intent in PoseIntent.allCases {
+                let proposals: [[String: Any]] = (0..<intent.candidateCount).map { idx in
+                    var proposal: [String: Any] = [
+                        "joint_targets": [[
+                            "joint": idx == 0 ? "left_shoulder" : "right_elbow",
+                            "direction": idx == 0 ? "down" : "outward",
+                            "amplitude": idx == 0 ? 0.04 : 0.09
+                        ]],
+                        "summary": "合成方案 \(idx + 1)"
+                    ]
+                    if intent == .redesign {
+                        proposal["composition_change"] = idx == 0 ? "none" : "rule_of_thirds"
+                    }
+                    return proposal
+                }
+                let planPayload: [String: Any] = [
+                    "scene": ["environment": "indoor", "scene_type": "home_interior"],
+                    "posture_issues": ["shoulder_tilt"],
+                    "body_support": "standing",
+                    "supports": [[
+                        "type": "ground",
+                        "position": ["x": 0.5, "y": 0.09],
+                        "contact_joints": ["left_ankle", "right_ankle"]
+                    ]],
+                    "held_objects": [],
+                    "occlusions": [],
+                    "lighting": ["direction": "front", "quality": "soft"],
+                    "movable_joints": ["left_shoulder", "right_elbow"],
+                    "fixed_joints": ["left_ankle", "right_ankle"],
+                    "no_clear_improvement": false,
+                    "proposals": proposals
+                ]
+                let planResponseData = try Self.makeInteractionsJSON(
+                    status: "completed",
+                    steps: [[
+                        "type": "model_output",
+                        "content": [[
+                            "type": "text",
+                            "text": String(decoding: try JSONSerialization.data(withJSONObject: planPayload, options: [.sortedKeys]), as: UTF8.self)
+                        ]]
+                    ]]
+                )
+
+                MockURLProtocol.setHandler { request, _ in
+                    (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planResponseData)
+                }
+
+                let plan: PosePlan = try await client.generateStructured(
+                    images: [syntheticImage],
+                    prompt: PoseEditPromptBuilder.buildPlannerPrompt(intent: intent),
+                    schema: PosePlanSchema.jsonSchema(for: intent),
+                    apiKey: "AIza-MOCK-KEY",
+                    route: route
+                )
+                XCTAssertEqual(plan.proposals.count, intent.candidateCount)
+
+                let recordedPlan = MockURLProtocol.requests()
+                XCTAssertEqual(recordedPlan.count, 1)
+                let req = recordedPlan[0].request
+                XCTAssertEqual(req.url?.absoluteString, expectedURL)
+                XCTAssertEqual(req.value(forHTTPHeaderField: "Api-Revision"), "2026-05-20")
+                XCTAssertEqual(req.value(forHTTPHeaderField: "x-goog-api-key"), "AIza-MOCK-KEY")
+
+                let bodyData = try XCTUnwrap(recordedPlan[0].bodyData)
+                let bodyText = String(decoding: bodyData, as: UTF8.self)
+                XCTAssertFalse(bodyText.contains("generationConfig"))
+                XCTAssertFalse(bodyText.contains("responseSchema"))
+                XCTAssertFalse(bodyText.contains("response_json_schema"))
+
+                let bodyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+                XCTAssertEqual(Set(bodyJSON.keys), ["model", "store", "input", "response_format"])
+                XCTAssertEqual(bodyJSON["model"] as? String, "gemini-3.8-flash")
+                XCTAssertEqual(bodyJSON["store"] as? Bool, false)
+
+                let format = try XCTUnwrap(bodyJSON["response_format"] as? [String: Any])
+                XCTAssertEqual(Set(format.keys), ["type", "mime_type", "schema"])
+                XCTAssertEqual(format["type"] as? String, "text")
+                XCTAssertEqual(format["mime_type"] as? String, "application/json")
+                let sentSchema = try XCTUnwrap(format["schema"] as? [String: Any])
+                Self.assertNumericSchemaConstraintsAreJSONNumbers(in: sentSchema)
+            }
+
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, judgeResponseData)
+            }
+
+            let judge: PoseJudge = try await client.generateStructured(
+                images: [syntheticImage, syntheticImage],
+                prompt: PoseEditPromptBuilder.buildJudgePrompt(intent: .redesign),
+                schema: PoseJudgeSchema.jsonSchema,
+                apiKey: "AIza-MOCK-KEY",
+                route: route
+            )
+            XCTAssertTrue(judge.passesFidelityChecks)
+
+            let recordedJudge = MockURLProtocol.requests()
+            XCTAssertEqual(recordedJudge.count, 1)
+            XCTAssertEqual(recordedJudge[0].request.url?.absoluteString, expectedURL)
+            XCTAssertEqual(recordedJudge[0].request.value(forHTTPHeaderField: "Api-Revision"), "2026-05-20")
+            let judgeBody = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(recordedJudge[0].bodyData)) as? [String: Any])
+            XCTAssertEqual(Set(judgeBody.keys), ["model", "store", "input", "response_format"])
+            XCTAssertEqual(judgeBody["model"] as? String, "gemini-3.8-flash")
+            XCTAssertEqual(judgeBody["store"] as? Bool, false)
+            let judgeFormat = try XCTUnwrap(judgeBody["response_format"] as? [String: Any])
+            XCTAssertEqual(Set(judgeFormat.keys), ["type", "mime_type", "schema"])
+            XCTAssertEqual(judgeFormat["type"] as? String, "text")
+            XCTAssertEqual(judgeFormat["mime_type"] as? String, "application/json")
+            let judgeSchema = try XCTUnwrap(judgeFormat["schema"] as? [String: Any])
+            Self.assertNumericSchemaConstraintsAreJSONNumbers(in: judgeSchema)
         }
     }
 
@@ -742,6 +905,24 @@ final class GeminiStructuredClientTests: XCTestCase {
             XCTAssertFalse(error.localizedDescription.contains(token), "Description leaked \(token)")
             XCTAssertFalse((error.recoverySuggestion ?? "").contains(token), "Suggestion leaked \(token)")
             XCTAssertFalse(String(describing: error).contains(token), "Debug string leaked \(token)")
+        }
+    }
+
+    private static func assertNumericSchemaConstraintsAreJSONNumbers(in object: Any, path: String = "$") {
+        if let dict = object as? [String: Any] {
+            for (key, value) in dict {
+                if ["minItems", "maxItems", "minimum", "maximum"].contains(key) {
+                    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                        XCTFail("Expected JSON number for \(path).\(key), got \(type(of: value)) (\(value))")
+                        continue
+                    }
+                }
+                assertNumericSchemaConstraintsAreJSONNumbers(in: value, path: "\(path).\(key)")
+            }
+        } else if let array = object as? [Any] {
+            for (idx, item) in array.enumerated() {
+                assertNumericSchemaConstraintsAreJSONNumbers(in: item, path: "\(path)[\(idx)]")
+            }
         }
     }
 }

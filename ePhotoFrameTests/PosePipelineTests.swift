@@ -1121,6 +1121,231 @@ final class PosePipelineTests: XCTestCase {
         // 逐張載入（每次只讀當前相片原圖一次，不一次載入整批）
         XCTAssertEqual(batchStorage.loadedOriginalFilenames, [v3Photo.originalFilename, batchPhoto.originalFilename])
     }
+
+    // MARK: - 8. Simplified Schema Redesign Flow & Local Bad-Plan Rejection via URLProtocol
+
+    /// 以 MockURLProtocol（合成人像、假 Key 與 example.invalid 自訂代理）驗證真實 PosePipeline → GeminiStructuredClient / GeminiImageClient 流程（僅 mock 測試，不代表真實服務驗證）。
+    func testSimplifiedSchemaRedesignProducesTwoIndependentCandidatesAndRejectsBadPlanLocally() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
+        let cand1 = try PosePipelineFixtures.renderSyntheticPortrait(makeRedesignCandidateSpec(armRaise: 0.06))
+        let cand2 = try PosePipelineFixtures.renderSyntheticPortrait(makeRedesignCandidateSpec(armRaise: 0.14))
+        let expectedOrigUpload = try OrientedImageCodec.encodeUprightUploadImage(orig.analyzed.image).data
+        let expectedOrigBase64 = expectedOrigUpload.base64EncodedString()
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+        try routeStore.saveCustom(customBase)
+        try keyStore.saveAPIKey("AIza-MOCK-PIPELINE-KEY")
+
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        libraryStore.setPoseIntent(photo: photo.id, enabled: true, intent: .redesign)
+
+        let redesignPlanDict = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.10]
+                    ],
+                    "composition_change": "none",
+                    "summary": "方案甲：微抬左手腕。"
+                ],
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.15],
+                        ["joint": "right_wrist", "direction": "outward", "amplitude": 0.08]
+                    ],
+                    "composition_change": "rule_of_thirds",
+                    "summary": "方案乙：明顯抬臂與三分法構圖。"
+                ]
+            ]
+        )
+        let planEnvelope = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: redesignPlanDict)
+        let editEnvelope1 = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand1.pngData, mimeType: "image/png")
+        let editEnvelope2 = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand2.pngData, mimeType: "image/png")
+        let judgeEnvelope1 = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makeJudgeDictionary(confidence: 0.82)
+        )
+        let judgeEnvelope2 = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makeJudgeDictionary(confidence: 0.95)
+        )
+
+        MockURLProtocol.setHandler { request, bodyData in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            let formatType = responseFormat["type"] as? String
+            let promptText = ((body["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+
+            if formatType == "image" {
+                let env = promptText.contains("方案乙") ? editEnvelope2 : editEnvelope1
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, env)
+            }
+
+            let required = (responseFormat["schema"] as? [String: Any])?["required"] as? [String] ?? []
+            if required.contains("proposals") {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnvelope)
+            }
+
+            let judgeEnv = promptText.contains("方案乙") ? judgeEnvelope2 : judgeEnvelope1
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, judgeEnv)
+        }
+
+        let coordinator = makeCoordinator(
+            bodyAnalyzer: PosePipelineFixtures.makeMatchingAnalyzer(
+                [
+                    (orig.analyzed.image.cgImage, orig.analyzed.analysis),
+                    (cand1.analyzed.image.cgImage, cand1.analyzed.analysis),
+                    (cand2.analyzed.image.cgImage, cand2.analyzed.analysis)
+                ],
+                fallback: orig.analyzed.analysis
+            )
+        )
+
+        let pf = try await coordinator.preflightPose(photoID: photo.id)
+        let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: customRoute)
+        let candidateSet = try await coordinator.runPose(photoID: photo.id, consent: consent)
+
+        XCTAssertEqual(candidateSet.remainingCount, 2)
+        XCTAssertEqual(candidateSet.candidates.count, 2)
+        XCTAssertNil(candidateSet.selectedCandidateID)
+        XCTAssertEqual(candidateSet.recommendedCandidateID, candidateSet.candidates.first?.id)
+        XCTAssertTrue(candidateSet.candidates[0].isRecommended)
+        XCTAssertFalse(candidateSet.candidates[1].isRecommended)
+        XCTAssertEqual(Set(candidateSet.candidates.map(\.proposalIndex)), [0, 1])
+        XCTAssertGreaterThanOrEqual(candidateSet.candidates[0].rankingScore, candidateSet.candidates[1].rankingScore)
+
+        let requests = recordedHTTPRequests()
+        XCTAssertEqual(requests.count, 5, "redesign 必須為 1 規劃 + 2 平行編輯 + 2 驗收 = 5 次請求")
+
+        var editRequestsFromOriginalCount = 0
+        var plannerSchemaValidated = false
+        for recorded in requests {
+            XCTAssertEqual(recorded.request.url?.absoluteString, "https://proxy.example.invalid/v1beta/interactions")
+            XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "Api-Revision"), "2026-05-20")
+            let body = try decodeJSONBody(from: recorded)
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            let imageItems = input.filter { ($0["type"] as? String) == "image" }
+
+            if (responseFormat["type"] as? String) == "image" {
+                XCTAssertEqual(imageItems.count, 1)
+                XCTAssertEqual(imageItems.first?["data"] as? String, expectedOrigBase64, "兩個獨立候選編輯請求都必須從原相出發")
+                editRequestsFromOriginalCount += 1
+            } else if let schema = responseFormat["schema"] as? [String: Any],
+                      let required = schema["required"] as? [String],
+                      required.contains("proposals") {
+                let schemaData = try JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys])
+                let schemaString = String(decoding: schemaData, as: UTF8.self)
+                XCTAssertFalse(schemaString.contains("maxLength"))
+                for joint in PlanJoint.allCases {
+                    XCTAssertFalse(schemaString.contains(joint.rawValue))
+                }
+                plannerSchemaValidated = true
+            }
+        }
+        XCTAssertTrue(plannerSchemaValidated)
+        XCTAssertEqual(editRequestsFromOriginalCount, 2)
+        coordinator.discard(runID: candidateSet.runID)
+        XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+        // 第二階段：喂一份同時含未知關節、超長 summary（>120 字）與 17 個 joint_targets 的規劃回覆 -> 本機拒絕為 structuredResponseInvalid，僅 1 次請求、零編輯
+        MockURLProtocol.reset()
+        let badPhoto = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        libraryStore.setPoseIntent(photo: badPhoto.id, enabled: true, intent: .redesign)
+
+        let overLongSummary = String(repeating: "長", count: 121)
+        var seventeenInvalidTargets: [[String: Any]] = [
+            ["joint": "unknown_wing", "direction": "up_right", "amplitude": 0.10]
+        ]
+        for idx in 1..<17 {
+            seventeenInvalidTargets.append([
+                "joint": idx.isMultiple(of: 2) ? "left_wrist" : "right_wrist",
+                "direction": "up",
+                "amplitude": 0.05
+            ])
+        }
+        let badPlanDictA = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": seventeenInvalidTargets,
+                    "composition_change": "none",
+                    "summary": overLongSummary
+                ],
+                [
+                    "joint_targets": [["joint": "right_elbow", "direction": "outward", "amplitude": 0.08]],
+                    "composition_change": "shift_left",
+                    "summary": "正常第二方案"
+                ]
+            ]
+        )
+        let badPlanEnvA = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: badPlanDictA)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, badPlanEnvA)
+        }
+
+        let pfBadA = try await coordinator.preflightPose(photoID: badPhoto.id)
+        let consentBadA = try PoseRunConsent(photoID: badPhoto.id, preflight: pfBadA, route: customRoute)
+        do {
+            _ = try await coordinator.runPose(photoID: badPhoto.id, consent: consentBadA)
+            XCTFail("含未知關節、超長 summary 與 17 個 joint_targets 必須於本機被拒絕")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .structuredResponseInvalid)
+        }
+
+        let badRequestsA = recordedHTTPRequests()
+        XCTAssertEqual(badRequestsA.count, 1, "只可發出 1 次規劃請求，絕不可發出任何編輯或驗收請求")
+        let badBodyA = try decodeJSONBody(from: badRequestsA[0])
+        XCTAssertEqual((badBodyA["response_format"] as? [String: Any])?["type"] as? String, "text")
+        XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+        // 另確認：即使關節字串全合法，只要含超長 summary 與 17 個 joint_targets 仍由 PosePlanSchema.validate 在本機轉為 structuredResponseInvalid，請求數仍為 1
+        MockURLProtocol.reset()
+        let badPhotoB = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        libraryStore.setPoseIntent(photo: badPhotoB.id, enabled: true, intent: .redesign)
+
+        let seventeenValidNameTargets: [[String: Any]] = (0..<17).map { idx in
+            [
+                "joint": idx.isMultiple(of: 2) ? "left_wrist" : "right_wrist",
+                "direction": "up",
+                "amplitude": 0.05
+            ]
+        }
+        let badPlanDictB = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": seventeenValidNameTargets,
+                    "composition_change": "none",
+                    "summary": overLongSummary
+                ],
+                [
+                    "joint_targets": [["joint": "right_elbow", "direction": "outward", "amplitude": 0.08]],
+                    "composition_change": "shift_left",
+                    "summary": "正常第二方案"
+                ]
+            ]
+        )
+        let badPlanEnvB = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: badPlanDictB)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, badPlanEnvB)
+        }
+
+        let pfBadB = try await coordinator.preflightPose(photoID: badPhotoB.id)
+        let consentBadB = try PoseRunConsent(photoID: badPhotoB.id, preflight: pfBadB, route: customRoute)
+        do {
+            _ = try await coordinator.runPose(photoID: badPhotoB.id, consent: consentBadB)
+            XCTFail("含 17 個 joint_targets 與超長 summary 必須由 PosePlanSchema.validate 拒絕為 structuredResponseInvalid")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .structuredResponseInvalid)
+        }
+
+        let badRequestsB = recordedHTTPRequests()
+        XCTAssertEqual(badRequestsB.count, 1)
+        let badBodyB = try decodeJSONBody(from: badRequestsB[0])
+        XCTAssertEqual((badBodyB["response_format"] as? [String: Any])?["type"] as? String, "text")
+        XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+    }
 }
 
 private final class CountingOriginalStorage: PhotoStoring, @unchecked Sendable {
