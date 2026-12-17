@@ -36,6 +36,8 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertTrue(def.pose)
         XCTAssertEqual(def.poseStyles, [.posture])
         XCTAssertEqual(def.activePoseStyles, [.posture])
+        XCTAssertEqual(def.poseIntent, .posture)
+        XCTAssertEqual(def.activePoseIntent, .posture)
         XCTAssertFalse(def.poseStyles.contains(.slim))
         XCTAssertFalse(def.poseStyles.contains(.sculpt))
         XCTAssertTrue(def.hasAnyEnabled)
@@ -47,6 +49,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertFalse(allOff.pose)
         XCTAssertEqual(allOff.poseStyles, [.posture])
         XCTAssertTrue(allOff.activePoseStyles.isEmpty)
+        XCTAssertNil(allOff.activePoseIntent)
         XCTAssertFalse(allOff.hasAnyEnabled)
 
         let emptyStylesWithPoseOn = EnhancementOptions(
@@ -56,7 +59,8 @@ final class PoseStyleTests: XCTestCase {
             poseStyles: []
         )
         XCTAssertTrue(emptyStylesWithPoseOn.activePoseStyles.isEmpty)
-        XCTAssertFalse(emptyStylesWithPoseOn.hasAnyEnabled)
+        XCTAssertEqual(emptyStylesWithPoseOn.activePoseIntent, .posture)
+        XCTAssertTrue(emptyStylesWithPoseOn.hasAnyEnabled)
 
         let hiddenStylesWithPoseOff = EnhancementOptions(
             quality: false,
@@ -65,6 +69,7 @@ final class PoseStyleTests: XCTestCase {
             poseStyles: [.slim, .sculpt]
         )
         XCTAssertTrue(hiddenStylesWithPoseOff.activePoseStyles.isEmpty)
+        XCTAssertNil(hiddenStylesWithPoseOff.activePoseIntent)
         XCTAssertFalse(hiddenStylesWithPoseOff.hasAnyEnabled)
     }
 
@@ -94,18 +99,34 @@ final class PoseStyleTests: XCTestCase {
             EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         )
 
-        // Encode 必定寫出 poseStyles，且往返一致。
+        // 舊 JSON 沒有 poseIntent 時一律映射最低檔 .posture，不可自動升檔。
+        let legacyMultiStyleData = Data(#"{"quality":true,"expand":true,"pose":true,"poseStyles":["arrange","slim","sculpt"]}"#.utf8)
+        let decodedLegacyMulti = try JSONDecoder().decode(EnhancementOptions.self, from: legacyMultiStyleData)
+        XCTAssertEqual(decodedLegacyMulti.poseIntent, .posture)
+
+        // Encode 必定寫出 poseIntent 及舊版相容的 poseStyles: ["posture"]，且往返一致。
         let custom = EnhancementOptions(
             quality: true,
             expand: false,
             pose: true,
-            poseStyles: [.slim, .arrange]
+            poseStyles: [.slim, .arrange],
+            poseIntent: .arrange
         )
         let encoded = try JSONEncoder().encode(custom)
         let jsonObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        XCTAssertNotNil(jsonObj["poseStyles"])
+        XCTAssertEqual(jsonObj["poseStyles"] as? [String], ["posture"])
+        XCTAssertEqual(jsonObj["poseIntent"] as? String, "arrange")
         let roundTripped = try JSONDecoder().decode(EnhancementOptions.self, from: encoded)
-        XCTAssertEqual(roundTripped, custom)
+        XCTAssertEqual(
+            roundTripped,
+            EnhancementOptions(
+                quality: true,
+                expand: false,
+                pose: true,
+                poseStyles: [.posture],
+                poseIntent: .arrange
+            )
+        )
     }
 
     func testLegacyLibraryManifestJSONDecodesCleanlyWithDefaultPosture() throws {
@@ -312,16 +333,22 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertTrue(singleStepPrompts[1].contains("4:3"))
         XCTAssertFalse(singleStepPrompts[1].contains("畫質"))
 
-        let cases = [
+        let disabledCases = [
             EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.slim, .sculpt, .arrange]),
-            EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: []),
-            EnhancementOptions(quality: true, expand: false, pose: false, poseStyles: [.posture])
+            EnhancementOptions(quality: true, expand: false, pose: false, poseStyles: [.posture]),
+            EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture], poseIntent: .redesign)
         ]
 
-        for options in cases {
+        for options in disabledCases {
             XCTAssertTrue(options.orderedSteps.isEmpty)
+            XCTAssertNil(options.activePoseIntent)
             XCTAssertFalse(options.hasAnyEnabled)
         }
+
+        let emptyLegacyStyles = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [])
+        XCTAssertTrue(emptyLegacyStyles.orderedSteps.isEmpty)
+        XCTAssertEqual(emptyLegacyStyles.activePoseIntent, .posture)
+        XCTAssertTrue(emptyLegacyStyles.hasAnyEnabled)
     }
 
     func testPromptBuilderProducesSingleFeatureLabelAndBulletLinePerStep() {
@@ -350,10 +377,10 @@ final class PoseStyleTests: XCTestCase {
     func testFingerprintOrderIndependenceCombinationSeparationAndLegacyCompatibility() {
         let sampleImage = TestFixtures.makeImageData(width: 200, height: 150, color: .cyan)
 
-        // 勾選次序無關，且僅反映自然修姿步驟及版本（忽略休眠的 quality/expand）
+        // 勾選次序無關，且反映有效意圖、自然修姿步驟及版本（忽略休眠的 quality/expand）
         let optA = EnhancementOptions(quality: true, expand: false, pose: true, poseStyles: [.slim, .posture])
         let optB = EnhancementOptions(quality: false, expand: true, pose: true, poseStyles: [.posture, .slim])
-        XCTAssertEqual(optA.fingerprintComponent, "steps=pose:posture+slim;pv=4")
+        XCTAssertEqual(optA.fingerprintComponent, "intent=posture;steps=pose:posture+slim;pv=4")
         XCTAssertEqual(optA.fingerprintComponent, optB.fingerprintComponent)
         XCTAssertEqual(
             EnhancementCoordinator.makeFingerprint(originalData: sampleImage, effectiveOptions: optA),
@@ -388,13 +415,15 @@ final class PoseStyleTests: XCTestCase {
             legacyPoseV2FP
         )
 
-        // 修姿關閉、空選或只有休眠 quality/expand 時，指紋均只反映 none，且不等於舊合併請求格式
+        // 修姿關閉或只有休眠 quality/expand 時，意圖與步驟指紋均為 none；pose=true 但空樣式則保留有效意圖，步驟為 none
         let poseOffDefault = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         let poseOffHidden = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.slim, .sculpt, .arrange])
+        let poseOffRedesign = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture], poseIntent: .redesign)
         let poseEmpty = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [])
-        XCTAssertEqual(poseOffDefault.fingerprintComponent, "steps=none;pv=4")
-        XCTAssertEqual(poseOffHidden.fingerprintComponent, "steps=none;pv=4")
-        XCTAssertEqual(poseEmpty.fingerprintComponent, "steps=none;pv=4")
+        XCTAssertEqual(poseOffDefault.fingerprintComponent, "intent=none;steps=none;pv=4")
+        XCTAssertEqual(poseOffHidden.fingerprintComponent, "intent=none;steps=none;pv=4")
+        XCTAssertEqual(poseOffRedesign.fingerprintComponent, "intent=none;steps=none;pv=4")
+        XCTAssertEqual(poseEmpty.fingerprintComponent, "intent=posture;steps=none;pv=4")
         XCTAssertEqual(poseOffDefault.fingerprintComponent, EnhancementOptions.allOff.fingerprintComponent)
 
         let legacyNonPoseRaw = "\(imageDigest)|q=1,e=1,p=0|\(GeminiImageClient.modelName)|\(GeminiImageClient.apiRevision)"
@@ -421,7 +450,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertFalse(withDormantQuality.effectiveOptions.pose)
         XCTAssertFalse(withDormantQuality.effectiveOptions.quality)
         XCTAssertTrue(withDormantQuality.steps.isEmpty)
-        XCTAssertEqual(withDormantQuality.effectiveOptions.fingerprintComponent, "steps=none;pv=4")
+        XCTAssertEqual(withDormantQuality.effectiveOptions.fingerprintComponent, "intent=none;steps=none;pv=4")
         XCTAssertEqual(withDormantQuality.skippedReasons, [.allOptionsDisabled])
         XCTAssertEqual(detector.callCount, 0)
 
@@ -446,7 +475,7 @@ final class PoseStyleTests: XCTestCase {
         XCTAssertFalse(noPerson.shouldCallAPI)
         XCTAssertFalse(noPerson.effectiveOptions.pose)
         XCTAssertTrue(noPerson.steps.isEmpty)
-        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "steps=none;pv=4")
+        XCTAssertEqual(noPerson.effectiveOptions.fingerprintComponent, "intent=none;steps=none;pv=4")
         XCTAssertEqual(noPerson.skippedReasons, [.noPersonDetected])
         XCTAssertEqual(detector.callCount, 1)
 
@@ -565,12 +594,12 @@ final class PoseStyleTests: XCTestCase {
         let legacyQEOnly = EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: [.posture])
         XCTAssertTrue(legacyQEOnly.orderedSteps.isEmpty)
         XCTAssertFalse(legacyQEOnly.hasAnyEnabled)
-        XCTAssertEqual(legacyQEOnly.fingerprintComponent, "steps=none;pv=\(PromptBuilder.version)")
+        XCTAssertEqual(legacyQEOnly.fingerprintComponent, "intent=none;steps=none;pv=\(PromptBuilder.version)")
 
         let legacyMixed = EnhancementOptions(quality: true, expand: true, pose: true, poseStyles: [.slim, .posture])
         XCTAssertEqual(legacyMixed.orderedSteps, [.pose([.slim, .posture])])
         XCTAssertTrue(legacyMixed.hasAnyEnabled)
-        XCTAssertEqual(legacyMixed.fingerprintComponent, "steps=pose:posture+slim;pv=\(PromptBuilder.version)")
+        XCTAssertEqual(legacyMixed.fingerprintComponent, "intent=posture;steps=pose:posture+slim;pv=\(PromptBuilder.version)")
 
         for copy in [PoseStyle.posture.subtitle, EnhancementOptionKind.pose.subtitle, PoseStyle.combinationNote] {
             XCTAssertFalse(copy.contains("頭前傾"), "Should not mention 頭前傾: \(copy)")

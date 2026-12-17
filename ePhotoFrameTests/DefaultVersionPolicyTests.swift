@@ -216,8 +216,18 @@ final class DefaultVersionPolicyTests: XCTestCase {
         )
 
         // 2. .protectedPose 簽名相符（無關 Set 排序）：masterEnabled=true 且 pose 開時採用；masterEnabled=false 時退回原相
-        let activeStyles: Set<PoseStyle> = [.slim, .posture]
-        let matchingOptions = EnhancementOptions(quality: false, expand: false, pose: true, poseStyles: [.posture, .slim])
+        XCTAssertEqual(
+            ProtectedPoseSignature.make(styles: [.slim, .posture]),
+            ProtectedPoseSignature.make(styles: [.posture, .slim])
+        )
+        let activeStyles: Set<PoseStyle> = [.posture]
+        let matchingOptions = EnhancementOptions(
+            quality: false,
+            expand: false,
+            pose: true,
+            poseStyles: [.posture],
+            poseIntent: .posture
+        )
         let matchingSig = ProtectedPoseSignature.make(styles: activeStyles)
         let protectedMatch = try makePhoto(origin: .protectedPose(signature: matchingSig), options: matchingOptions)
         try await assertDefaultSelection(
@@ -236,7 +246,9 @@ final class DefaultVersionPolicyTests: XCTestCase {
 
         // 3. .protectedPose 簽名不符（樣式、pipeline、prompt、model 或 revision 任一改變）-> 不預設採用
         let mismatchedSignatures = [
-            ProtectedPoseSignature.make(styles: [.posture]),
+            ProtectedPoseSignature.make(styles: [.slim]),
+            ProtectedPoseSignature.make(styles: [.arrange]),
+            ProtectedPoseSignature.make(styles: [.slim, .posture]),
             ProtectedPoseSignature.make(styles: activeStyles, pipelineVersion: 2),
             ProtectedPoseSignature.make(styles: activeStyles, promptVersion: 3),
             ProtectedPoseSignature.make(styles: activeStyles, model: "legacy-model"),
@@ -252,10 +264,16 @@ final class DefaultVersionPolicyTests: XCTestCase {
             )
         }
 
-        // 4. .protectedPose 但 pose 關或 poseStyles 為空（即使有舊 quality/expand）-> 不預設採用
+        // 4. .protectedPose 但 pose 關（即使有舊 quality/expand 或較高 poseIntent）或 poseStyles 為空 -> 不預設採用
         let poseOff = try makePhoto(
             origin: .protectedPose(signature: matchingSig),
-            options: EnhancementOptions(quality: true, expand: true, pose: false, poseStyles: activeStyles)
+            options: EnhancementOptions(
+                quality: true,
+                expand: true,
+                pose: false,
+                poseStyles: activeStyles,
+                poseIntent: .redesign
+            )
         )
         try await assertDefaultSelection(
             for: poseOff.photo,
@@ -274,7 +292,7 @@ final class DefaultVersionPolicyTests: XCTestCase {
             masterEnabled: true,
             expectProcessedDefault: false,
             expectedPreviewResult: .stale,
-            expectedSkippedReasons: [.allOptionsDisabled]
+            expectedSkippedReasons: []
         )
 
         // 5. .legacyLocal（即使指紋與目前設定一致）-> 絕不預設採用

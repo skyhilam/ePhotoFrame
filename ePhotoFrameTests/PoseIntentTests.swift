@@ -128,22 +128,31 @@ final class PoseIntentTests: XCTestCase {
             XCTAssertFalse(decoded.hasAnyEnabled)
         }
 
-        // 明確指定各合法 poseIntent 字串（即使省略舊鍵 quality/expand/poseStyles）皆正確解碼
+        // 明確指定各合法 poseIntent 字串（即使省略舊鍵 quality/expand/poseStyles）皆正確解碼，且 pose=false 不可復活
         for intent in PoseIntent.allCases {
             let explicitJSON = Data(#"{"pose":true,"poseIntent":"\#(intent.rawValue)"}"#.utf8)
             let decodedExplicit = try JSONDecoder().decode(EnhancementOptions.self, from: explicitJSON)
             XCTAssertTrue(decodedExplicit.pose)
             XCTAssertEqual(decodedExplicit.poseIntent, intent)
             XCTAssertEqual(decodedExplicit.activePoseIntent, intent)
+
+            let disabledExplicitJSON = Data(#"{"quality":true,"expand":true,"pose":false,"poseIntent":"\#(intent.rawValue)"}"#.utf8)
+            let decodedDisabledExplicit = try JSONDecoder().decode(EnhancementOptions.self, from: disabledExplicitJSON)
+            XCTAssertFalse(decodedDisabledExplicit.pose)
+            XCTAssertEqual(decodedDisabledExplicit.poseIntent, intent)
+            XCTAssertNil(decodedDisabledExplicit.activePoseIntent)
+            XCTAssertFalse(decodedDisabledExplicit.hasAnyEnabled)
         }
 
-        // 不明或空值的 poseIntent 字串必須回落 .posture 而不可拋出錯誤
-        let unknownIntentJSON = Data(
-            #"{"quality":false,"expand":false,"pose":true,"poseStyles":["arrange"],"poseIntent":"ultra_future_mode"}"#.utf8
-        )
-        let decodedUnknown = try JSONDecoder().decode(EnhancementOptions.self, from: unknownIntentJSON)
-        XCTAssertTrue(decodedUnknown.pose)
-        XCTAssertEqual(decodedUnknown.poseIntent, .posture)
+        // 不明、空字串或空值的 poseIntent 必須回落 .posture 而不可拋出錯誤
+        for invalidIntent in ["ultra_future_mode", ""] {
+            let unknownIntentJSON = Data(
+                #"{"quality":false,"expand":false,"pose":true,"poseStyles":["arrange"],"poseIntent":"\#(invalidIntent)"}"#.utf8
+            )
+            let decodedUnknown = try JSONDecoder().decode(EnhancementOptions.self, from: unknownIntentJSON)
+            XCTAssertTrue(decodedUnknown.pose)
+            XCTAssertEqual(decodedUnknown.poseIntent, .posture)
+        }
 
         let nullIntentJSON = Data(
             #"{"quality":false,"expand":false,"pose":false,"poseIntent":null}"#.utf8
