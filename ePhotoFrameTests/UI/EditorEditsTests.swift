@@ -46,6 +46,7 @@ final class EditorEditsTests: XCTestCase {
 
     func testEnhancementCardPoseIntentRowsDoNotOverlapOnIPadPortraitOrLargeText() {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let previousKeyWindow = scene?.keyWindow
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 744, height: 1133))
         let editor = EditorView(
             preview: nil, enhancing: false, addPhotos: {}, showPhoto: {}, showRoom: {},
@@ -59,6 +60,12 @@ final class EditorEditsTests: XCTestCase {
         let host = UIHostingController(rootView: AnyView(EmptyView()))
         window.rootViewController = host
         window.makeKeyAndVisible()
+        defer {
+            host.rootView = AnyView(EmptyView())
+            window.rootViewController = nil
+            window.isHidden = true
+            previousKeyWindow?.makeKey()
+        }
 
         func verifyLayout(_ collected: [PoseIntentRowLayout], context: String) {
             let byIntent = Dictionary(grouping: collected, by: \.intent)
