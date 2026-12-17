@@ -89,8 +89,9 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     // MARK: - (a) & (b) Coordinator 層失敗防護與模擬重啟
 
     func testEnhanceWhenManifestSaveFailsPreservesOldEditOriginalAndSurvivesRestart() async throws {
-        let originalData = TestFixtures.makePortraitSceneData(width: 240, height: 320)
-        let photo = try libraryStore.add(imageDataList: [originalData])[0]
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
+        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
         let originalBytes = try realStorage.loadOriginalData(filename: photo.originalFilename)
 
         let oldEditBytes = TestFixtures.makeImageData(width: 240, height: 320, color: .systemTeal)
@@ -110,21 +111,34 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         )
         XCTAssertEqual(Set(processedFilesOnDisk()), [oldFilename])
 
-        let client = PosePaintingImageClient()
+        let client = RecordingImageEnhancingClient(
+            responses: [EnhancedImageResult(imageData: cand.pngData, mimeType: "image/png")]
+        )
+        let structuredClient = PosePipelineFixtures.makeDefaultStructuredClient()
+        let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
+            [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand.analyzed.image.cgImage, cand.analyzed.analysis)],
+            fallback: orig.analyzed.analysis
+        )
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
-            client: client
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer),
+            client: client,
+            structuredClient: structuredClient
         )
+
+        let preflight = try await coordinator.preflightPose(photoID: photo.id)
+        let consent = try PoseRunConsent(photoID: photo.id, preflight: preflight, route: .direct)
+        let candidateSet = try await coordinator.runPose(photoID: photo.id, consent: consent)
+        let candidateID = try XCTUnwrap(candidateSet.candidates.first?.id)
 
         storage.resetSaveCallCount()
         storage.shouldFailSave = true
 
         let thrownError: AIError
         do {
-            let outcome = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+            let outcome = try await coordinator.adopt(candidateID: candidateID, photoID: photo.id)
             return XCTFail("Expected librarySaveFailed, got \(outcome)")
         } catch let error as AIError {
             XCTAssertTrue(isLibrarySaveFailed(error), "Unexpected AIError: \(error)")
@@ -173,9 +187,10 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     }
 
     func testEnhanceWhenManifestSaveFailsPreservesPendingSendFrozenFiles() async throws {
-        let originalA = TestFixtures.makePortraitSceneData(width: 240, height: 320, backgroundColor: .systemBlue)
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
+        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
         let originalB = TestFixtures.makePortraitSceneData(width: 240, height: 320, backgroundColor: .systemOrange)
-        let added = try libraryStore.add(imageDataList: [originalA, originalB])
+        let added = try libraryStore.add(imageDataList: [orig.pngData, originalB])
 
         let oldBytes = TestFixtures.makeImageData(width: 240, height: 320, color: .systemTeal)
         let oldFilename = try realStorage.saveProcessed(
@@ -214,19 +229,32 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
         ])
         let pendingDataBefore = try Data(contentsOf: pendingStore.fileURL)
 
-        let client = PosePaintingImageClient()
+        let client = RecordingImageEnhancingClient(
+            responses: [EnhancedImageResult(imageData: cand.pngData, mimeType: "image/png")]
+        )
+        let structuredClient = PosePipelineFixtures.makeDefaultStructuredClient()
+        let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
+            [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand.analyzed.image.cgImage, cand.analyzed.analysis)],
+            fallback: orig.analyzed.analysis
+        )
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
-            client: client
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer),
+            client: client,
+            structuredClient: structuredClient
         )
+
+        let preflight = try await coordinator.preflightPose(photoID: added[0].id)
+        let consent = try PoseRunConsent(photoID: added[0].id, preflight: preflight, route: .direct)
+        let candidateSet = try await coordinator.runPose(photoID: added[0].id, consent: consent)
+        let candidateID = try XCTUnwrap(candidateSet.candidates.first?.id)
 
         storage.shouldFailSave = true
 
         do {
-            let outcome = try await coordinator.enhance(photoID: added[0].id, approvedRoute: .direct)
+            let outcome = try await coordinator.adopt(candidateID: candidateID, photoID: added[0].id)
             XCTFail("Expected librarySaveFailed, got \(outcome)")
         } catch let error as AIError {
             XCTAssertTrue(isLibrarySaveFailed(error), "Unexpected AIError: \(error)")
@@ -487,22 +515,36 @@ final class ProtectedPoseManifestSaveFailureTests: XCTestCase {
     // MARK: - AIError 文案檢查
 
     func testLibrarySaveFailedErrorCopyAndMetadata() async throws {
-        let originalData = TestFixtures.makePortraitSceneData(width: 240, height: 320)
-        let photo = try libraryStore.add(imageDataList: [originalData])[0]
-        let client = PosePaintingImageClient()
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
+        let cand = try PosePipelineFixtures.renderSyntheticPortrait()
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        let client = RecordingImageEnhancingClient(
+            responses: [EnhancedImageResult(imageData: cand.pngData, mimeType: "image/png")]
+        )
+        let structuredClient = PosePipelineFixtures.makeDefaultStructuredClient()
+        let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
+            [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand.analyzed.image.cgImage, cand.analyzed.analysis)],
+            fallback: orig.analyzed.analysis
+        )
         let coordinator = EnhancementCoordinator(
             libraryStore: libraryStore,
             apiKeyStore: keyStore,
             routeStore: routeStore,
-            planner: EnhancementPlanner(subjectDetector: ControllablePoseSubjectDetector.singlePerson),
-            client: client
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer),
+            client: client,
+            structuredClient: structuredClient
         )
+
+        let preflight = try await coordinator.preflightPose(photoID: photo.id)
+        let consent = try PoseRunConsent(photoID: photo.id, preflight: preflight, route: .direct)
+        let candidateSet = try await coordinator.runPose(photoID: photo.id, consent: consent)
+        let candidateID = try XCTUnwrap(candidateSet.candidates.first?.id)
 
         storage.shouldFailSave = true
 
         let error: AIError
         do {
-            let outcome = try await coordinator.enhance(photoID: photo.id, approvedRoute: .direct)
+            let outcome = try await coordinator.adopt(candidateID: candidateID, photoID: photo.id)
             return XCTFail("Expected librarySaveFailed error, got \(outcome)")
         } catch let aiError as AIError {
             XCTAssertTrue(isLibrarySaveFailed(aiError), "Unexpected AIError: \(aiError)")

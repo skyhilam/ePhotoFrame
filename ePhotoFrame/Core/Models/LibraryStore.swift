@@ -250,27 +250,6 @@ public final class LibraryStore {
         PoseCandidateStore.discardRuns(forPhotoID: id, in: storage.baseDirectory)
     }
 
-    /// 設定單張相片的「自然修姿」開關及多選組合，並標記為已個別設定。若 styles 為空集則視同關閉並保留上一次非空組合。
-    public func setPose(photo id: UUID, enabled: Bool, styles: Set<PoseStyle>) {
-        guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
-
-        var updated = photos[index]
-        let resolved = Self.resolvedPose(
-            enabled: enabled,
-            styles: styles,
-            fallback: updated.options.poseStyles
-        )
-        updated.options.pose = resolved.pose
-        updated.options.poseStyles = resolved.styles
-
-        guard updated.options != photos[index].options else { return }
-        updated.isCustomized = true
-        recordUndoSnapshot()
-        photos[index] = updated
-        persistAndCleanup()
-        PoseCandidateStore.discardRuns(forPhotoID: id, in: storage.baseDirectory)
-    }
-
     /// 設定單張相片的「自然修姿」開關及互斥意圖檔位，並標記為已個別設定。
     public func setPoseIntent(photo id: UUID, enabled: Bool, intent: PoseIntent) {
         guard let index = photos.firstIndex(where: { $0.id == id }) else { return }
@@ -297,24 +276,6 @@ public final class LibraryStore {
         guard option == .pose else { return 0 }
         return applyBatchOptionsMutation(overrideCustomized: overrideCustomized) { options in
             options[option] = value
-        }
-    }
-
-    /// 批量套用「自然修姿」開關及多選組合。預設略過已個別設定的相片並更新 batchOptions；若 styles 為空集則視同關閉並保留上次非空組合。
-    @discardableResult
-    public func applyPoseToAll(
-        enabled: Bool,
-        styles: Set<PoseStyle>,
-        overrideCustomized: Bool = false
-    ) -> Int {
-        applyBatchOptionsMutation(overrideCustomized: overrideCustomized) { options in
-            let resolved = Self.resolvedPose(
-                enabled: enabled,
-                styles: styles,
-                fallback: options.poseStyles
-            )
-            options.pose = resolved.pose
-            options.poseStyles = resolved.styles
         }
     }
 
@@ -372,18 +333,6 @@ public final class LibraryStore {
         }
 
         return skippedCount
-    }
-
-    private static func resolvedPose(
-        enabled: Bool,
-        styles: Set<PoseStyle>,
-        fallback: Set<PoseStyle>
-    ) -> (pose: Bool, styles: Set<PoseStyle>) {
-        if styles.isEmpty {
-            let preserved = fallback.isEmpty ? Set([PoseStyle.posture]) : fallback
-            return (false, preserved)
-        }
-        return (enabled, styles)
     }
 
     public func setMaster(_ enabled: Bool) {

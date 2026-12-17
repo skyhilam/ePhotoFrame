@@ -1238,6 +1238,6 @@ final class PoseFidelityEvaluatorTests: XCTestCase {
             judge: makePassingJudge()
         )
         XCTAssertTrue(report.isAccepted, "Natural head shift beyond legacy 0.05 box should pass, got: \(report.hardRejects)")
-        XCTAssertGreaterThan(report.metrics.face.faceCenterShiftNormalized, ProtectedPoseCompositor.maxFaceCenterShift)
+        XCTAssertGreaterThan(report.metrics.face.faceCenterShiftNormalized, 0.05)
     }
 }

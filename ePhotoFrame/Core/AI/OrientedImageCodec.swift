@@ -110,6 +110,28 @@ public enum OrientedImageCodecError: Error, Equatable, Sendable {
 
 /// 負責處理任意 EXIF 方向的圖片解碼、8-bit sRGB 偵測／上傳／比較緩衝區生成、高保真色彩空間與位深渲染，以及無損 PNG 編碼。
 public enum OrientedImageCodec {
+    /// 直立影像座標系下的整數像素矩形（由上而下、`maxX` 與 `maxY` 為開區間上限）。
+    public struct PixelRect: Equatable, Sendable {
+        public let minX: Int
+        public let minY: Int
+        public let maxX: Int
+        public let maxY: Int
+
+        public init(minX: Int, minY: Int, maxX: Int, maxY: Int) {
+            self.minX = minX
+            self.minY = minY
+            self.maxX = maxX
+            self.maxY = maxY
+        }
+
+        public var width: Int { max(0, maxX - minX) }
+        public var height: Int { max(0, maxY - minY) }
+
+        public func contains(x: Int, y: Int) -> Bool {
+            x >= minX && x < maxX && y >= minY && y < maxY
+        }
+    }
+
     public static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     public static let rgbaBitmapInfo = CGBitmapInfo(
         rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -287,7 +309,7 @@ public enum OrientedImageCodec {
         orientation: CGImagePropertyOrientation = .up,
         targetWidth: Int,
         targetHeight: Int,
-        region: ProtectedPoseCompositor.PixelRect,
+        region: PixelRect,
         format: PreservedImageFormat
     ) throws -> (bytes: Data, format: PreservedImageFormat) {
         let swapsDimensions = (5...8).contains(orientation.rawValue)
@@ -675,7 +697,7 @@ public enum OrientedImageCodec {
         orientation: CGImagePropertyOrientation,
         targetWidth: Int,
         targetHeight: Int,
-        region: ProtectedPoseCompositor.PixelRect?,
+        region: PixelRect?,
         colorSpace: CGColorSpace,
         bitsPerComponent: Int,
         bytesPerPixel: Int,

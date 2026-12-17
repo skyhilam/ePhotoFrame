@@ -128,121 +128,6 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(store.redoCount, LibraryStore.maxUndoHistory)
     }
 
-    func testSetPoseSingleStepUndoRedoEmptySetPreservationAndNoOpSkip() throws {
-        let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemTeal)
-        let added = try store.add(imageDataList: [img])
-        let photoID = added[0].id
-        let initialUndoCount = store.undoCount
-
-        // 同預設完全一樣唔應該產生 undo snapshot，亦唔標記為自訂
-        store.setPose(photo: photoID, enabled: true, styles: [.posture])
-        XCTAssertEqual(store.undoCount, initialUndoCount)
-        XCTAssertFalse(store.photos[0].isCustomized)
-
-        // 設定多選組合：標記為已自訂並只記 1 個 snapshot
-        store.setPose(photo: photoID, enabled: true, styles: [.slim, .arrange])
-        XCTAssertEqual(store.undoCount, initialUndoCount + 1)
-        XCTAssertTrue(store.photos[0].isCustomized)
-        XCTAssertEqual(store.photos[0].options.pose, true)
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
-
-        // 相同數值再設一次唔會多記 snapshot
-        store.setPose(photo: photoID, enabled: true, styles: [.arrange, .slim])
-        XCTAssertEqual(store.undoCount, initialUndoCount + 1)
-
-        // 選空集視同關閉，並保留上一次非空組合
-        store.setPose(photo: photoID, enabled: true, styles: [])
-        XCTAssertEqual(store.undoCount, initialUndoCount + 2)
-        XCTAssertFalse(store.photos[0].options.pose)
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
-
-        // 再次用空集或相同關閉狀態呼叫唔會多記 snapshot
-        store.setPose(photo: photoID, enabled: true, styles: [])
-        XCTAssertEqual(store.undoCount, initialUndoCount + 2)
-
-        // Undo / Redo 單步還原
-        store.undo()
-        XCTAssertTrue(store.photos[0].options.pose)
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
-
-        store.undo()
-        XCTAssertTrue(store.photos[0].options.pose)
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.posture])
-        XCTAssertFalse(store.photos[0].isCustomized)
-
-        store.redo()
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
-        store.redo()
-        XCTAssertFalse(store.photos[0].options.pose)
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .arrange])
-
-        // 持久化後重開保留 pose 開關及尚未退役前所選 poseStyles，不悄悄改變設定
-        let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
-        XCTAssertFalse(reopened.photos[0].options.pose)
-        XCTAssertEqual(reopened.photos[0].options.poseStyles, [.slim, .arrange])
-        XCTAssertEqual(reopened.photos[0].options.poseIntent, .posture)
-        XCTAssertTrue(reopened.photos[0].isCustomized)
-    }
-
-    func testApplyPoseToAllSkipsCustomizedOverridesWhenConfirmedAndInheritsOnAdd() throws {
-        let img1 = TestFixtures.makeImageData(width: 200, height: 150, color: .red)
-        let img2 = TestFixtures.makeImageData(width: 200, height: 150, color: .blue)
-        let added = try store.add(imageDataList: [img1, img2])
-
-        store.setPose(photo: added[1].id, enabled: true, styles: [.arrange])
-        let undoBeforeBatch = store.undoCount
-
-        // 無變化唔記 snapshot
-        let noOpSkipped = store.applyPoseToAll(enabled: true, styles: [.posture], overrideCustomized: false)
-        XCTAssertEqual(noOpSkipped, 1)
-        XCTAssertEqual(store.undoCount, undoBeforeBatch)
-
-        // 批量套用：略過已個別設定第 2 張，更新第 1 張同 batchOptions，只記 1 個 snapshot
-        let skipped = store.applyPoseToAll(enabled: true, styles: [.slim, .posture], overrideCustomized: false)
-        XCTAssertEqual(skipped, 1)
-        XCTAssertEqual(store.undoCount, undoBeforeBatch + 1)
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .posture])
-        XCTAssertFalse(store.photos[0].isCustomized)
-        XCTAssertEqual(store.photos[1].options.poseStyles, [.arrange])
-        XCTAssertTrue(store.photos[1].isCustomized)
-        XCTAssertEqual(store.aiSettings.batchOptions.pose, true)
-        XCTAssertEqual(store.aiSettings.batchOptions.poseStyles, [.slim, .posture])
-
-        // 新匯入相片繼承 batchOptions（包含 poseStyles）
-        let img3 = TestFixtures.makeImageData(width: 200, height: 150, color: .green)
-        let added3 = try store.add(imageDataList: [img3])
-        XCTAssertEqual(added3[0].options.pose, true)
-        XCTAssertEqual(added3[0].options.poseStyles, [.slim, .posture])
-        XCTAssertFalse(added3[0].isCustomized)
-
-        // 確認覆寫：全部更新並記 1 個 snapshot
-        let undoBeforeOverride = store.undoCount
-        let overrideSkipped = store.applyPoseToAll(enabled: true, styles: [.sculpt], overrideCustomized: true)
-        XCTAssertEqual(overrideSkipped, 0)
-        XCTAssertEqual(store.undoCount, undoBeforeOverride + 1)
-        XCTAssertTrue(store.photos.allSatisfy { $0.options.pose && $0.options.poseStyles == [.sculpt] })
-
-        // 單步 Undo 同時還原全部相片與 batchOptions
-        store.undo()
-        XCTAssertEqual(store.photos[0].options.poseStyles, [.slim, .posture])
-        XCTAssertEqual(store.photos[1].options.poseStyles, [.arrange])
-        XCTAssertEqual(store.photos[2].options.poseStyles, [.slim, .posture])
-        XCTAssertEqual(store.aiSettings.batchOptions.poseStyles, [.slim, .posture])
-
-        store.redo()
-        XCTAssertTrue(store.photos.allSatisfy { $0.options.poseStyles == [.sculpt] })
-        XCTAssertEqual(store.aiSettings.batchOptions.poseStyles, [.sculpt])
-
-        // 批量空選視同關閉，保留上一次非空組合
-        let undoBeforeEmpty = store.undoCount
-        let emptySkipped = store.applyPoseToAll(enabled: true, styles: [], overrideCustomized: true)
-        XCTAssertEqual(emptySkipped, 0)
-        XCTAssertEqual(store.undoCount, undoBeforeEmpty + 1)
-        XCTAssertTrue(store.photos.allSatisfy { !$0.options.pose && $0.options.poseStyles == [.sculpt] })
-        XCTAssertFalse(store.aiSettings.batchOptions.pose)
-        XCTAssertEqual(store.aiSettings.batchOptions.poseStyles, [.sculpt])
-    }
-
     func testQualityAndExpandOptionsAreNoOpsAndLegacyPoseOffRemainsDisabled() throws {
         let photoID = UUID()
         let img = TestFixtures.makeImageData(width: 240, height: 180, color: .systemBlue)
@@ -509,13 +394,11 @@ final class LibraryStoreTests: XCTestCase {
         try Data(legacyJSON.utf8).write(to: storage.libraryFileURL, options: [.atomic])
 
         let legacyStore = LibraryStore(storage: storage)
-        XCTAssertEqual(legacyStore.aiSettings.batchOptions.activePoseStyles, [.posture])
-        XCTAssertEqual(legacyStore.aiSettings.batchOptions.orderedSteps, [.pose([.posture])])
-        XCTAssertEqual(legacyStore.photos[0].options.activePoseStyles, [.posture])
-        XCTAssertEqual(legacyStore.photos[0].options.orderedSteps, [.pose([.posture])])
-        let initialFingerprint = EnhancementCoordinator.makeFingerprint(
+        XCTAssertEqual(legacyStore.aiSettings.batchOptions.activePoseIntent, .posture)
+        XCTAssertEqual(legacyStore.photos[0].options.activePoseIntent, .posture)
+        let initialFingerprint = EnhancementCoordinator.makePoseFingerprint(
             originalData: img,
-            effectiveOptions: legacyStore.photos[0].options
+            intent: try XCTUnwrap(legacyStore.photos[0].options.activePoseIntent)
         )
 
         legacyStore.setMaster(false)
@@ -525,20 +408,19 @@ final class LibraryStoreTests: XCTestCase {
         let aiSettings = try XCTUnwrap(savedJSON["aiSettings"] as? [String: Any])
         let batchOptions = try XCTUnwrap(aiSettings["batchOptions"] as? [String: Any])
         XCTAssertEqual(batchOptions["poseIntent"] as? String, "posture")
-        XCTAssertEqual(batchOptions["poseStyles"] as? [String], ["posture"])
+        XCTAssertNil(batchOptions["poseStyles"])
 
         let photos = try XCTUnwrap(savedJSON["photos"] as? [[String: Any]])
         let photoOptions = try XCTUnwrap(photos.first?["options"] as? [String: Any])
         XCTAssertEqual(photoOptions["poseIntent"] as? String, "posture")
-        XCTAssertEqual(photoOptions["poseStyles"] as? [String], ["posture"])
+        XCTAssertNil(photoOptions["poseStyles"])
 
         let reopened = LibraryStore(storage: PhotoStorage(baseDirectory: tempDir))
-        XCTAssertEqual(reopened.photos[0].options.activePoseStyles, [.posture])
-        XCTAssertEqual(reopened.photos[0].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(reopened.photos[0].options.activePoseIntent, .posture)
         XCTAssertEqual(
-            EnhancementCoordinator.makeFingerprint(
+            EnhancementCoordinator.makePoseFingerprint(
                 originalData: img,
-                effectiveOptions: reopened.photos[0].options
+                intent: try XCTUnwrap(reopened.photos[0].options.activePoseIntent)
             ),
             initialFingerprint
         )
@@ -721,10 +603,8 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(loaded.photos[1].options.hasAnyEnabled)
         XCTAssertEqual(loaded.photos[2].options.poseIntent, .posture)
         XCTAssertEqual(loaded.photos[2].options.activePoseIntent, .posture)
-        XCTAssertEqual(loaded.photos[2].options.activePoseStyles, [.posture])
-        XCTAssertEqual(loaded.photos[2].options.orderedSteps, [.pose([.posture])])
         XCTAssertEqual(loaded.photos[3].options.poseIntent, .posture)
-        XCTAssertEqual(loaded.photos[3].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(loaded.photos[3].options.activePoseIntent, .posture)
 
         // 新匯入相片繼承最低檔 .posture，不可繼承舊 arrange
         let newAdded = try loaded.add(imageDataList: [img])
@@ -740,8 +620,8 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertFalse(reopened.photos[0].options.pose)
         XCTAssertFalse(reopened.photos[1].options.pose)
         XCTAssertEqual(reopened.photos[2].options.poseIntent, .posture)
-        XCTAssertEqual(reopened.photos[2].options.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(reopened.photos[2].options.activePoseIntent, .posture)
         XCTAssertEqual(reopened.aiSettings.batchOptions.poseIntent, .posture)
-        XCTAssertEqual(reopened.aiSettings.batchOptions.orderedSteps, [.pose([.posture])])
+        XCTAssertEqual(reopened.aiSettings.batchOptions.activePoseIntent, .posture)
     }
 }
