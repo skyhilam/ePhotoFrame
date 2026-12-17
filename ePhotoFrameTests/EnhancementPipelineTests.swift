@@ -1,4 +1,6 @@
+import CoreGraphics
 import CryptoKit
+import Vision
 import XCTest
 @testable import ePhotoFrame
 
@@ -582,5 +584,158 @@ final class EnhancementPipelineTests: XCTestCase {
         XCTAssertEqual(calls.count, 1)
         XCTAssertFalse(calls[0].expandToFourByThree)
         XCTAssertTrue(calls[0].prompt.contains("自然修姿"))
+    }
+
+    func testPoseOptionSubtitleReflectsThreeIntentsWithoutShoulderRestriction() {
+        let subtitle = EnhancementOptionKind.pose.subtitle
+        XCTAssertFalse(subtitle.contains("肩膊"), "Pose subtitle must not restrict edits below shoulders: \(subtitle)")
+        XCTAssertFalse(subtitle.contains("只調整"), "Pose subtitle must not say 只調整: \(subtitle)")
+        XCTAssertTrue(subtitle.contains(PoseIntent.posture.title), "Expected \(PoseIntent.posture.title) in subtitle: \(subtitle)")
+        XCTAssertTrue(subtitle.contains(PoseIntent.arrange.title), "Expected \(PoseIntent.arrange.title) in subtitle: \(subtitle)")
+        XCTAssertTrue(subtitle.contains(PoseIntent.redesign.title), "Expected \(PoseIntent.redesign.title) in subtitle: \(subtitle)")
+        XCTAssertFalse(
+            EnhancementSkipReason.noEditableBody.explanation.contains("肩膊"),
+            "Skip explanation must not mention 肩膊: \(EnhancementSkipReason.noEditableBody.explanation)"
+        )
+    }
+
+    func testV4PipelineAllowsNaturalHeadShiftAndRejectsLegacyStyleAutoAdoptionWhileAllowingExplicitSend() async throws {
+        MockURLProtocol.reset()
+        defer { MockURLProtocol.reset() }
+
+        let origJoints = PoseAnalysisFixtures.makeStandingJoints(
+            overrides: [
+                .leftShoulder: CGPoint(x: 0.61, y: 0.74),
+                .rightShoulder: CGPoint(x: 0.39, y: 0.68),
+                .neck: CGPoint(x: 0.45, y: 0.74),
+                .nose: CGPoint(x: 0.43, y: 0.82)
+            ]
+        )
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(
+            PosePipelineFixtures.SyntheticPortraitSpec(
+                faceCenter: CGPoint(x: 0.43, y: 0.82),
+                joints: origJoints
+            )
+        )
+
+        let candJoints = PoseAnalysisFixtures.makeStandingJoints(
+            overrides: [
+                .leftShoulder: CGPoint(x: 0.61, y: 0.71),
+                .rightShoulder: CGPoint(x: 0.39, y: 0.71),
+                .neck: CGPoint(x: 0.50, y: 0.75),
+                .nose: CGPoint(x: 0.50, y: 0.85)
+            ]
+        )
+        let cand = try PosePipelineFixtures.renderSyntheticPortrait(
+            PosePipelineFixtures.SyntheticPortraitSpec(
+                faceCenter: CGPoint(x: 0.50, y: 0.85),
+                faceRollDegrees: 3.0,
+                joints: candJoints
+            )
+        )
+
+        let photos = try libraryStore.add(imageDataList: [orig.pngData, orig.pngData])
+        let v4Photo = photos[0]
+        let legacyPhoto = photos[1]
+        libraryStore.setPoseIntent(photo: v4Photo.id, enabled: true, intent: .posture)
+
+        let planObj = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["shoulder_tilt", "forward_head"],
+            proposals: [
+                [
+                    "joint_targets": [
+                        ["joint": "left_shoulder", "direction": "down", "amplitude": 0.03],
+                        ["joint": "right_shoulder", "direction": "up", "amplitude": 0.03]
+                    ],
+                    "summary": "水平調整雙肩並自然帶動頭頸。"
+                ]
+            ]
+        )
+        let judgeObj = PosePipelineFixtures.makeJudgeDictionary()
+        let planEnvelope = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: planObj)
+        let editEnvelope = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand.pngData, mimeType: "image/png")
+        let judgeEnvelope = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: judgeObj)
+
+        MockURLProtocol.setHandler { request, bodyData in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+            let responseFormat = body["response_format"] as? [String: Any]
+            if (responseFormat?["type"] as? String) == "image" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, editEnvelope)
+            }
+            let required = ((responseFormat?["schema"] as? [String: Any])?["required"] as? [String]) ?? []
+            let env = required.contains("proposals") ? planEnvelope : judgeEnvelope
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, env)
+        }
+
+        let session = MockURLProtocol.makeSession()
+        let analyzer = PosePipelineFixtures.makeMatchingAnalyzer(
+            [
+                (orig.analyzed.image.cgImage, orig.analyzed.analysis),
+                (cand.analyzed.image.cgImage, cand.analyzed.analysis)
+            ],
+            fallback: orig.analyzed.analysis
+        )
+        let coordinator = EnhancementCoordinator(
+            libraryStore: libraryStore,
+            apiKeyStore: keyStore,
+            routeStore: routeStore,
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer),
+            client: GeminiImageClient(session: session),
+            structuredClient: GeminiStructuredClient(session: session)
+        )
+
+        let preflight = try await coordinator.preflightPose(photoID: v4Photo.id)
+        let consent = try PoseRunConsent(photoID: v4Photo.id, preflight: preflight, route: .direct)
+        let candidateSet = try await coordinator.runPose(photoID: v4Photo.id, consent: consent)
+        XCTAssertEqual(candidateSet.candidates.count, 1)
+        let adoptedCandidate = try XCTUnwrap(candidateSet.candidates.first)
+
+        let outcome = try await coordinator.adopt(candidateID: adoptedCandidate.id, photoID: v4Photo.id)
+        guard case .enhanced(let v4Filename, let v4Fingerprint) = outcome else {
+            return XCTFail("Expected .enhanced for natural head-shift v4 pipeline, got \(outcome)")
+        }
+        XCTAssertEqual(try storage.loadOriginalData(filename: v4Photo.originalFilename), orig.pngData)
+
+        let updatedV4Photo = try XCTUnwrap(libraryStore.photos.first(where: { $0.id == v4Photo.id }))
+        XCTAssertEqual(updatedV4Photo.defaultProcessedFilename(masterEnabled: true), v4Filename)
+        XCTAssertEqual(updatedV4Photo.processedFingerprint, v4Fingerprint)
+
+        // 舊版以 PoseStyle／單一請求寫入之成果不得再被自動採用為當前設定成果，但在傳送流程仍可顯式查看與選用
+        let legacyFP = EnhancementCoordinator.makeFingerprint(
+            originalData: orig.pngData,
+            steps: [.pose([.posture])]
+        )
+        let legacySig = ProtectedPoseSignature.make(styles: [.posture])
+        let legacyFile = try storage.saveProcessed(
+            data: cand.pngData,
+            photoID: legacyPhoto.id,
+            fingerprint: legacyFP,
+            fileExtension: "png"
+        )
+        try libraryStore.commitProtectedPoseResult(
+            photoID: legacyPhoto.id,
+            processedFilename: legacyFile,
+            fingerprint: legacyFP,
+            signature: legacySig
+        )
+
+        let savedLegacyPhoto = try XCTUnwrap(libraryStore.photos.first(where: { $0.id == legacyPhoto.id }))
+        XCTAssertNil(
+            savedLegacyPhoto.defaultProcessedFilename(masterEnabled: true),
+            "Legacy PoseStyle processed result must not auto-adopt as active current edit"
+        )
+
+        let legacyPreview = await EditorPreview.load(savedLegacyPhoto, masterEnabled: true, storage: storage)
+        XCTAssertFalse(legacyPreview.matchesSettings, "Legacy PoseStyle edit must not auto-match v4 preview settings")
+        XCTAssertEqual(legacyPreview.result, .stale)
+
+        let sendPlan = SendPlan(library: libraryStore)
+        await sendPlan.loadVersions()
+        sendPlan.review()
+        XCTAssertTrue(sendPlan.usesEdit(v4Photo.id))
+        XCTAssertFalse(sendPlan.usesEdit(legacyPhoto.id), "SendPlan must not auto-select legacy PoseStyle edit")
+
+        sendPlan.selectEdit(true, for: legacyPhoto.id)
+        XCTAssertTrue(sendPlan.usesEdit(legacyPhoto.id), "User must still be able to explicitly choose legacy edit in Send")
     }
 }
