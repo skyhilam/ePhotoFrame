@@ -846,6 +846,130 @@ final class GeminiImageClientTests: XCTestCase {
         }
     }
 
+    func testEnhanceImageMultiImageInputPreservesOrderAndFormat() async throws {
+        let originalImage = Data("original-photo-bytes".utf8)
+        let skeletonGuideImage = Data("skeleton-guide-bytes".utf8)
+        let outputImage = Data("edited-output-bytes".utf8)
+        let responseJSON: [String: Any] = [
+            "steps": [
+                ["type": "model_output", "content": [[
+                    "type": "image",
+                    "mime_type": "image/jpeg",
+                    "data": outputImage.base64EncodedString()
+                ]]]
+            ]
+        ]
+        let responseData = try JSONSerialization.data(withJSONObject: responseJSON)
+
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, responseData)
+        }
+
+        let enhancingClient: any ImageEnhancingClient = client
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid/edge")
+        let customRoute = GeminiRoute.custom(customBase)
+
+        let resultSingle = try await enhancingClient.enhanceImage(
+            images: [ImageInput(data: originalImage, mimeType: "image/jpeg")],
+            prompt: "single-input-prompt",
+            apiKey: "AIza-MULTI-KEY",
+            route: .direct
+        )
+        XCTAssertEqual(resultSingle.imageData, outputImage)
+
+        let resultMulti = try await enhancingClient.enhanceImage(
+            images: [
+                ImageInput(data: originalImage, mimeType: "image/jpeg"),
+                ImageInput(data: skeletonGuideImage, mimeType: "image/png")
+            ],
+            prompt: "guided-pose-prompt",
+            apiKey: "AIza-MULTI-KEY",
+            route: customRoute
+        )
+        XCTAssertEqual(resultMulti.imageData, outputImage)
+
+        let recorded = MockURLProtocol.requests()
+        XCTAssertEqual(recorded.count, 2)
+
+        let body1 = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(recorded[0].bodyData)) as? [String: Any])
+        XCTAssertEqual(body1["model"] as? String, "gemini-nano-banana-3")
+        XCTAssertEqual(body1["store"] as? Bool, false)
+        let input1 = try XCTUnwrap(body1["input"] as? [[String: Any]])
+        XCTAssertEqual(input1.count, 2)
+        XCTAssertEqual(input1[0]["type"] as? String, "text")
+        XCTAssertEqual(input1[0]["text"] as? String, "single-input-prompt")
+        XCTAssertEqual(input1[1]["type"] as? String, "image")
+        XCTAssertEqual(input1[1]["data"] as? String, originalImage.base64EncodedString())
+        XCTAssertEqual(input1[1]["mime_type"] as? String, "image/jpeg")
+        let format1 = try XCTUnwrap(body1["response_format"] as? [String: Any])
+        XCTAssertEqual(format1["type"] as? String, "image")
+        XCTAssertEqual(format1["mime_type"] as? String, "image/jpeg")
+        XCTAssertNil(format1["aspect_ratio"])
+
+        XCTAssertEqual(recorded[1].request.url?.absoluteString, "https://proxy.example.invalid/edge/v1beta/interactions")
+        let body2 = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(recorded[1].bodyData)) as? [String: Any])
+        XCTAssertEqual(body2["model"] as? String, "gemini-nano-banana-3")
+        XCTAssertEqual(body2["store"] as? Bool, false)
+        let input2 = try XCTUnwrap(body2["input"] as? [[String: Any]])
+        XCTAssertEqual(input2.count, 3)
+        XCTAssertEqual(input2[0]["type"] as? String, "text")
+        XCTAssertEqual(input2[0]["text"] as? String, "guided-pose-prompt")
+        XCTAssertEqual(input2[1]["type"] as? String, "image")
+        XCTAssertEqual(input2[1]["data"] as? String, originalImage.base64EncodedString())
+        XCTAssertEqual(input2[1]["mime_type"] as? String, "image/jpeg")
+        XCTAssertEqual(input2[2]["type"] as? String, "image")
+        XCTAssertEqual(input2[2]["data"] as? String, skeletonGuideImage.base64EncodedString())
+        XCTAssertEqual(input2[2]["mime_type"] as? String, "image/png")
+        let format2 = try XCTUnwrap(body2["response_format"] as? [String: Any])
+        XCTAssertEqual(format2["type"] as? String, "image")
+        XCTAssertEqual(format2["mime_type"] as? String, "image/jpeg")
+        XCTAssertNil(format2["aspect_ratio"])
+    }
+
+    func testEnhanceImageWithEmptyImagesRejectsWithoutNetworkRequest() async {
+        MockURLProtocol.reset()
+        do {
+            _ = try await client.enhanceImage(
+                images: [],
+                prompt: "empty-images",
+                apiKey: "AIza-TEST",
+                route: .direct
+            )
+            XCTFail("Expected AIError.invalidResponse for empty images")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .invalidResponse)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+        XCTAssertEqual(MockURLProtocol.requests().count, 0)
+    }
+
+    func testImageEnhancingClientDefaultMultiImageExtensionForwardsPrimaryImage() async throws {
+        let primary = Data("primary-img".utf8)
+        let secondary = Data("guide-img".utf8)
+        let expected = EnhancedImageResult(imageData: Data("forwarded-output".utf8), mimeType: "image/jpeg")
+        let recorder = RecordingImageEnhancingClient(responses: [expected])
+        let proto: any ImageEnhancingClient = recorder
+
+        let result = try await proto.enhanceImage(
+            images: [
+                ImageInput(data: primary, mimeType: "image/png"),
+                ImageInput(data: secondary, mimeType: "image/png")
+            ],
+            prompt: "forwarded-prompt",
+            apiKey: "AIza-FWD",
+            route: .direct
+        )
+
+        XCTAssertEqual(result, expected)
+        let calls = await recorder.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].imageData, primary)
+        XCTAssertEqual(calls[0].mimeType, "image/png")
+        XCTAssertEqual(calls[0].prompt, "forwarded-prompt")
+        XCTAssertFalse(calls[0].expandToFourByThree)
+    }
+
     private func assertError(apiKey: String, route: GeminiRoute, verify: (AIError) -> Void) async {
         do {
             _ = try await client.enhanceImage(

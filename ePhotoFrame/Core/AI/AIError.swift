@@ -16,6 +16,11 @@ public enum AIError: LocalizedError, Equatable, Sendable {
     case settingsChanged
     case librarySaveFailed
     case cancelled
+    case structuredResponseInvalid
+    case modelRefused
+    case budgetExceeded
+    case noUsableCandidate
+    case planNotApplicable(reason: String)
 
     /// 任何 AI 錯誤都不應阻斷使用者直接傳送原相。
     public var allowsOriginalFallback: Bool {
@@ -52,6 +57,20 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "未能儲存相簿清單，因此未有更新修圖版本。已保留原相及原有版本，已送出的請求可能已收費。"
         case .cancelled:
             return "已取消 AI 修圖。"
+        case .structuredResponseInvalid:
+            return "未能解析 Gemini 結構化分析結果。"
+        case .modelRefused:
+            return "Gemini 拒絕處理此請求或封鎖了回應。"
+        case .budgetExceeded:
+            return "已達是次修姿請求次數上限，未有送出額外請求。"
+        case .noUsableCandidate:
+            return "未能產生符合保真及姿勢要求的修姿結果。"
+        case .planNotApplicable(let reason):
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return "此相片不適用目前的修姿方案。"
+            }
+            return "此相片不適用目前的修姿方案（\(trimmed)）。"
         }
     }
 
@@ -71,7 +90,15 @@ public enum AIError: LocalizedError, Equatable, Sendable {
             return "已保留原相及原有版本，可保留原相或稍後重試。"
         case .librarySaveFailed:
             return "已保留原相及原有版本。請檢查裝置可用空間後再自行決定是否重試，重試會再送出一次請求。"
-        case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled:
+        case .modelRefused:
+            return "已保留原相，請更換相片或改用其他修姿檔位。"
+        case .budgetExceeded:
+            return "已停止送出額外請求，請核對設定或略過這張。"
+        case .noUsableCandidate:
+            return "已保留原相及原有版本，可保留原相或改用其他修姿檔位。"
+        case .planNotApplicable:
+            return "已保留原相，請更換相片或按建議調整修姿檔位。"
+        case .offline, .rateLimited, .server, .invalidResponse, .noImage, .cancelled, .structuredResponseInvalid:
             return "可稍後重試或略過這張。"
         }
     }
