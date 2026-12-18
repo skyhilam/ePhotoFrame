@@ -34,14 +34,33 @@ final class EnhanceSession {
         let photoPosition: String
         let error: AIError?
         let duringCheck: Bool
-        var detail: String? = nil
+        let stage: PosePipelineStage?
+        let detail: GeminiRequestRejectionDetail?
+        let localReason: String?
+
+        var stageLabel: String? { stage.map { "\($0.localizedTitle)時" } }
+
+        var code: String? {
+            guard case .rejected(let status, let category) = error else { return nil }
+            return "HTTP \(status) · \(category.code)"
+        }
+
+        var stagedReason: String {
+            [stageLabel, reason].compactMap { $0 }.joined(separator: "，")
+        }
+
+        var failureSummary: String {
+            stagedReason + (code.map { "（\($0)）" } ?? "")
+        }
 
         var position: String {
             duringCheck ? photoPosition : "\(photoPosition) · \(photo.options.poseIntent.title)"
         }
 
         var reason: String {
-            if let detail { return detail }
+            if let localReason { return localReason }
+            if let detail { return detail.localizedReason }
+            if case .rejected(_, let category) = error { return category.localizedReason }
             switch error {
             case .unsafeResult: return "修姿結果未能通過自動檢查，原相及已有版本不變。"
             case .settingsChanged: return "相片已移除或設定已更改，已停止處理。"
@@ -54,7 +73,8 @@ final class EnhanceSession {
         }
 
         var suggestion: String {
-            switch error {
+            if let detail { return detail.recoverySuggestion }
+            return switch error {
             case .settingsChanged: "請返回相片頁核對相片及修姿選項。"
             case .librarySaveFailed: "請檢查裝置的可用空間。重新修姿前須再次同意上傳。"
             default: error?.recoverySuggestion ?? "請檢查裝置的可用空間，或返回相片頁重新加入原相。"
@@ -264,10 +284,10 @@ final class EnhanceSession {
                 case .noClearImprovement:
                     results[photo.id] = .original("未見明確可改善的地方，沒有再修圖。")
                 case .planNotApplicable(let reason):
-                    fail(photo, error: .planNotApplicable(reason: reason), detail: reason)
+                    fail(photo, error: .planNotApplicable(reason: reason), localReason: reason)
                     return
                 case .allCandidatesRejected:
-                    fail(photo, error: .noUsableCandidate, detail: set.rejectionSummary)
+                    fail(photo, error: .noUsableCandidate, localReason: set.rejectionSummary)
                     return
                 case nil:
                     guard !set.candidates.isEmpty else { throw AIError.noUsableCandidate }
@@ -363,28 +383,46 @@ final class EnhanceSession {
     }
 
     private func handle(_ error: Error, for photo: Photo) {
-        switch error {
+        let wrapped = error as? PosePipelineStageError
+        let underlying = wrapped?.underlyingError ?? error
+        switch underlying {
         case AIError.consentRequired:
             recheck("連線路線已更改，已清除未選用的候選。請重新確認上傳安排。")
         case AIError.cancelled, is CancellationError:
             stop()
         case PosePipelineError.candidateUnavailable:
-            fail(photo, error: .noUsableCandidate, detail: "候選已過期，未有儲存。請重新檢查或保留原相。")
+            fail(photo, error: .noUsableCandidate, localReason: "候選已過期，未有儲存。請重新檢查或保留原相。")
         case LibraryStoreError.photoNotFound:
             fail(photo, error: .settingsChanged)
         default:
-            fail(photo, error: error as? AIError)
+            let aiError = wrapped?.aiError ?? (underlying as? AIError)
+            // runPose rethrows the underlying error and records the failing request per photo.
+            // Live progress may already refer to the other candidate.
+            let report = phase == .processing ? enhancer.lastFailure(for: photo.id) : nil
+            let matching = report?.error == aiError ? report : nil
+            fail(photo, error: aiError, stage: wrapped?.stage ?? matching?.stage,
+                 detail: wrapped?.rejectionDetail ?? matching?.rejectionDetail)
         }
     }
 
-    private func fail(_ photo: Photo, error: AIError?, checking: Bool = false, detail: String? = nil) {
+    private func fail(
+        _ photo: Photo, error: AIError?, checking: Bool = false, localReason: String? = nil,
+        stage: PosePipelineStage? = nil, detail: GeminiRequestRejectionDetail? = nil
+    ) {
         clearReview()
         approval = nil
         if error == .routeUnavailable { route = nil }
         let index = checking ? photos.firstIndex(where: { $0.id == photo.id }) ?? 0
                              : uploads.firstIndex(where: { $0.id == photo.id }) ?? processed
         let position = "第 \(index + 1)／\(checking ? photos.count : uploads.count) 張"
-        issue = Issue(photo: photo, photoPosition: position, error: error, duringCheck: checking, detail: detail)
+        let rejection: GeminiRequestRejectionDetail?
+        if case .rejected(_, .invalidRequest) = error {
+            rejection = detail ?? .unlocated
+        } else {
+            rejection = nil
+        }
+        issue = Issue(photo: photo, photoPosition: position, error: error, duringCheck: checking,
+                      stage: stage, detail: rejection, localReason: localReason)
         phase = .issue
     }
 
@@ -404,7 +442,7 @@ final class EnhanceSession {
 
     func resume(skipping: Bool) {
         guard phase == .issue, let issue, skipping || issue.allowsRetry else { return }
-        if skipping { results[issue.photo.id] = .failed(issue.reason) }
+        if skipping { results[issue.photo.id] = .failed(issue.failureSummary) }
         recheck()
     }
 
@@ -424,7 +462,9 @@ final class EnhanceSession {
         waiter?.cancel()
         clearReview()
         approval = nil
-        if let issue { results[issue.photo.id] = .failed(issue.reason) }
+        if let issue { results[issue.photo.id] = .failed(issue.failureSummary) }
+        issue = nil
+        notice = nil
         for photo in photos where results[photo.id] == nil {
             results[photo.id] = .stopped
         }

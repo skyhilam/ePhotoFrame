@@ -204,7 +204,7 @@ struct EnhanceView: View {
     }
 
     @ViewBuilder private func processing(_ upload: EnhanceSession.Upload) -> some View {
-        let stages = ["分析原相", "修圖 \(upload.plan.candidateCount) 張", "檢查結果"]
+        let stages = ["分析原相", "生成候選 \(upload.plan.candidateCount) 張", "檢查結果"]
         let index = switch session.stage {
         case .editing: 1
         case .evaluating, .judging: 2
@@ -242,7 +242,13 @@ struct EnhanceView: View {
         thumbnail(issue.photo, width: 160)
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             Text(issue.position).font(Theme.Typography.action.monospacedDigit())
+            if let stage = issue.stageLabel {
+                Text(stage).font(Theme.Typography.action)
+            }
             Text(issue.reason)
+            if let code = issue.code {
+                Text(code).monospacedDigit().foregroundStyle(Theme.Text.secondary)
+            }
             Text(issue.suggestion).foregroundStyle(Theme.Text.secondary)
             if case .rejected(_, .locationUnsupported) = issue.error {
                 Link(destination: GeminiErrorCategory.availableRegionsURL) {
@@ -265,7 +271,7 @@ struct EnhanceView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Theme.Space.gutter)
         .galleryPanel()
-        .onAppear { AccessibilityNotification.Announcement("\(issue.position)，\(issue.reason)").post() }
+        .onAppear { AccessibilityNotification.Announcement("\(issue.position)，\(issue.stagedReason)").post() }
         if issue.needsKey {
             KeyEditor(store: session.keys, onSave: session.keySaved)
                 .multilineTextAlignment(.leading)
