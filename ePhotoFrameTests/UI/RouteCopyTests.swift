@@ -169,12 +169,25 @@ final class EnhancementRouteTests: XCTestCase {
             await session.run()
             XCTAssertEqual(session.phase, .issue)
             let issue = try XCTUnwrap(session.issue)
-            let reason = expected == .offline ? "目前離線或網絡連接中斷，未能修姿。" : expected.localizedDescription
-            XCTAssertEqual(issue.reason, reason)
+            if case .rejected(let httpStatus, let category) = expected {
+                let reason = category == .invalidRequest
+                    ? "伺服器拒絕此請求參數，但未能定位具體欄位。"
+                    : category.localizedReason
+                let code = "HTTP \(httpStatus) · \(category.code)"
+                XCTAssertEqual(issue.error, expected)
+                XCTAssertEqual(issue.stageLabel, "分析原相時")
+                XCTAssertEqual(issue.reason, reason)
+                XCTAssertEqual(issue.code, code)
+                XCTAssertEqual(issue.failureSummary, "分析原相時，\(reason)（\(code)）")
+            } else {
+                let reason = expected == .offline ? "目前離線或網絡連接中斷，未能修姿。" : expected.localizedDescription
+                XCTAssertEqual(issue.reason, reason)
+                XCTAssertNil(issue.code)
+            }
             XCTAssertEqual(issue.needsKey, needsKey)
             XCTAssertEqual(issue.allowsRetry, retry)
             XCTAssertEqual(session.route?.isCustom, proxy)
-            let message = issue.position + issue.reason + issue.suggestion
+            let message = issue.position + issue.failureSummary + issue.suggestion
             for token in ["private-detail", "白名單", "proxy.example.invalid", GeminiEndpoint.officialHost, "https://"] {
                 XCTAssertFalse(message.contains(token))
             }
@@ -184,6 +197,7 @@ final class EnhancementRouteTests: XCTestCase {
             session.resume(skipping: true)
             await session.run()
             XCTAssertEqual(session.phase, .completed)
+            XCTAssertEqual(session.results[issue.photo.id], .failed(issue.failureSummary))
             XCTAssertEqual(MockURLProtocol.requests().count, 1)
         }
     }
