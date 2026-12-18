@@ -19,6 +19,87 @@ public enum PosePipelineStage: String, Equatable, Sendable {
     case editing
     case evaluating
     case judging
+
+    /// 對應管線步驟編號（規劃 = 1，編輯 = 2，檢查／驗收 = 3）。
+    public var stepIndex: Int {
+        switch self {
+        case .planning:
+            return 1
+        case .editing:
+            return 2
+        case .evaluating, .judging:
+            return 3
+        }
+    }
+
+    /// 供錯誤訊息與狀態顯示使用的受控香港繁體中文階段名稱。
+    public var localizedTitle: String {
+        switch self {
+        case .planning:
+            return "分析原相"
+        case .editing:
+            return "生成候選"
+        case .evaluating, .judging:
+            return "檢查結果"
+        }
+    }
+}
+
+/// 於 `PosePipeline` 三個遠端請求邊界（planning / editing / judging）捕捉錯誤後附帶實際失敗階段與安全細分原因。
+public struct PosePipelineStageError: LocalizedError, Equatable, Sendable {
+    public let stage: PosePipelineStage
+    public let aiError: AIError?
+    public let rejectionDetail: GeminiRequestRejectionDetail?
+    internal let underlyingError: any Error
+
+    public init(
+        stage: PosePipelineStage,
+        aiError: AIError?,
+        rejectionDetail: GeminiRequestRejectionDetail? = nil,
+        underlyingError: (any Error)? = nil
+    ) {
+        self.stage = stage
+        self.aiError = aiError
+        if case .rejected(_, .invalidRequest) = aiError {
+            self.rejectionDetail = rejectionDetail ?? .unlocated
+        } else {
+            self.rejectionDetail = rejectionDetail
+        }
+        self.underlyingError = underlyingError ?? aiError ?? PosePipelineError.candidateUnavailable
+    }
+
+    public static func == (lhs: PosePipelineStageError, rhs: PosePipelineStageError) -> Bool {
+        lhs.stage == rhs.stage &&
+            lhs.aiError == rhs.aiError &&
+            lhs.rejectionDetail == rhs.rejectionDetail
+    }
+
+    public var allowsOriginalFallback: Bool {
+        true
+    }
+
+    public var errorDescription: String? {
+        if let aiError {
+            if case .rejected(let status, let category) = aiError,
+               category == .invalidRequest {
+                let detail = rejectionDetail ?? .unlocated
+                return "於「\(stage.localizedTitle)」階段失敗：\(detail.localizedReason)（HTTP \(status) · \(category.code)）"
+            }
+            return "於「\(stage.localizedTitle)」階段失敗：\(aiError.localizedDescription)"
+        }
+        return "於「\(stage.localizedTitle)」階段未能完成請求。"
+    }
+
+    public var recoverySuggestion: String? {
+        if let aiError {
+            if case .rejected(_, let category) = aiError,
+               category == .invalidRequest {
+                return (rejectionDetail ?? .unlocated).recoverySuggestion
+            }
+            return aiError.recoverySuggestion
+        }
+        return "請檢查裝置可用空間或相片設定。"
+    }
 }
 
 /// 單一被硬性淘汰之候選方案原因（全部採用香港繁體中文說明，無技術名詞）。
@@ -319,14 +400,16 @@ enum PosePipeline {
         try await budget.consume(for: photoID)
 
         let plannerPrompt = PoseEditPromptBuilder.buildPlannerPrompt(intent: intent, gateFacts: gateFacts)
-        let rawPlan: PosePlan = try await structuredClient.generateStructured(
-            images: [ImageInput(data: originalUpload.data, mimeType: originalUpload.mimeType)],
-            prompt: plannerPrompt,
-            schema: PosePlanSchema.jsonSchema(for: intent),
-            responseType: PosePlan.self,
-            apiKey: apiKey,
-            route: route
-        )
+        let rawPlan: PosePlan = try await performStageRequest(.planning) {
+            try await structuredClient.generateStructured(
+                images: [ImageInput(data: originalUpload.data, mimeType: originalUpload.mimeType)],
+                prompt: plannerPrompt,
+                schema: PosePlanSchema.jsonSchema(for: intent),
+                responseType: PosePlan.self,
+                apiKey: apiKey,
+                route: route
+            )
+        }
 
         try await validateActive()
 
@@ -592,27 +675,28 @@ enum PosePipeline {
         try await validateActive()
         try await budget.consume(for: photoID)
 
-        let editResult: EnhancedImageResult
-        if let guidePNGData {
-            let images: [ImageInput] = [
-                ImageInput(data: originalUpload.data, mimeType: originalUpload.mimeType),
-                ImageInput(data: guidePNGData, mimeType: "image/png")
-            ]
-            editResult = try await imageClient.enhanceImage(
-                images: images,
-                prompt: editPrompt,
-                apiKey: apiKey,
-                route: route
-            )
-        } else {
-            editResult = try await imageClient.enhanceImage(
-                imageData: originalUpload.data,
-                mimeType: originalUpload.mimeType,
-                prompt: editPrompt,
-                expandToFourByThree: false,
-                apiKey: apiKey,
-                route: route
-            )
+        let editResult: EnhancedImageResult = try await performStageRequest(.editing) {
+            if let guidePNGData {
+                let images: [ImageInput] = [
+                    ImageInput(data: originalUpload.data, mimeType: originalUpload.mimeType),
+                    ImageInput(data: guidePNGData, mimeType: "image/png")
+                ]
+                return try await imageClient.enhanceImage(
+                    images: images,
+                    prompt: editPrompt,
+                    apiKey: apiKey,
+                    route: route
+                )
+            } else {
+                return try await imageClient.enhanceImage(
+                    imageData: originalUpload.data,
+                    mimeType: originalUpload.mimeType,
+                    prompt: editPrompt,
+                    expandToFourByThree: false,
+                    apiKey: apiKey,
+                    route: route
+                )
+            }
         }
 
         try await validateActive()
@@ -735,17 +819,19 @@ enum PosePipeline {
             plan: plan,
             proposalIndex: proposalIndex
         )
-        let rawJudge: PoseJudge = try await structuredClient.generateStructured(
-            images: [
-                ImageInput(data: originalUpload.data, mimeType: originalUpload.mimeType),
-                judgeCandidateInput
-            ],
-            prompt: judgePrompt,
-            schema: PoseJudgeSchema.jsonSchema,
-            responseType: PoseJudge.self,
-            apiKey: apiKey,
-            route: route
-        )
+        let rawJudge: PoseJudge = try await performStageRequest(.judging) {
+            try await structuredClient.generateStructured(
+                images: [
+                    ImageInput(data: originalUpload.data, mimeType: originalUpload.mimeType),
+                    judgeCandidateInput
+                ],
+                prompt: judgePrompt,
+                schema: PoseJudgeSchema.jsonSchema,
+                responseType: PoseJudge.self,
+                apiKey: apiKey,
+                route: route
+            )
+        }
 
         try await validateActive()
 
@@ -815,6 +901,56 @@ enum PosePipeline {
     }
 
     // MARK: - Helpers
+
+    private static func performStageRequest<T>(
+        _ stage: PosePipelineStage,
+        operation: () async throws -> T
+    ) async throws -> T {
+        let context = GeminiHTTPTransport.RequestRejectionContext()
+        do {
+            return try await GeminiHTTPTransport.$currentRejectionContext.withValue(context) {
+                try await operation()
+            }
+        } catch {
+            throw wrapRequestError(
+                error,
+                stage: stage,
+                rejectionDetail: context.detail
+            )
+        }
+    }
+
+    private static func wrapRequestError(
+        _ error: any Error,
+        stage: PosePipelineStage,
+        rejectionDetail: GeminiRequestRejectionDetail?
+    ) -> any Error {
+        if error is CancellationError {
+            return error
+        }
+        if let stageError = error as? PosePipelineStageError {
+            return stageError
+        }
+        if let aiError = error as? AIError {
+            switch aiError {
+            case .cancelled, .settingsChanged, .consentRequired, .budgetExceeded, .routeUnavailable:
+                return aiError
+            default:
+                return PosePipelineStageError(
+                    stage: stage,
+                    aiError: aiError,
+                    rejectionDetail: rejectionDetail,
+                    underlyingError: aiError
+                )
+            }
+        }
+        return PosePipelineStageError(
+            stage: stage,
+            aiError: nil,
+            rejectionDetail: nil,
+            underlyingError: error
+        )
+    }
 
     private static func hasObservableArrangeTarget(
         target: PoseTargetSkeleton,

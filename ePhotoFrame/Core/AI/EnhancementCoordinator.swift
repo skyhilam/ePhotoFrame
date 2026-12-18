@@ -14,7 +14,9 @@ public struct EnhancementStepFailure: Equatable, Sendable {
     public let intent: PoseIntent
     public let stepIndex: Int
     public let totalSteps: Int
+    public let stage: PosePipelineStage?
     public let error: AIError?
+    public let rejectionDetail: GeminiRequestRejectionDetail?
     public let message: String
 
     public init(
@@ -22,14 +24,18 @@ public struct EnhancementStepFailure: Equatable, Sendable {
         intent: PoseIntent = .posture,
         stepIndex: Int,
         totalSteps: Int,
+        stage: PosePipelineStage? = nil,
         error: AIError?,
+        rejectionDetail: GeminiRequestRejectionDetail? = nil,
         message: String
     ) {
         self.photoID = photoID
         self.intent = intent
         self.stepIndex = stepIndex
         self.totalSteps = totalSteps
+        self.stage = stage
         self.error = error
+        self.rejectionDetail = rejectionDetail
         self.message = message
     }
 }
@@ -156,6 +162,8 @@ public final class EnhancementCoordinator {
 
     public func cancel(photoID: UUID) {
         inFlightPoseEntries[photoID]?.task.cancel()
+        poseStageByPhotoID.removeValue(forKey: photoID)
+        clearLastFailure(for: photoID)
         pendingPoseRunsByPhotoID.removeValue(forKey: photoID)
         candidateStore.discardRuns(forPhotoID: photoID)
     }
@@ -164,6 +172,8 @@ public final class EnhancementCoordinator {
         for entry in inFlightPoseEntries.values {
             entry.task.cancel()
         }
+        poseStageByPhotoID.removeAll()
+        clearLastFailure()
         pendingPoseRunsByPhotoID.removeAll()
         candidateStore.clearAll()
     }
@@ -558,9 +568,12 @@ public final class EnhancementCoordinator {
             throw AIError.settingsChanged
         }
 
-        // 取消任何仍在進行的同相片修姿任務，並清除舊候選暫存（令舊 runID 立即過期）。
+        // 取消任何仍在進行的同相片修姿任務，並清除舊候選暫存、舊階段與舊失敗紀錄（令舊 runID 立即過期）。
         inFlightPoseEntries[photoID]?.task.cancel()
         discardPendingPoseRun(for: photoID)
+        poseStageByPhotoID.removeValue(forKey: photoID)
+        clearLastFailure(for: photoID)
+        lastFailure = nil
 
         let runID = UUID()
         let entryToken = UUID()
@@ -574,7 +587,9 @@ public final class EnhancementCoordinator {
         let task = Task<PoseCandidateSet, Error> { [weak self] in
             guard let self else { throw CancellationError() }
             defer {
-                self.poseStageByPhotoID.removeValue(forKey: photoID)
+                if self.inFlightPoseEntries[photoID]?.token == entryToken {
+                    self.poseStageByPhotoID.removeValue(forKey: photoID)
+                }
             }
 
             try Task.checkCancellation()
@@ -780,19 +795,40 @@ public final class EnhancementCoordinator {
                 self.clearLastFailure(for: photoID)
                 return candidateSet
             } catch is CancellationError {
+                self.poseStageByPhotoID.removeValue(forKey: photoID)
+                self.clearLastFailure(for: photoID)
                 self.candidateStore.discard(runID: runID)
                 throw CancellationError()
             } catch let aiError as AIError where aiError == .cancelled {
+                self.poseStageByPhotoID.removeValue(forKey: photoID)
+                self.clearLastFailure(for: photoID)
                 self.candidateStore.discard(runID: runID)
                 throw AIError.cancelled
-            } catch {
+            } catch let stageError as PosePipelineStageError {
                 self.candidateStore.discard(runID: runID)
                 if self.inFlightPoseEntries[photoID]?.token == entryToken {
                     self.recordPoseFailure(
                         photoID: photoID,
                         intent: activeIntent,
-                        stepIndex: 1,
+                        stepIndex: stageError.stage.stepIndex,
                         totalSteps: activeIntent.maxRequestsPerPhoto,
+                        stage: stageError.stage,
+                        rejectionDetail: stageError.rejectionDetail,
+                        error: stageError
+                    )
+                }
+                throw stageError.underlyingError
+            } catch {
+                self.candidateStore.discard(runID: runID)
+                if self.inFlightPoseEntries[photoID]?.token == entryToken {
+                    let currentStage = self.poseStageByPhotoID[photoID]
+                    self.recordPoseFailure(
+                        photoID: photoID,
+                        intent: activeIntent,
+                        stepIndex: currentStage?.stepIndex ?? 1,
+                        totalSteps: activeIntent.maxRequestsPerPhoto,
+                        stage: currentStage,
+                        rejectionDetail: nil,
                         error: error
                     )
                 }
@@ -817,10 +853,14 @@ public final class EnhancementCoordinator {
                 Task { @MainActor [weak self] in
                     guard let self, self.inFlightPoseEntries[photoID]?.token == entryToken else { return }
                     self.inFlightPoseEntries[photoID]?.task.cancel()
+                    self.poseStageByPhotoID.removeValue(forKey: photoID)
+                    self.clearLastFailure(for: photoID)
                     self.candidateStore.discard(runID: runID)
                 }
             }
         } catch is CancellationError {
+            poseStageByPhotoID.removeValue(forKey: photoID)
+            clearLastFailure(for: photoID)
             candidateStore.discard(runID: runID)
             throw AIError.cancelled
         } catch {
@@ -916,15 +956,46 @@ public final class EnhancementCoordinator {
         intent: PoseIntent,
         stepIndex: Int,
         totalSteps: Int,
+        stage: PosePipelineStage? = nil,
+        rejectionDetail: GeminiRequestRejectionDetail? = nil,
         error: any Error
     ) {
+        let stageError = error as? PosePipelineStageError
+        let resolvedStage = stage ?? stageError?.stage
+        let resolvedStepIndex = resolvedStage?.stepIndex ?? stepIndex
+        let resolvedAIError = stageError?.aiError ?? (error as? AIError)
+        let resolvedDetail = rejectionDetail ?? stageError?.rejectionDetail
+
+        let controlledMessage: String
+        if let stageError {
+            controlledMessage = stageError.errorDescription ?? "於「\(stageError.stage.localizedTitle)」階段未能完成請求。"
+        } else if let resolvedAIError {
+            if case .rejected(let status, .invalidRequest) = resolvedAIError, let resolvedDetail {
+                if let resolvedStage {
+                    controlledMessage = "於「\(resolvedStage.localizedTitle)」階段失敗：\(resolvedDetail.localizedReason)（HTTP \(status) · \(GeminiErrorCategory.invalidRequest.code)）"
+                } else {
+                    controlledMessage = "\(resolvedDetail.localizedReason)（HTTP \(status) · \(GeminiErrorCategory.invalidRequest.code)）"
+                }
+            } else if let resolvedStage {
+                controlledMessage = "於「\(resolvedStage.localizedTitle)」階段失敗：\(resolvedAIError.localizedDescription)"
+            } else {
+                controlledMessage = resolvedAIError.localizedDescription
+            }
+        } else if let resolvedStage {
+            controlledMessage = "於「\(resolvedStage.localizedTitle)」階段未能完成請求。"
+        } else {
+            controlledMessage = "未能讀取或儲存相片。"
+        }
+
         let failure = EnhancementStepFailure(
             photoID: photoID,
             intent: intent,
-            stepIndex: stepIndex,
+            stepIndex: resolvedStepIndex,
             totalSteps: totalSteps,
-            error: error as? AIError,
-            message: error.localizedDescription
+            stage: resolvedStage,
+            error: resolvedAIError,
+            rejectionDetail: resolvedDetail,
+            message: controlledMessage
         )
         lastFailure = failure
         lastFailureByPhotoID[photoID] = failure

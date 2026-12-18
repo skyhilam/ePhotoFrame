@@ -245,6 +245,148 @@ final class GeminiErrorClassifierTests: XCTestCase {
         )
     }
 
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testSchemaViolationMentioningImageIsNotImageRejected() throws {
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+
+        let mockFixtures: [(GeminiRoute, String)] = [
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid response_format.schema for image pose property: unable to process image field constraint.","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.schema.properties.image","description":"too many states for constrained decoding"}]}]}}"#
+            ),
+            (
+                customRoute,
+                #"{"error":{"code":"invalid_request","message":"The specified schema for image output is too complex and has too many states for constrained decoding."}}"#
+            ),
+            (
+                .custom(customBase),
+                #"{"error":{"code":"invalid_request_error","message":"Unsupported image schema nesting depth exceeds limit."}}"#
+            )
+        ]
+
+        for (route, json) in mockFixtures {
+            let category = GeminiErrorClassifier.classify(statusCode: 400, data: Data(json.utf8), route: route)
+            XCTAssertEqual(category, .invalidRequest, "Schema violation mentioning image must not become GEM-IMAGE: \(json)")
+            XCTAssertNotEqual(category, .imageRejected)
+            XCTAssertEqual(category.code, "GEM-REQUEST")
+            XCTAssertFalse(category.needsKeyChange)
+            XCTAssertFalse(category.allowsRetry)
+        }
+    }
+
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testRequestRejectionDetailClassificationPriorityAndControlledCopy() throws {
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+
+        let sentinelKey = "AIza-SENTINEL-DETAIL-KEY"
+        let sentinelHost = "secret-proxy.example.invalid"
+        let sentinelParam = "secret_param_val_999"
+
+        let cases: [(GeminiRoute, String, GeminiErrorCategory, GeminiRequestRejectionDetail?)] = [
+            // 高優先序 reason 仍須最先判斷（即使同時出現 BadRequest fieldViolations）
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"API key not valid","details":[{"reason":"API_KEY_INVALID"},{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.schema"}]}]}}"#,
+                .invalidKey,
+                nil
+            ),
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use.","details":[{"reason":"USER_LOCATION_UNSUPPORTED"}]}}"#,
+                .locationUnsupported,
+                nil
+            ),
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"reason":"BILLING_DISABLED"}]}}"#,
+                .billingOrPrecondition,
+                nil
+            ),
+            // Schema 細分（Google INVALID_ARGUMENT 與代理 invalid_request / invalid_request_error）
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Schema error \#(sentinelParam)","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.schema.properties.proposals","description":"too complex \#(sentinelKey) \#(sentinelHost)"}]}]}}"#,
+                .invalidRequest,
+                .schemaRejected
+            ),
+            (
+                customRoute,
+                #"{"error":{"code":"invalid_request_error","message":"The specified schema is not supported by this model because constrained decoding has too many states."}}"#,
+                .invalidRequest,
+                .schemaRejected
+            ),
+            // 已知欄位不被接受
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid JSON payload received. Unknown name \"aspect_ratio\" at 'response_format': Cannot find field."}}"#,
+                .invalidRequest,
+                .fieldNotAccepted
+            ),
+            (
+                customRoute,
+                #"{"error":{"code":"invalid_request","message":"Unsupported field value","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.mime_type","description":"\#(sentinelParam)"}]}]}}"#,
+                .invalidRequest,
+                .fieldNotAccepted
+            ),
+            (
+                customRoute,
+                #"{"error":{"code":"PARAMETER_UNKNOWN","message":"Unknown parameter","details":[{"@type":"BadRequest","fieldViolations":[{"field":"store","description":"\#(sentinelParam)"}]}]}}"#,
+                .invalidRequest,
+                .fieldNotAccepted
+            ),
+            // 未能定位的一般參數拒絕（含未知私有欄位名稱不得回顯）
+            (
+                .direct,
+                #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Validation failed for \#(sentinelParam) at \#(sentinelHost)"}}"#,
+                .invalidRequest,
+                .unlocated
+            ),
+            (
+                customRoute,
+                #"{"error":{"code":"invalid_request_error","message":"Bad request","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"\#(sentinelParam)","description":"\#(sentinelKey)"}]}]}}"#,
+                .invalidRequest,
+                .unlocated
+            ),
+            (
+                customRoute,
+                #"{"error":{"code":"PARAMETER_UNKNOWN","message":"Opaque parameter rejection"}}"#,
+                .invalidRequest,
+                .unlocated
+            )
+        ]
+
+        for (route, json, expectedCategory, expectedDetail) in cases {
+            let result = GeminiErrorClassifier.classifyDetailed(statusCode: 400, data: Data(json.utf8), route: route)
+            XCTAssertEqual(result.category, expectedCategory, "Failed category for: \(json)")
+            XCTAssertEqual(result.requestRejectionDetail, expectedDetail, "Failed detail for: \(json)")
+            XCTAssertEqual(
+                GeminiErrorClassifier.classifyRequestRejectionDetail(statusCode: 400, data: Data(json.utf8), route: route),
+                expectedDetail
+            )
+        }
+
+        // 所有 GeminiRequestRejectionDetail 文案須受控、固定、無域名/重試/更換 Key 字眼
+        let allSubcodes = Set(GeminiRequestRejectionDetail.allCases.map(\.code))
+        XCTAssertEqual(allSubcodes.count, GeminiRequestRejectionDetail.allCases.count)
+        for detail in GeminiRequestRejectionDetail.allCases {
+            for text in [detail.code, detail.localizedReason, detail.recoverySuggestion] {
+                XCTAssertFalse(text.isEmpty)
+                XCTAssertFalse(text.contains("重試"))
+                XCTAssertFalse(text.contains("稍後再試"))
+                XCTAssertFalse(text.contains("Key"))
+                XCTAssertFalse(text.contains("代理"))
+                XCTAssertFalse(text.contains("白名單"))
+                XCTAssertFalse(text.contains("://"))
+                XCTAssertFalse(text.contains(sentinelKey))
+                XCTAssertFalse(text.contains(sentinelHost))
+                XCTAssertFalse(text.contains(sentinelParam))
+                XCTAssertNil(text.range(of: #"[A-Za-z0-9-]+\.[A-Za-z]{2,}"#, options: .regularExpression))
+            }
+        }
+    }
+
     func testAllErrorCopyNeverContainsURLHostOrWhitelistAssumptions() {
         let categories: [GeminiErrorCategory] = [
             .locationUnsupported, .invalidKey, .iosAppRestricted, .proxyForbidden,

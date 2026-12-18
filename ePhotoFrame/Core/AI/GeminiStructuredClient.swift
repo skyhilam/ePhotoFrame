@@ -298,12 +298,15 @@ public final class GeminiStructuredClient: StructuredVisionClient, @unchecked Se
             throw AIError.structuredResponseInvalid
         }
 
-        if let embeddedCategory = GeminiErrorClassifier.classifyExplicitErrorPayload(
+        if let embedded = GeminiErrorClassifier.classifyExplicitErrorPayloadDetailed(
             jsonObject: jsonObject,
             route: route
         ) {
-            if embeddedCategory != .unknown {
-                throw AIError.rejected(status: statusCode, category: embeddedCategory)
+            if embedded.category != .unknown {
+                if embedded.category == .invalidRequest {
+                    GeminiHTTPTransport.currentRejectionContext?.record(embedded.requestRejectionDetail)
+                }
+                throw AIError.rejected(status: statusCode, category: embedded.category)
             }
             if containsRefusalOrSafetyError(rootDict["error"]) {
                 throw AIError.modelRefused

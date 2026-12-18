@@ -300,22 +300,26 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var requestHandler: Handler?
     nonisolated(unsafe) private static var recordedRequests: [RecordedRequest] = []
     nonisolated(unsafe) private static var responseDelayNanoseconds: UInt64 = 0
+    nonisolated(unsafe) private static var deliverAsynchronously = false
 
     static func reset() {
         lock.withLock {
             requestHandler = nil
             recordedRequests = []
             responseDelayNanoseconds = 0
+            deliverAsynchronously = false
         }
     }
 
     static func setHandler(
         delayNanoseconds: UInt64 = 0,
+        asyncDelivery: Bool = false,
         _ handler: @escaping Handler
     ) {
         lock.withLock {
             recordedRequests = []
             responseDelayNanoseconds = delayNanoseconds
+            deliverAsynchronously = asyncDelivery
             requestHandler = handler
         }
     }
@@ -343,9 +347,9 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let bodyData = Self.extractBody(from: request)
-        let (handler, delay) = Self.lock.withLock {
+        let (handler, delay, asyncDelivery) = Self.lock.withLock {
             Self.recordedRequests.append(RecordedRequest(request: request, bodyData: bodyData))
-            return (Self.requestHandler, Self.responseDelayNanoseconds)
+            return (Self.requestHandler, Self.responseDelayNanoseconds, Self.deliverAsynchronously)
         }
 
         let deliver: @Sendable () -> Void = { [weak self] in
@@ -369,6 +373,10 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
         if delay > 0 {
             DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(delay))) {
+                deliver()
+            }
+        } else if asyncDelivery {
+            DispatchQueue.global().async {
                 deliver()
             }
         } else {

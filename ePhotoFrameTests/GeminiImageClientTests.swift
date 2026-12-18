@@ -948,6 +948,40 @@ final class GeminiImageClientTests: XCTestCase {
         XCTAssertFalse(calls[0].expandToFourByThree)
     }
 
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testHTTP400MockRequestRejectionVariantsKeepCategoryAndHideSentinels() async throws {
+        let sentinelKey = "AIza-SENTINEL-400-KEY"
+        let sentinelPrompt = "sentinel-prompt-fragment"
+        let sentinelParam = "sentinel_param_value"
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [GeminiRoute] = [.direct, .custom(customBase)]
+
+        let bodies: [String] = [
+            #"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid response_format.schema for \#(sentinelPrompt)","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.schema","description":"\#(sentinelParam) \#(sentinelKey)"}]}]}}"#,
+            #"{"error":{"code":"invalid_request_error","message":"Unsupported field \#(sentinelParam)"}}"#,
+            #"{"error":{"code":"PARAMETER_UNKNOWN","message":"Unknown field \#(sentinelParam)"}}"#
+        ]
+
+        for route in routes {
+            for body in bodies {
+                MockURLProtocol.setHandler { request, _ in
+                    (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+                }
+                await assertError(apiKey: sentinelKey, route: route) { error in
+                    XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+                    XCTAssertTrue(error.localizedDescription.contains("HTTP 400"))
+                    XCTAssertTrue(error.localizedDescription.contains("GEM-REQUEST"))
+                    assertSafeErrorCopy(error, forbiddenTokens: [
+                        sentinelKey, sentinelPrompt, sentinelParam, "proxy.example.invalid", "generativelanguage.googleapis.com", "重試"
+                    ])
+                }
+                let recorded = MockURLProtocol.requests()
+                XCTAssertEqual(recorded.count, 1)
+                XCTAssertEqual(recorded[0].request.url?.host, route.displayHost)
+            }
+        }
+    }
+
     private func assertError(apiKey: String, route: GeminiRoute, verify: (AIError) -> Void) async {
         do {
             _ = try await client.enhanceImage(

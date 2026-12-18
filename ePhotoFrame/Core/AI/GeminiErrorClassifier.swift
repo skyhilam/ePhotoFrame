@@ -132,43 +132,128 @@ public enum GeminiErrorCategory: Equatable, Sendable {
     }
 }
 
+/// HTTP 400 / 請求參數被拒（GEM-REQUEST）的受控細分原因；僅對應固定香港繁體中文提示與固定子代號，
+/// 絕不存入或顯示伺服器原文、欄位值、參數值、URL、主機、API Key、相片或 prompt。
+public enum GeminiRequestRejectionDetail: String, Equatable, Sendable, CaseIterable {
+    case schemaRejected
+    case fieldNotAccepted
+    case unlocated
+
+    public var code: String {
+        switch self {
+        case .schemaRejected:
+            return "GEM-REQUEST-SCHEMA"
+        case .fieldNotAccepted:
+            return "GEM-REQUEST-FIELD"
+        case .unlocated:
+            return "GEM-REQUEST-UNLOCATED"
+        }
+    }
+
+    public var localizedReason: String {
+        switch self {
+        case .schemaRejected:
+            return "結構化輸出格式（Schema）過於複雜或不受支援。"
+        case .fieldNotAccepted:
+            return "請求中有已知欄位或參數不被接受。"
+        case .unlocated:
+            return "伺服器拒絕此請求參數，但未能定位具體欄位。"
+        }
+    }
+
+    public var recoverySuggestion: String {
+        switch self {
+        case .schemaRejected:
+            return "請檢查 App 版本或改用其他修姿檔位，或略過這張相片。"
+        case .fieldNotAccepted:
+            return "請檢查 App 版本或請求設定，或略過這張相片。"
+        case .unlocated:
+            return "請檢查 App 版本或請求設定，或略過這張相片。"
+        }
+    }
+}
+
+/// 受控分類結果，於保留既有 `GeminiErrorCategory` 同時安全附帶 `invalidRequest` 的細分原因。
+public struct GeminiErrorClassification: Equatable, Sendable {
+    public let category: GeminiErrorCategory
+    public let requestRejectionDetail: GeminiRequestRejectionDetail?
+
+    public init(category: GeminiErrorCategory, requestRejectionDetail: GeminiRequestRejectionDetail? = nil) {
+        self.category = category
+        self.requestRejectionDetail = requestRejectionDetail
+    }
+}
+
 /// 容錯解析 Google REST / Interactions 與代理錯誤回應並依固定優先序分類。
 ///
 /// 絕不依裝置時區、Locale 或語言封鎖請求，亦不把伺服器原文回傳給 UI。
 public enum GeminiErrorClassifier {
+    private struct BadRequestFieldSignals {
+        var hasSchemaPath = false
+        var hasKnownNonInputFieldPath = false
+        var hasKnownInputFieldPath = false
+
+        var hasAnyKnownFieldPath: Bool {
+            hasKnownNonInputFieldPath || hasKnownInputFieldPath
+        }
+    }
+
     public static func classify(statusCode: Int, data: Data, route: GeminiRoute) -> GeminiErrorCategory {
+        classifyDetailed(statusCode: statusCode, data: data, route: route).category
+    }
+
+    public static func classifyRequestRejectionDetail(
+        statusCode: Int,
+        data: Data,
+        route: GeminiRoute
+    ) -> GeminiRequestRejectionDetail? {
+        classifyDetailed(statusCode: statusCode, data: data, route: route).requestRejectionDetail
+    }
+
+    public static func classifyDetailed(
+        statusCode: Int,
+        data: Data,
+        route: GeminiRoute
+    ) -> GeminiErrorClassification {
         if statusCode == 413 {
-            return .payloadTooLarge
+            return GeminiErrorClassification(category: .payloadTooLarge)
         }
 
         let jsonObject: Any? = data.isEmpty ? nil : (try? JSONSerialization.jsonObject(with: data, options: []))
 
         if statusCode == 403, isProxyForbidden(jsonObject: jsonObject) {
-            return route.isCustom ? .proxyForbidden : .permissionDenied
+            return GeminiErrorClassification(category: route.isCustom ? .proxyForbidden : .permissionDenied)
         }
 
         if let errorDict = extractErrorDictionary(from: jsonObject),
-           let category = classify(errorDict: errorDict) {
-            return category
+           let classification = classifyDetailed(errorDict: errorDict) {
+            return classification
         }
 
-        return classify(httpStatus: statusCode)
+        return GeminiErrorClassification(category: classify(httpStatus: statusCode))
     }
 
     /// 僅在 JSON 明確帶有 `error` 結構時分類錯誤（用於 2xx 回應防衛，不誤判模型 metadata 欄位）。
     static func classifyExplicitErrorPayload(jsonObject: Any, route: GeminiRoute) -> GeminiErrorCategory? {
+        classifyExplicitErrorPayloadDetailed(jsonObject: jsonObject, route: route)?.category
+    }
+
+    static func classifyExplicitErrorPayloadDetailed(
+        jsonObject: Any,
+        route: GeminiRoute
+    ) -> GeminiErrorClassification? {
         if isProxyForbidden(jsonObject: jsonObject) {
-            return route.isCustom ? .proxyForbidden : .permissionDenied
+            return GeminiErrorClassification(category: route.isCustom ? .proxyForbidden : .permissionDenied)
         }
 
         if let errorDict = extractExplicitErrorDictionary(from: jsonObject) {
-            return classify(errorDict: errorDict) ?? .unknown
+            return classifyDetailed(errorDict: errorDict) ?? GeminiErrorClassification(category: .unknown)
         }
 
         if let dict = jsonObject as? [String: Any],
            let errorValue = dict["error"],
            !(errorValue is NSNull) {
-            return .unknown
+            return GeminiErrorClassification(category: .unknown)
         }
 
         return nil
@@ -183,35 +268,85 @@ public enum GeminiErrorClassifier {
             .caseInsensitiveCompare("forbidden") == .orderedSame
     }
 
-    private static func classify(errorDict: [String: Any]) -> GeminiErrorCategory? {
+    private static func classifyDetailed(errorDict: [String: Any]) -> GeminiErrorClassification? {
         let reasons = extractReasons(from: errorDict)
         for reason in reasons {
             if let category = classify(reason: reason) {
-                return category
+                return GeminiErrorClassification(category: category)
             }
         }
 
-        // 未知參數的訊息可能包含 image 或 mime_type 等欄位名稱。
+        let fieldSignals = extractBadRequestFieldSignals(from: errorDict)
         let code = (errorDict["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = (errorDict["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = (errorDict["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyMessage = (message?.isEmpty == false) ? message : nil
+
+        // 帳號／地區／權限／帳單等高優先序訊息保持最先判斷。
+        if let nonEmptyMessage,
+           let highPriority = classifyHighPriorityMessage(nonEmptyMessage) {
+            return GeminiErrorClassification(category: highPriority)
+        }
+
+        // Schema 偵測必須排在 modelUnavailable（例如 schema not supported by model）及 image 啟發式之前。
+        if fieldSignals.hasSchemaPath || (nonEmptyMessage.map(isSchemaRejectionMessage) ?? false) {
+            return GeminiErrorClassification(category: .invalidRequest, requestRejectionDetail: .schemaRejected)
+        }
+
+        if let nonEmptyMessage,
+           let modelCategory = classifyModelUnavailableMessage(nonEmptyMessage) {
+            return GeminiErrorClassification(category: modelCategory)
+        }
+
+        // 未知參數的訊息可能包含 image 或 mime_type 等欄位名稱。
         if code?.uppercased() == "PARAMETER_UNKNOWN" {
-            return .invalidRequest
+            let detail: GeminiRequestRejectionDetail = (fieldSignals.hasAnyKnownFieldPath ||
+                (nonEmptyMessage.map(isKnownFieldRejectionMessage) ?? false))
+                ? .fieldNotAccepted
+                : .unlocated
+            return GeminiErrorClassification(category: .invalidRequest, requestRejectionDetail: detail)
         }
 
-        if let message = (errorDict["message"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !message.isEmpty,
-           let category = classify(message: message) {
-            return category
+        // BadRequest 指向明確的非輸入請求欄位（例如 response_format / store / model）。
+        if fieldSignals.hasKnownNonInputFieldPath {
+            return GeminiErrorClassification(category: .invalidRequest, requestRejectionDetail: .fieldNotAccepted)
         }
 
-        if let status = (errorDict["status"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !status.isEmpty,
+        if fieldSignals.hasKnownInputFieldPath {
+            if let nonEmptyMessage, isImageRejectedMessage(nonEmptyMessage), !isGeneralInvalidRequestMessage(nonEmptyMessage) {
+                return GeminiErrorClassification(category: .imageRejected)
+            }
+            return GeminiErrorClassification(category: .invalidRequest, requestRejectionDetail: .fieldNotAccepted)
+        }
+
+        if let nonEmptyMessage, isKnownFieldRejectionMessage(nonEmptyMessage) {
+            return GeminiErrorClassification(category: .invalidRequest, requestRejectionDetail: .fieldNotAccepted)
+        }
+
+        if let nonEmptyMessage, isGeneralInvalidRequestMessage(nonEmptyMessage) {
+            return GeminiErrorClassification(category: .invalidRequest, requestRejectionDetail: .unlocated)
+        }
+
+        if let nonEmptyMessage, isImageRejectedMessage(nonEmptyMessage) {
+            return GeminiErrorClassification(category: .imageRejected)
+        }
+
+        if let status, !status.isEmpty,
            let category = classify(statusOrCode: status) {
-            return category
+            return GeminiErrorClassification(
+                category: category,
+                requestRejectionDetail: category == .invalidRequest ? .unlocated : nil
+            )
         }
 
-        return code.flatMap { classify(statusOrCode: $0) }
+        if let code, let category = classify(statusOrCode: code) {
+            return GeminiErrorClassification(
+                category: category,
+                requestRejectionDetail: category == .invalidRequest ? .unlocated : nil
+            )
+        }
+
+        return nil
     }
 
     private static func extractExplicitErrorDictionary(from jsonObject: Any?) -> [String: Any]? {
@@ -263,6 +398,105 @@ public enum GeminiErrorClassifier {
         }
     }
 
+    /// 僅當 `details[].@type` 為 `BadRequest` 時讀取 `fieldViolations[].field` 並以路徑前綴分類，絕不保留欄位原文或 description。
+    private static func extractBadRequestFieldSignals(from errorDict: [String: Any]) -> BadRequestFieldSignals {
+        var signals = BadRequestFieldSignals()
+        guard let details = errorDict["details"] as? [Any] else {
+            return signals
+        }
+
+        let knownNonInputRoots: Set<String> = [
+            "response_format", "responseformat",
+            "model", "store",
+            "generation_config", "generationconfig",
+            "system_instruction", "systeminstruction",
+            "tools", "tool_config", "toolconfig",
+            "safety_settings", "safetysettings",
+            "api_revision", "apirevision",
+            "parameters", "config", "contents",
+            "aspect_ratio", "aspectratio",
+            "response_mime_type", "responsemimetype"
+        ]
+
+        for item in details {
+            guard let detail = item as? [String: Any],
+                  let rawType = (detail["@type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  isBadRequestDetailType(rawType),
+                  let violations = detail["fieldViolations"] as? [Any] else {
+                continue
+            }
+
+            for rawViolation in violations {
+                guard let violation = rawViolation as? [String: Any],
+                      let rawField = violation["field"] as? String else {
+                    continue
+                }
+                let segments = normalizedFieldPathSegments(rawField)
+                guard let first = segments.first else { continue }
+
+                if isSchemaFieldPath(segments) {
+                    signals.hasSchemaPath = true
+                } else if knownNonInputRoots.contains(first) {
+                    signals.hasKnownNonInputFieldPath = true
+                } else if first == "input" {
+                    signals.hasKnownInputFieldPath = true
+                }
+            }
+        }
+
+        return signals
+    }
+
+    private static func isBadRequestDetailType(_ lowerType: String) -> Bool {
+        lowerType == "badrequest" ||
+            lowerType.hasSuffix("/google.rpc.badrequest") ||
+            lowerType.hasSuffix(".badrequest")
+    }
+
+    private static func normalizedFieldPathSegments(_ rawField: String) -> [String] {
+        rawField
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split { character in
+                character == "." || character == "[" || character == "]"
+            }
+            .map(String.init)
+            .filter { !$0.isEmpty && !$0.allSatisfy(\.isNumber) }
+    }
+
+    private static func isSchemaFieldPath(_ segments: [String]) -> Bool {
+        if segments.first == "schema" {
+            return true
+        }
+        let schemaRootTokens: Set<String> = [
+            "response_schema", "responseschema",
+            "response_json_schema", "responsejsonschema"
+        ]
+        if let first = segments.first, schemaRootTokens.contains(first) {
+            return true
+        }
+        if segments.count >= 2 {
+            let pair = (segments[0], segments[1])
+            if pair == ("response_format", "schema") ||
+                pair == ("responseformat", "schema") ||
+                pair == ("response_format", "response_schema") ||
+                pair == ("response_format", "response_json_schema") ||
+                pair == ("generation_config", "response_schema") ||
+                pair == ("generation_config", "response_json_schema") ||
+                pair == ("generationconfig", "responseschema") ||
+                pair == ("generationconfig", "responsejsonschema") {
+                return true
+            }
+            for idx in 0..<(segments.count - 1) {
+                if (segments[idx] == "response_format" || segments[idx] == "responseformat") &&
+                    segments[idx + 1] == "schema" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func classify(reason: String) -> GeminiErrorCategory? {
         switch reason {
         case "API_KEY_INVALID":
@@ -282,7 +516,7 @@ public enum GeminiErrorClassifier {
         }
     }
 
-    private static func classify(message: String) -> GeminiErrorCategory? {
+    private static func classifyHighPriorityMessage(_ message: String) -> GeminiErrorCategory? {
         let lower = message.lowercased()
 
         if lower.contains("user location is not supported") ||
@@ -326,6 +560,11 @@ public enum GeminiErrorClassifier {
             return .billingOrPrecondition
         }
 
+        return nil
+    }
+
+    private static func classifyModelUnavailableMessage(_ message: String) -> GeminiErrorCategory? {
+        let lower = message.lowercased()
         if (lower.contains("model") && (
             lower.contains("not found") ||
             lower.contains("unavailable") ||
@@ -339,16 +578,85 @@ public enum GeminiErrorClassifier {
         )) || (lower.contains("models/") && lower.contains("not found")) {
             return .modelUnavailable
         }
+        return nil
+    }
 
-        if lower.contains("unknown parameter") ||
+    private static func isSchemaRejectionMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let mentionsStructuredSchema = lower.contains("response_format.schema") ||
+            lower.contains("response_schema") ||
+            lower.contains("response_json_schema") ||
+            lower.contains("json_schema") ||
+            lower.contains("json schema") ||
+            lower.contains("structured output") ||
+            lower.contains("structured_output")
+        let mentionsSchema = mentionsStructuredSchema || containsToken(in: lower, tokens: ["schema"])
+        guard mentionsSchema else {
+            return false
+        }
+
+        let schemaComplexityAndFailureKeywords = [
+            "too complex", "complexity", "too many states", "too many",
+            "constrained decoding", "grammar", "nesting", "too deep", "depth",
+            "exceeds", "exceeded", "limit", "too large", "size",
+            "invalid", "unsupported", "not supported",
+            "unable to compile", "cannot compile", "failed to compile",
+            "unable to process", "cannot process", "rejected"
+        ]
+        return schemaComplexityAndFailureKeywords.contains(where: lower.contains)
+    }
+
+    private static func isKnownFieldRejectionMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let knownFieldTokens = [
+            "response_format", "responseformat", "aspect_ratio", "aspectratio",
+            "generation_config", "generationconfig", "system_instruction",
+            "systeminstruction", "safety_settings", "safetysettings",
+            "api_revision", "apirevision", "store", "model", "input"
+        ]
+        let knownNonInputTokens = [
+            "response_format", "responseformat", "aspect_ratio", "aspectratio",
+            "generation_config", "generationconfig", "system_instruction",
+            "systeminstruction", "safety_settings", "safetysettings",
+            "api_revision", "apirevision", "store"
+        ]
+        let fieldErrorKeywords = [
+            "unknown parameter", "parameter_unknown", "unknown name",
+            "cannot find field", "missing required field", "unrecognized field",
+            "unexpected field", "extra inputs are not permitted",
+            "additional properties are not allowed", "unknown field"
+        ]
+        if fieldErrorKeywords.contains(where: lower.contains) {
+            return containsToken(in: lower, tokens: knownFieldTokens) ||
+                lower.contains("response_format.") ||
+                lower.contains("'response_format'")
+        }
+
+        let mentionsStructuralField = containsToken(in: lower, tokens: knownNonInputTokens) ||
+            lower.contains("response_format.") ||
+            lower.contains("'response_format'")
+        let rejectionKeywords = [
+            "invalid", "unsupported", "not supported", "not allowed",
+            "cannot find", "unknown", "rejected", "disallowed", "unexpected", "missing"
+        ]
+        return mentionsStructuralField && rejectionKeywords.contains(where: lower.contains)
+    }
+
+    private static func isGeneralInvalidRequestMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("unknown parameter") ||
             lower.contains("parameter_unknown") ||
             lower.contains("unknown name") ||
             lower.contains("cannot find field") ||
             lower.contains("invalid json") ||
-            lower.contains("missing required field") {
-            return .invalidRequest
-        }
+            lower.contains("missing required field") ||
+            lower.contains("unrecognized field") ||
+            lower.contains("unexpected field") ||
+            lower.contains("unknown field")
+    }
 
+    private static func isImageRejectedMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
         // 只提及相片或欄位名稱不足以判定是圖片錯誤。
         let mentionsImage = lower.contains("mime type") ||
             lower.contains("inline data") ||
@@ -358,11 +666,7 @@ public enum GeminiErrorClassifier {
             "unable to process", "cannot process", "could not process", "failed to process",
             "invalid", "unsupported", "not supported", "corrupt", "decode", "too large", "too small"
         ]
-        if mentionsImage && imageFailures.contains(where: lower.contains) {
-            return .imageRejected
-        }
-
-        return nil
+        return mentionsImage && imageFailures.contains(where: lower.contains)
     }
 
     private static func containsToken(in text: String, tokens: [String]) -> Bool {
@@ -376,7 +680,7 @@ public enum GeminiErrorClassifier {
 
     private static func classify(statusOrCode value: String) -> GeminiErrorCategory? {
         switch value.uppercased() {
-        case "INVALID_ARGUMENT", "INVALID_REQUEST", "PARAMETER_UNKNOWN":
+        case "INVALID_ARGUMENT", "INVALID_REQUEST", "INVALID_REQUEST_ERROR", "PARAMETER_UNKNOWN":
             return .invalidRequest
         case "FAILED_PRECONDITION", "RESOURCE_EXHAUSTED":
             return .billingOrPrecondition
