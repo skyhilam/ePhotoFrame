@@ -2068,6 +2068,228 @@ final class PosePipelineTests: XCTestCase {
         }
         XCTAssertTrue(judgeStore.storedRunIDs().isEmpty)
     }
+
+    /// 驗證舊 run 被同相片新 run 取代取消後（不論拋出 CancellationError 或 AIError.cancelled），
+    /// 僅清理舊 runID 暫存，絕不清除新 run 的失敗報告、進行中階段或已產生的候選。
+    func testSupersededCancelledRunDoesNotClearNewerRunFailureReport() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(makeTiltedShoulderOriginalSpec())
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        let analyzer = ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis)
+
+        // 1. 舊 run A 遭取代後於請求邊界拋出 CancellationError，不可清走新 run B 的 400 報告
+        let gateCancelError = PoseTestStepGate()
+        let structuredCancelError = RecordingStructuredVisionClient { index, _ in
+            if index == 0 {
+                await gateCancelError.waitIfArmed()
+                try Task.checkCancellation()
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            throw AIError.rejected(status: 400, category: .invalidRequest)
+        }
+        let coordCancelError = makeCoordinator(
+            bodyAnalyzer: analyzer,
+            structuredClient: structuredCancelError
+        )
+        let pfA1 = try await coordCancelError.preflightPose(photoID: photo.id)
+        let consentA1 = try PoseRunConsent(photoID: photo.id, preflight: pfA1, route: .direct)
+        let pfB1 = try await coordCancelError.preflightPose(photoID: photo.id)
+        let consentB1 = try PoseRunConsent(photoID: photo.id, preflight: pfB1, route: .direct)
+
+        await gateCancelError.arm()
+        let taskA1 = Task {
+            try await coordCancelError.runPose(photoID: photo.id, consent: consentA1)
+        }
+        await gateCancelError.waitUntilEntered()
+
+        do {
+            _ = try await coordCancelError.runPose(photoID: photo.id, consent: consentB1)
+            XCTFail("Expected HTTP 400 from run B")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+        }
+
+        let failureB1ByPhoto = try XCTUnwrap(coordCancelError.lastFailure(for: photo.id))
+        let failureB1Global = try XCTUnwrap(coordCancelError.lastFailure)
+        XCTAssertEqual(failureB1ByPhoto.error, .rejected(status: 400, category: .invalidRequest))
+        XCTAssertEqual(failureB1Global.error, .rejected(status: 400, category: .invalidRequest))
+
+        await gateCancelError.release()
+        do {
+            _ = try await taskA1.value
+            XCTFail("Expected AIError.cancelled from superseded run A")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertEqual(coordCancelError.lastFailure(for: photo.id), failureB1ByPhoto)
+        XCTAssertEqual(coordCancelError.lastFailure, failureB1Global)
+        XCTAssertNil(coordCancelError.poseStageByPhotoID[photo.id])
+        XCTAssertFalse(coordCancelError.isProcessing(photoID: photo.id))
+        XCTAssertTrue(coordCancelError.candidateStore.storedRunIDs().isEmpty)
+
+        // 2. 舊 run A 遭取代後直接拋出 AIError.cancelled，同樣不可清走新 run B 的 400 報告
+        let gateAICancelled = PoseTestStepGate()
+        let structuredAICancelled = RecordingStructuredVisionClient { index, _ in
+            if index == 0 {
+                await gateAICancelled.waitIfArmed()
+                throw AIError.cancelled
+            }
+            throw AIError.rejected(status: 400, category: .invalidRequest)
+        }
+        let coordAICancelled = makeCoordinator(
+            bodyAnalyzer: analyzer,
+            structuredClient: structuredAICancelled
+        )
+        let pfA2 = try await coordAICancelled.preflightPose(photoID: photo.id)
+        let consentA2 = try PoseRunConsent(photoID: photo.id, preflight: pfA2, route: .direct)
+        let pfB2 = try await coordAICancelled.preflightPose(photoID: photo.id)
+        let consentB2 = try PoseRunConsent(photoID: photo.id, preflight: pfB2, route: .direct)
+
+        await gateAICancelled.arm()
+        let taskA2 = Task {
+            try await coordAICancelled.runPose(photoID: photo.id, consent: consentA2)
+        }
+        await gateAICancelled.waitUntilEntered()
+
+        do {
+            _ = try await coordAICancelled.runPose(photoID: photo.id, consent: consentB2)
+            XCTFail("Expected HTTP 400 from run B2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+        }
+
+        let failureB2ByPhoto = try XCTUnwrap(coordAICancelled.lastFailure(for: photo.id))
+        let failureB2Global = try XCTUnwrap(coordAICancelled.lastFailure)
+        XCTAssertEqual(failureB2ByPhoto.error, .rejected(status: 400, category: .invalidRequest))
+        XCTAssertEqual(failureB2Global.error, .rejected(status: 400, category: .invalidRequest))
+
+        await gateAICancelled.release()
+        do {
+            _ = try await taskA2.value
+            XCTFail("Expected AIError.cancelled from superseded run A2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertEqual(coordAICancelled.lastFailure(for: photo.id), failureB2ByPhoto)
+        XCTAssertEqual(coordAICancelled.lastFailure, failureB2Global)
+        XCTAssertNil(coordAICancelled.poseStageByPhotoID[photo.id])
+        XCTAssertFalse(coordAICancelled.isProcessing(photoID: photo.id))
+        XCTAssertTrue(coordAICancelled.candidateStore.storedRunIDs().isEmpty)
+
+        // 3. 舊 run A 結束時若新 run B 仍在執行（editing）或已完成並寫入 candidateStore，
+        // 舊 run 僅可清理自身 runID，絕不可清走 B 的階段、處理中狀態或候選暫存
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig3 = pair.original
+        let cand3 = pair.candidate
+        let photo3 = try libraryStore.add(imageDataList: [orig3.pngData])[0]
+        let matchingAnalyzer3 = PosePipelineFixtures.makeMatchingAnalyzer(
+            [(orig3.analyzed.image.cgImage, orig3.analyzed.analysis), (cand3.analyzed.image.cgImage, cand3.analyzed.analysis)],
+            fallback: orig3.analyzed.analysis
+        )
+        let gateA3 = PoseTestStepGate()
+        let gateEditB3 = PoseTestStepGate()
+        let structured3 = RecordingStructuredVisionClient { index, call in
+            if index == 0 {
+                await gateA3.waitIfArmed()
+                try Task.checkCancellation()
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            if call.responseTypeName == "PosePlan" {
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            return PosePipelineFixtures.makePassingJudge()
+        }
+        let image3 = RecordingImageEnhancingClient { _, _ in
+            await gateEditB3.waitIfArmed()
+            return EnhancedImageResult(imageData: cand3.pngData, mimeType: "image/png")
+        }
+        let coord3 = makeCoordinator(
+            bodyAnalyzer: matchingAnalyzer3,
+            imageClient: image3,
+            structuredClient: structured3
+        )
+        let pfA3 = try await coord3.preflightPose(photoID: photo3.id)
+        let consentA3 = try PoseRunConsent(photoID: photo3.id, preflight: pfA3, route: .direct)
+        let pfB3 = try await coord3.preflightPose(photoID: photo3.id)
+        let consentB3 = try PoseRunConsent(photoID: photo3.id, preflight: pfB3, route: .direct)
+
+        await gateA3.arm()
+        let taskA3 = Task {
+            try await coord3.runPose(photoID: photo3.id, consent: consentA3)
+        }
+        await gateA3.waitUntilEntered()
+
+        await gateEditB3.arm()
+        let taskB3 = Task {
+            try await coord3.runPose(photoID: photo3.id, consent: consentB3)
+        }
+        await gateEditB3.waitUntilEntered()
+
+        await gateA3.release()
+        do {
+            _ = try await taskA3.value
+            XCTFail("Expected AIError.cancelled from superseded run A3")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertEqual(coord3.poseStageByPhotoID[photo3.id], .editing)
+        XCTAssertTrue(coord3.isProcessing(photoID: photo3.id))
+
+        await gateEditB3.release()
+        let setB3 = try await taskB3.value
+        let candB3ID = try XCTUnwrap(setB3.candidates.first?.id)
+        XCTAssertTrue(coord3.candidateStore.candidateExists(runID: setB3.runID, candidateID: candB3ID))
+        XCTAssertNil(coord3.poseStageByPhotoID[photo3.id])
+        XCTAssertFalse(coord3.isProcessing(photoID: photo3.id))
+
+        // 4. 舊 run A 結束於新 run B 已完成寫入候選之後，僅清理自身 runID，不影響 B 的待選用候選
+        let gateA4 = PoseTestStepGate()
+        let structured4 = RecordingStructuredVisionClient { index, call in
+            if index == 0 {
+                await gateA4.waitIfArmed()
+                try Task.checkCancellation()
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            if call.responseTypeName == "PosePlan" {
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            return PosePipelineFixtures.makePassingJudge()
+        }
+        let image4 = RecordingImageEnhancingClient { _, _ in
+            EnhancedImageResult(imageData: cand3.pngData, mimeType: "image/png")
+        }
+        let coord4 = makeCoordinator(
+            bodyAnalyzer: matchingAnalyzer3,
+            imageClient: image4,
+            structuredClient: structured4
+        )
+        let pfA4 = try await coord4.preflightPose(photoID: photo3.id)
+        let consentA4 = try PoseRunConsent(photoID: photo3.id, preflight: pfA4, route: .direct)
+        let pfB4 = try await coord4.preflightPose(photoID: photo3.id)
+        let consentB4 = try PoseRunConsent(photoID: photo3.id, preflight: pfB4, route: .direct)
+
+        await gateA4.arm()
+        let taskA4 = Task {
+            try await coord4.runPose(photoID: photo3.id, consent: consentA4)
+        }
+        await gateA4.waitUntilEntered()
+
+        let setB4 = try await coord4.runPose(photoID: photo3.id, consent: consentB4)
+        let candB4ID = try XCTUnwrap(setB4.candidates.first?.id)
+        XCTAssertTrue(coord4.candidateStore.candidateExists(runID: setB4.runID, candidateID: candB4ID))
+
+        await gateA4.release()
+        do {
+            _ = try await taskA4.value
+            XCTFail("Expected AIError.cancelled from superseded run A4")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+        XCTAssertTrue(coord4.candidateStore.candidateExists(runID: setB4.runID, candidateID: candB4ID))
+        _ = try await coord4.adopt(candidateID: candB4ID, photoID: photo3.id)
+    }
 }
 
 private final class OutOfOrderParallelTracker: @unchecked Sendable {

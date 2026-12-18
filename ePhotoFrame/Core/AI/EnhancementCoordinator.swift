@@ -712,6 +712,16 @@ public final class EnhancementCoordinator {
                 }.value
             }
 
+            try Task.checkCancellation()
+            try self.validateActivePoseExecution(
+                photoID: photoID,
+                token: entryToken,
+                startOptions: startOptions,
+                startOriginalFilename: startOriginalFilename,
+                startMasterEnabled: startMasterEnabled,
+                expectedRoute: consent.route
+            )
+
             let apiKey: String?
             do {
                 apiKey = try self.apiKeyStore.loadAPIKey()
@@ -723,7 +733,9 @@ public final class EnhancementCoordinator {
                 throw AIError.missingKey
             }
 
-            self.clearLastFailure(for: photoID)
+            if self.inFlightPoseEntries[photoID]?.token == entryToken {
+                self.clearLastFailure(for: photoID)
+            }
 
             do {
                 let candidateSet = try await PosePipeline.execute(
@@ -795,13 +807,11 @@ public final class EnhancementCoordinator {
                 self.clearLastFailure(for: photoID)
                 return candidateSet
             } catch is CancellationError {
-                self.poseStageByPhotoID.removeValue(forKey: photoID)
-                self.clearLastFailure(for: photoID)
+                self.clearPoseStateIfOwned(photoID: photoID, token: entryToken)
                 self.candidateStore.discard(runID: runID)
                 throw CancellationError()
             } catch let aiError as AIError where aiError == .cancelled {
-                self.poseStageByPhotoID.removeValue(forKey: photoID)
-                self.clearLastFailure(for: photoID)
+                self.clearPoseStateIfOwned(photoID: photoID, token: entryToken)
                 self.candidateStore.discard(runID: runID)
                 throw AIError.cancelled
             } catch let stageError as PosePipelineStageError {
@@ -853,19 +863,27 @@ public final class EnhancementCoordinator {
                 Task { @MainActor [weak self] in
                     guard let self, self.inFlightPoseEntries[photoID]?.token == entryToken else { return }
                     self.inFlightPoseEntries[photoID]?.task.cancel()
-                    self.poseStageByPhotoID.removeValue(forKey: photoID)
-                    self.clearLastFailure(for: photoID)
+                    self.clearPoseStateIfOwned(photoID: photoID, token: entryToken)
                     self.candidateStore.discard(runID: runID)
                 }
             }
         } catch is CancellationError {
-            poseStageByPhotoID.removeValue(forKey: photoID)
-            clearLastFailure(for: photoID)
+            clearPoseStateIfOwned(photoID: photoID, token: entryToken)
+            candidateStore.discard(runID: runID)
+            throw AIError.cancelled
+        } catch let aiError as AIError where aiError == .cancelled {
+            clearPoseStateIfOwned(photoID: photoID, token: entryToken)
             candidateStore.discard(runID: runID)
             throw AIError.cancelled
         } catch {
             throw error
         }
+    }
+
+    private func clearPoseStateIfOwned(photoID: UUID, token: UUID) {
+        guard inFlightPoseEntries[photoID]?.token == token else { return }
+        poseStageByPhotoID.removeValue(forKey: photoID)
+        clearLastFailure(for: photoID)
     }
 
     private func storeBodyAnalysis(_ analysis: CachedBodyAnalysis, for key: AnalysisCacheKey) {
