@@ -13,41 +13,78 @@ public enum PosePlanSchema {
     public static let minimumRedesignProposalDistance: Double = 0.04
 
     /// 對應 `PosePlan` 的通用 JSON Schema 常數（各層物件均設 `additionalProperties: false`）。
-    public static let jsonSchema: JSONValue = makeJSONSchema(includeCompositionChange: true, requireCompositionChange: false)
+    public static let jsonSchema: JSONValue = makeJSONSchema(
+        includeCompositionChange: true,
+        requireCompositionChange: false,
+        proposalMinItems: 1,
+        proposalMaxItems: PoseIntent.redesignCandidateCount
+    )
 
-    /// 依指定互斥檔位建立更嚴謹的 JSON Schema；僅 `redesign` 允許並包含 `composition_change`。
+    /// 依指定互斥檔位建立精簡、相容的 JSON Schema；僅 `redesign` 允許並包含 `composition_change`，
+    /// 且僅 `proposals` 依 `intent.candidateCount` 設定 `minItems = maxItems`。
     public static func jsonSchema(for intent: PoseIntent) -> JSONValue {
         switch intent {
         case .posture, .arrange:
-            return makeJSONSchema(includeCompositionChange: false, requireCompositionChange: false)
+            return makeJSONSchema(
+                includeCompositionChange: false,
+                requireCompositionChange: false,
+                proposalMinItems: intent.candidateCount,
+                proposalMaxItems: intent.candidateCount
+            )
         case .redesign:
-            return makeJSONSchema(includeCompositionChange: true, requireCompositionChange: false)
+            return makeJSONSchema(
+                includeCompositionChange: true,
+                requireCompositionChange: false,
+                proposalMinItems: intent.candidateCount,
+                proposalMaxItems: intent.candidateCount
+            )
         }
+    }
+
+    /// 由現有 Swift 常數與枚舉單一來源產生簡明繁中欄位值與上限指引，補回自傳輸 schema 精簡的約束（不輸出內部型別名稱或完整 JSON schema）。
+    public static func promptGuidance(for intent: PoseIntent) -> String {
+        let jointNames = PlanJoint.allCases.map(\.rawValue).joined(separator: ", ")
+        let directionNames = JointMoveDirection.allCases.map(\.rawValue).joined(separator: ", ")
+        let maxAmplitudeText = String(format: "%.2f", maxAmplitude)
+        let minRedesignDistanceText = String(format: "%.2f", minimumRedesignProposalDistance)
+
+        var lines: [String] = []
+        lines.append("可用關節名稱（共 \(PlanJoint.allCases.count) 個，適用於 movable_joints、fixed_joints、supports[].contact_joints 及 joint_targets[].joint）：\(jointNames)。")
+        lines.append("可用移動方向（適用於 joint_targets[].direction）：\(directionNames)。")
+        lines.append("數值與上限：joint_targets[].amplitude 須為 0.0 至 \(maxAmplitudeText) 的數字；supports[].position.x 與 y 須為 0.0 至 1.0 的數字；supports、held_objects、occlusions 及每個方案的 joint_targets 最多各 \(maxListItemCount) 項；held_objects 與 occlusions 每項不可為空且不超過 \(maxListItemLength) 字；每個方案 summary 不可為空、不超過 \(maxSummaryLength) 字，且所有字串不可含控制字元。")
+        lines.append("關節與支撐規則：fixed_joints 與 movable_joints 不可重疊；supports[].contact_joints 不可為空且須全部列於 fixed_joints；joint_targets 不可重複關節，且須全部屬於 movable_joints 而不可包含 fixed_joints；posture_issues 不可為空，且 none 不可與其他問題並存。")
+
+        switch intent {
+        case .posture, .arrange:
+            lines.append("方案數量與構圖（\(intent.rawValue)）：proposals 必須剛好包含 \(intent.candidateCount) 個方案，且不可包含 composition_change 欄位。")
+        case .redesign:
+            lines.append("方案數量與構圖（\(intent.rawValue)）：proposals 必須剛好包含 \(intent.candidateCount) 個方案，可選擇填寫 composition_change；兩套方案的 joint_targets 總位移差距必須大於 \(minRedesignDistanceText)。")
+        }
+
+        return lines.joined(separator: "\n")
     }
 
     private static func makeJSONSchema(
         includeCompositionChange: Bool,
-        requireCompositionChange: Bool
+        requireCompositionChange: Bool,
+        proposalMinItems: Int,
+        proposalMaxItems: Int
     ) -> JSONValue {
-        let jointEnum: [JSONValue] = PlanJoint.allCases.map { .string($0.rawValue) }
-        let directionEnum: [JSONValue] = JointMoveDirection.allCases.map { .string($0.rawValue) }
-
         var proposalProperties: [String: JSONValue] = [
             "joint_targets": [
                 "type": "array",
-                "maxItems": .int(maxListItemCount),
                 "items": [
                     "type": "object",
                     "additionalProperties": false,
                     "properties": [
-                        "joint": ["type": "string", "enum": .array(jointEnum)],
-                        "direction": ["type": "string", "enum": .array(directionEnum)],
+                        "joint": ["type": "string"],
+                        "direction": ["type": "string"],
                         "amplitude": ["type": "number", "minimum": 0.0, "maximum": .double(maxAmplitude)]
                     ],
                     "required": ["joint", "direction", "amplitude"]
                 ]
             ],
-            "summary": ["type": "string", "maxLength": .int(maxSummaryLength)]
+            "summary": ["type": "string"]
         ]
         var proposalRequired: [JSONValue] = ["joint_targets", "summary"]
 
@@ -82,7 +119,6 @@ public enum PosePlanSchema {
                 ],
                 "posture_issues": [
                     "type": "array",
-                    "minItems": 1,
                     "items": [
                         "type": "string",
                         "enum": .array(PostureIssue.allCases.map { .string($0.rawValue) })
@@ -94,7 +130,6 @@ public enum PosePlanSchema {
                 ],
                 "supports": [
                     "type": "array",
-                    "maxItems": .int(maxListItemCount),
                     "items": [
                         "type": "object",
                         "additionalProperties": false,
@@ -107,15 +142,14 @@ public enum PosePlanSchema {
                                 "type": "object",
                                 "additionalProperties": false,
                                 "properties": [
-                                    "x": ["type": "number", "minimum": 0.0, "maximum": 1.0],
-                                    "y": ["type": "number", "minimum": 0.0, "maximum": 1.0]
+                                    "x": ["type": "number"],
+                                    "y": ["type": "number"]
                                 ],
                                 "required": ["x", "y"]
                             ],
                             "contact_joints": [
                                 "type": "array",
-                                "minItems": 1,
-                                "items": ["type": "string", "enum": .array(jointEnum)]
+                                "items": ["type": "string"]
                             ]
                         ],
                         "required": ["type", "position", "contact_joints"]
@@ -123,13 +157,11 @@ public enum PosePlanSchema {
                 ],
                 "held_objects": [
                     "type": "array",
-                    "maxItems": .int(maxListItemCount),
-                    "items": ["type": "string", "maxLength": .int(maxListItemLength)]
+                    "items": ["type": "string"]
                 ],
                 "occlusions": [
                     "type": "array",
-                    "maxItems": .int(maxListItemCount),
-                    "items": ["type": "string", "maxLength": .int(maxListItemLength)]
+                    "items": ["type": "string"]
                 ],
                 "lighting": [
                     "type": "object",
@@ -148,17 +180,17 @@ public enum PosePlanSchema {
                 ],
                 "movable_joints": [
                     "type": "array",
-                    "items": ["type": "string", "enum": .array(jointEnum)]
+                    "items": ["type": "string"]
                 ],
                 "fixed_joints": [
                     "type": "array",
-                    "items": ["type": "string", "enum": .array(jointEnum)]
+                    "items": ["type": "string"]
                 ],
                 "no_clear_improvement": ["type": "boolean"],
                 "proposals": [
                     "type": "array",
-                    "minItems": 1,
-                    "maxItems": 2,
+                    "minItems": .int(proposalMinItems),
+                    "maxItems": .int(proposalMaxItems),
                     "items": [
                         "type": "object",
                         "additionalProperties": false,

@@ -463,7 +463,8 @@ final class EnhancementCoordinatorTests: XCTestCase {
         let failure = try XCTUnwrap(coordinator.lastFailure)
         XCTAssertEqual(failure.photoID, photo.id)
         XCTAssertEqual(failure.intent, .posture)
-        XCTAssertEqual(failure.stepIndex, 1)
+        XCTAssertEqual(failure.stepIndex, 2)
+        XCTAssertEqual(failure.stage, .editing)
         XCTAssertEqual(failure.error, .server(status: 503, message: "busy"))
         XCTAssertEqual(coordinator.lastFailure(for: photo.id), failure)
 

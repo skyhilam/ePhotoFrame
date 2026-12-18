@@ -242,9 +242,12 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
             throw AIError.invalidResponse
         }
 
-        if let embeddedCategory = GeminiErrorClassifier.classifyExplicitErrorPayload(jsonObject: jsonObject, route: route) {
-            if embeddedCategory != .unknown {
-                throw AIError.rejected(status: statusCode, category: embeddedCategory)
+        if let embedded = GeminiErrorClassifier.classifyExplicitErrorPayloadDetailed(jsonObject: jsonObject, route: route) {
+            if embedded.category != .unknown {
+                if embedded.category == .invalidRequest {
+                    GeminiHTTPTransport.currentRejectionContext?.record(embedded.requestRejectionDetail)
+                }
+                throw AIError.rejected(status: statusCode, category: embedded.category)
             }
             throw AIError.invalidResponse
         }
@@ -290,6 +293,25 @@ public final class GeminiImageClient: ImageEnhancingClient, GeminiModelChecking,
 
 /// 共用的無快取、不跟隨重新導向、支援任務取消的 Gemini HTTP 傳輸元件。
 internal enum GeminiHTTPTransport {
+    final class RequestRejectionContext: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedDetail: GeminiRequestRejectionDetail?
+
+        var detail: GeminiRequestRejectionDetail? {
+            lock.withLock { storedDetail }
+        }
+
+        func record(_ detail: GeminiRequestRejectionDetail?) {
+            guard let detail else { return }
+            lock.withLock {
+                storedDetail = detail
+            }
+        }
+    }
+
+    @TaskLocal
+    static var currentRejectionContext: RequestRejectionContext?
+
     static func makeDefaultSessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
@@ -419,8 +441,11 @@ internal enum GeminiHTTPTransport {
         case 429:
             return .rateLimited
         case 400, 403, 404, 413:
-            let category = GeminiErrorClassifier.classify(statusCode: statusCode, data: data, route: route)
-            return .rejected(status: statusCode, category: category)
+            let classification = GeminiErrorClassifier.classifyDetailed(statusCode: statusCode, data: data, route: route)
+            if classification.category == .invalidRequest {
+                currentRejectionContext?.record(classification.requestRejectionDetail)
+            }
+            return .rejected(status: statusCode, category: classification.category)
         case 300...399:
             return .server(status: statusCode, message: "GEM-REDIRECT-BLOCKED")
         default:

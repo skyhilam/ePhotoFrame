@@ -393,7 +393,7 @@ final class EnhanceSessionTests: XCTestCase {
         await assertRequestCount(6)
     }
 
-    func testRedesignShowsOnlySurvivorAndRejectionWithoutSelectingIt() async throws {
+    private func redesignFixture() throws -> (source: Data, candidate: Data, plan: [String: Any]) {
         let source = try PosePipelineFixtures.renderSyntheticPortrait()
         // Standing fixture with the elbow and wrist rotated 25.2° and 53.2° in image space.
         let candidate = try PosePipelineFixtures.renderSyntheticPortrait(.init(
@@ -405,18 +405,149 @@ final class EnhanceSessionTests: XCTestCase {
             (source.analyzed.image.cgImage, source.analyzed.analysis),
             (candidate.analyzed.image.cgImage, candidate.analyzed.analysis)
         ], fallback: source.analyzed.analysis)
-        structured = try visionClient(plan: PosePipelineFixtures.makePlanDictionary(postureIssues: ["none"], proposals: [
+        let plan = PosePipelineFixtures.makePlanDictionary(postureIssues: ["none"], proposals: [
             ["joint_targets": [["joint": "left_wrist", "direction": "up_right", "amplitude": 0.1]], "summary": "微抬手腕"],
             ["joint_targets": [["joint": "left_wrist", "direction": "up_right", "amplitude": 0.15],
                                ["joint": "right_wrist", "direction": "outward", "amplitude": 0.08]],
              "composition_change": "rule_of_thirds", "summary": "抬高手臂並調整構圖"]
-        ]))
+        ])
+        return (source.pngData, candidate.pngData, plan)
+    }
+
+    private func rejectedSession(
+        at stage: PosePipelineStage, parallel: Bool = false, photoCount: Int = 1
+    ) async throws -> EnhanceSession {
+        let redesign = stage == .planning || parallel
+        let fixture = redesign ? try redesignFixture() : nil
+        let photos = try library.add(imageDataList: Array(repeating: fixture?.source ?? original!, count: photoCount))
+        if redesign { library.setPoseIntent(photo: photos[0].id, enabled: true, intent: .redesign) }
+        try routes.saveCustom(GeminiEndpoint.normalizeCustomBase("https://mock.example.invalid"))
+        let network = MockURLProtocol.makeSession()
+        addTeardownBlock {
+            network.invalidateAndCancel()
+            MockURLProtocol.reset()
+        }
+        enhancer = EnhancementCoordinator(
+            libraryStore: library, apiKeyStore: keys, routeStore: routes,
+            planner: EnhancementPlanner(bodyAnalyzer: analyzer), client: GeminiImageClient(session: network),
+            structuredClient: GeminiStructuredClient(session: network)
+        )
+        let plan = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: fixture?.plan ?? PosePipelineFixtures.makePlanDictionary()
+        )
+        let edit = try PosePipelineFixtures.makeImageEnvelopeData(
+            imageData: fixture?.candidate ?? corrected!, mimeType: "image/png"
+        )
+        let judge = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: PosePipelineFixtures.makeJudgeDictionary())
+        let enteredJudge = DispatchSemaphore(value: 0)
+        // Deliver off the URLProtocol queue so the second edit can reach its judge.
+        MockURLProtocol.setHandler(delayNanoseconds: 1) { request, data in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String: Any])
+            let format = try XCTUnwrap(body["response_format"] as? [String: Any])
+            let required = (format["schema"] as? [String: Any])?["required"] as? [String] ?? []
+            let url = try XCTUnwrap(request.url)
+            func reply(_ status: Int, _ payload: Data) -> (HTTPURLResponse, Data) {
+                (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, payload)
+            }
+            if required.contains("proposals") {
+                guard stage == .planning else { return reply(200, plan) }
+                return reply(400, Data(#"{"error":{"status":"INVALID_ARGUMENT","message":"image private-marker","details":[{"@type":"BadRequest","fieldViolations":[{"field":"response_format.schema"}]}]}}"#.utf8))
+            }
+            if format["type"] as? String == "image" {
+                if parallel {
+                    let prompt = (body["input"] as? [[String: Any]])?.first?["text"] as? String
+                    guard prompt?.contains("微抬手腕") == true else { return reply(200, edit) }
+                    XCTAssertEqual(enteredJudge.wait(timeout: .now() + 5), .success)
+                }
+                guard stage == .editing else { return reply(200, edit) }
+                return reply(400, Data(#"{"error":{"code":"PARAMETER_UNKNOWN","message":"private-marker","details":[{"@type":"BadRequest","fieldViolations":[{"field":"store"}]}]}}"#.utf8))
+            }
+            enteredJudge.signal()
+            if parallel { return reply(200, judge) }
+            return reply(400, Data(#"{"error":{"status":"INVALID_ARGUMENT","message":"private-marker"}}"#.utf8))
+        }
+        let session = makeSession()
+        try await start(session)
+        XCTAssertEqual(MockURLProtocol.requests().count, parallel ? 4 : (stage == .planning ? 1 : stage == .editing ? 2 : 3))
+        XCTAssertEqual(session.phase, .issue)
+        let issue = try XCTUnwrap(session.issue)
+        XCTAssertEqual(issue.error, .rejected(status: 400, category: .invalidRequest))
+        XCTAssertFalse(issue.allowsRetry)
+        XCTAssertFalse(issue.needsKey)
+        XCTAssertNil(session.review)
+        XCTAssertNil(session.selectedID)
+        XCTAssertTrue(enhancer.candidateStore.storedRunIDs().isEmpty)
+        return session
+    }
+
+    private func checkFailure(_ session: EnhanceSession, stage: String, detail: String) throws {
+        let issue = try XCTUnwrap(session.issue)
+        XCTAssertEqual(issue.reason, detail)
+        XCTAssertTrue(issue.suggestion.contains("略過"))
+        let text = issue.position + issue.reason + issue.suggestion
+        for marker in ["private-marker", "mock.example.invalid", "API Key", "重試", try XCTUnwrap(keys.loadAPIKey())] {
+            XCTAssertFalse(text.contains(marker))
+        }
+        session.resume(skipping: false)
+        XCTAssertEqual(session.phase, .issue)
+        session.resume(skipping: true)
+        XCTAssertEqual(session.results[issue.photo.id], .failed("\(stage)時，\(detail)（HTTP 400 · GEM-REQUEST）"))
+    }
+
+    func testPlannerHTTP400ShowsAnalysisStageAndSchemaDetail() async throws {
+        let session = try await rejectedSession(at: .planning)
+        XCTAssertEqual(session.issue?.position, "第 1／1 張 · 智能美姿")
+        try checkFailure(session, stage: "分析原相", detail: "結構化輸出格式（Schema）過於複雜或不受支援。")
+    }
+
+    func testEditHTTP400ShowsCandidateStage() async throws {
+        let session = try await rejectedSession(at: .editing)
+        try checkFailure(session, stage: "生成候選", detail: "請求中有已知欄位或參數不被接受。")
+    }
+
+    func testJudgeHTTP400ShowsCheckStageAndClearsCandidates() async throws {
+        let session = try await rejectedSession(at: .judging)
+        try checkFailure(session, stage: "檢查結果", detail: "伺服器拒絕此請求參數，但未能定位具體欄位。")
+    }
+
+    func testParallelOutOfOrderFailureShowsActualRequestStage() async throws {
+        let session = try await rejectedSession(at: .editing, parallel: true)
+        try checkFailure(session, stage: "生成候選", detail: "請求中有已知欄位或參數不被接受。")
+    }
+
+    func testStageDetailDoesNotLeakAcrossSkipStopOrNewPhoto() async throws {
+        let session = try await rejectedSession(at: .planning, photoCount: 2)
+        let first = try XCTUnwrap(session.issue?.photo.id)
+        session.stop()
+        XCTAssertNil(session.issue)
+        XCTAssertNil(session.stage)
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertFalse(session.notice?.contains("分析原相") == true)
+        session.consent(to: try XCTUnwrap(session.route))
+        await session.run()
+        XCTAssertEqual(session.phase, .issue)
+        session.resume(skipping: true)
+        guard case .failed(let reason) = session.results[first] else { return XCTFail("Missing failure") }
+        XCTAssertTrue(reason.contains("分析原相"))
+        await session.run()
+        XCTAssertEqual(session.phase, .consent)
+        XCTAssertEqual(session.current?.id, library.photos[1].id)
+        XCTAssertEqual(MockURLProtocol.requests().count, 2)
+        XCTAssertNil(session.issue)
+        XCTAssertNil(session.stage)
+        XCTAssertNil(session.notice)
+    }
+
+    func testRedesignShowsOnlySurvivorAndRejectionWithoutSelectingIt() async throws {
+        let (source, candidate, plan) = try redesignFixture()
+        structured = try visionClient(plan: plan)
         client = RecordingImageEnhancingClient(responses: [
-            .init(imageData: source.pngData, mimeType: "image/png"),
-            .init(imageData: candidate.pngData, mimeType: "image/png")
+            .init(imageData: source, mimeType: "image/png"),
+            .init(imageData: candidate, mimeType: "image/png")
         ])
         configureEnhancer()
-        let photo = try library.add(imageDataList: [source.pngData])[0]
+        let photo = try library.add(imageDataList: [source])[0]
         library.setPoseIntent(photo: photo.id, enabled: true, intent: .redesign)
         let session = makeSession()
         try await start(session)

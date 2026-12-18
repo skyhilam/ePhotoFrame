@@ -1121,6 +1121,1194 @@ final class PosePipelineTests: XCTestCase {
         // 逐張載入（每次只讀當前相片原圖一次，不一次載入整批）
         XCTAssertEqual(batchStorage.loadedOriginalFilenames, [v3Photo.originalFilename, batchPhoto.originalFilename])
     }
+
+    // MARK: - 8. Simplified Schema Redesign Flow & Local Bad-Plan Rejection via URLProtocol
+
+    /// 以 MockURLProtocol（合成人像、假 Key 與 example.invalid 自訂代理）驗證真實 PosePipeline → GeminiStructuredClient / GeminiImageClient 流程（僅 mock 測試，不代表真實服務驗證）。
+    func testSimplifiedSchemaRedesignProducesTwoIndependentCandidatesAndRejectsBadPlanLocally() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
+        let cand1 = try PosePipelineFixtures.renderSyntheticPortrait(makeRedesignCandidateSpec(armRaise: 0.06))
+        let cand2 = try PosePipelineFixtures.renderSyntheticPortrait(makeRedesignCandidateSpec(armRaise: 0.14))
+        let expectedOrigUpload = try OrientedImageCodec.encodeUprightUploadImage(orig.analyzed.image).data
+        let expectedOrigBase64 = expectedOrigUpload.base64EncodedString()
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let customRoute = GeminiRoute.custom(customBase)
+        try routeStore.saveCustom(customBase)
+        try keyStore.saveAPIKey("AIza-MOCK-PIPELINE-KEY")
+
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        libraryStore.setPoseIntent(photo: photo.id, enabled: true, intent: .redesign)
+
+        let redesignPlanDict = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.10]
+                    ],
+                    "composition_change": "none",
+                    "summary": "方案甲：微抬左手腕。"
+                ],
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.15],
+                        ["joint": "right_wrist", "direction": "outward", "amplitude": 0.08]
+                    ],
+                    "composition_change": "rule_of_thirds",
+                    "summary": "方案乙：明顯抬臂與三分法構圖。"
+                ]
+            ]
+        )
+        let planEnvelope = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: redesignPlanDict)
+        let editEnvelope1 = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand1.pngData, mimeType: "image/png")
+        let editEnvelope2 = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand2.pngData, mimeType: "image/png")
+        let judgeEnvelope1 = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makeJudgeDictionary(confidence: 0.82)
+        )
+        let judgeEnvelope2 = try PosePipelineFixtures.makeStructuredEnvelopeData(
+            payloadObject: PosePipelineFixtures.makeJudgeDictionary(confidence: 0.95)
+        )
+
+        MockURLProtocol.setHandler { request, bodyData in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            let formatType = responseFormat["type"] as? String
+            let promptText = ((body["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+
+            if formatType == "image" {
+                let env = promptText.contains("方案乙") ? editEnvelope2 : editEnvelope1
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, env)
+            }
+
+            let required = (responseFormat["schema"] as? [String: Any])?["required"] as? [String] ?? []
+            if required.contains("proposals") {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnvelope)
+            }
+
+            let judgeEnv = promptText.contains("方案乙") ? judgeEnvelope2 : judgeEnvelope1
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, judgeEnv)
+        }
+
+        let coordinator = makeCoordinator(
+            bodyAnalyzer: PosePipelineFixtures.makeMatchingAnalyzer(
+                [
+                    (orig.analyzed.image.cgImage, orig.analyzed.analysis),
+                    (cand1.analyzed.image.cgImage, cand1.analyzed.analysis),
+                    (cand2.analyzed.image.cgImage, cand2.analyzed.analysis)
+                ],
+                fallback: orig.analyzed.analysis
+            )
+        )
+
+        let pf = try await coordinator.preflightPose(photoID: photo.id)
+        let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: customRoute)
+        let candidateSet = try await coordinator.runPose(photoID: photo.id, consent: consent)
+
+        XCTAssertEqual(candidateSet.remainingCount, 2)
+        XCTAssertEqual(candidateSet.candidates.count, 2)
+        XCTAssertNil(candidateSet.selectedCandidateID)
+        XCTAssertEqual(candidateSet.recommendedCandidateID, candidateSet.candidates.first?.id)
+        XCTAssertTrue(candidateSet.candidates[0].isRecommended)
+        XCTAssertFalse(candidateSet.candidates[1].isRecommended)
+        XCTAssertEqual(Set(candidateSet.candidates.map(\.proposalIndex)), [0, 1])
+        XCTAssertGreaterThanOrEqual(candidateSet.candidates[0].rankingScore, candidateSet.candidates[1].rankingScore)
+
+        let requests = recordedHTTPRequests()
+        XCTAssertEqual(requests.count, 5, "redesign 必須為 1 規劃 + 2 平行編輯 + 2 驗收 = 5 次請求")
+
+        var editRequestsFromOriginalCount = 0
+        var plannerSchemaValidated = false
+        for recorded in requests {
+            XCTAssertEqual(recorded.request.url?.absoluteString, "https://proxy.example.invalid/v1beta/interactions")
+            XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "Api-Revision"), "2026-05-20")
+            let body = try decodeJSONBody(from: recorded)
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+            let imageItems = input.filter { ($0["type"] as? String) == "image" }
+
+            if (responseFormat["type"] as? String) == "image" {
+                XCTAssertEqual(imageItems.count, 1)
+                XCTAssertEqual(imageItems.first?["data"] as? String, expectedOrigBase64, "兩個獨立候選編輯請求都必須從原相出發")
+                editRequestsFromOriginalCount += 1
+            } else if let schema = responseFormat["schema"] as? [String: Any],
+                      let required = schema["required"] as? [String],
+                      required.contains("proposals") {
+                let schemaData = try JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys])
+                let schemaString = String(decoding: schemaData, as: UTF8.self)
+                XCTAssertFalse(schemaString.contains("maxLength"))
+                for joint in PlanJoint.allCases {
+                    XCTAssertFalse(schemaString.contains(joint.rawValue))
+                }
+                plannerSchemaValidated = true
+            }
+        }
+        XCTAssertTrue(plannerSchemaValidated)
+        XCTAssertEqual(editRequestsFromOriginalCount, 2)
+        coordinator.discard(runID: candidateSet.runID)
+        XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+        // 第二階段：喂一份同時含未知關節、超長 summary（>120 字）與 17 個 joint_targets 的規劃回覆 -> 本機拒絕為 structuredResponseInvalid，僅 1 次請求、零編輯
+        MockURLProtocol.reset()
+        let badPhoto = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        libraryStore.setPoseIntent(photo: badPhoto.id, enabled: true, intent: .redesign)
+
+        let overLongSummary = String(repeating: "長", count: 121)
+        var seventeenInvalidTargets: [[String: Any]] = [
+            ["joint": "unknown_wing", "direction": "up_right", "amplitude": 0.10]
+        ]
+        for idx in 1..<17 {
+            seventeenInvalidTargets.append([
+                "joint": idx.isMultiple(of: 2) ? "left_wrist" : "right_wrist",
+                "direction": "up",
+                "amplitude": 0.05
+            ])
+        }
+        let badPlanDictA = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": seventeenInvalidTargets,
+                    "composition_change": "none",
+                    "summary": overLongSummary
+                ],
+                [
+                    "joint_targets": [["joint": "right_elbow", "direction": "outward", "amplitude": 0.08]],
+                    "composition_change": "shift_left",
+                    "summary": "正常第二方案"
+                ]
+            ]
+        )
+        let badPlanEnvA = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: badPlanDictA)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, badPlanEnvA)
+        }
+
+        let pfBadA = try await coordinator.preflightPose(photoID: badPhoto.id)
+        let consentBadA = try PoseRunConsent(photoID: badPhoto.id, preflight: pfBadA, route: customRoute)
+        do {
+            _ = try await coordinator.runPose(photoID: badPhoto.id, consent: consentBadA)
+            XCTFail("含未知關節、超長 summary 與 17 個 joint_targets 必須於本機被拒絕")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .structuredResponseInvalid)
+        }
+
+        let badRequestsA = recordedHTTPRequests()
+        XCTAssertEqual(badRequestsA.count, 1, "只可發出 1 次規劃請求，絕不可發出任何編輯或驗收請求")
+        let badBodyA = try decodeJSONBody(from: badRequestsA[0])
+        XCTAssertEqual((badBodyA["response_format"] as? [String: Any])?["type"] as? String, "text")
+        XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+        // 另確認：即使關節字串全合法，只要含超長 summary 與 17 個 joint_targets 仍由 PosePlanSchema.validate 在本機轉為 structuredResponseInvalid，請求數仍為 1
+        MockURLProtocol.reset()
+        let badPhotoB = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        libraryStore.setPoseIntent(photo: badPhotoB.id, enabled: true, intent: .redesign)
+
+        let seventeenValidNameTargets: [[String: Any]] = (0..<17).map { idx in
+            [
+                "joint": idx.isMultiple(of: 2) ? "left_wrist" : "right_wrist",
+                "direction": "up",
+                "amplitude": 0.05
+            ]
+        }
+        let badPlanDictB = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": seventeenValidNameTargets,
+                    "composition_change": "none",
+                    "summary": overLongSummary
+                ],
+                [
+                    "joint_targets": [["joint": "right_elbow", "direction": "outward", "amplitude": 0.08]],
+                    "composition_change": "shift_left",
+                    "summary": "正常第二方案"
+                ]
+            ]
+        )
+        let badPlanEnvB = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: badPlanDictB)
+        MockURLProtocol.setHandler { request, _ in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, badPlanEnvB)
+        }
+
+        let pfBadB = try await coordinator.preflightPose(photoID: badPhotoB.id)
+        let consentBadB = try PoseRunConsent(photoID: badPhotoB.id, preflight: pfBadB, route: customRoute)
+        do {
+            _ = try await coordinator.runPose(photoID: badPhotoB.id, consent: consentBadB)
+            XCTFail("含 17 個 joint_targets 與超長 summary 必須由 PosePlanSchema.validate 拒絕為 structuredResponseInvalid")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .structuredResponseInvalid)
+        }
+
+        let badRequestsB = recordedHTTPRequests()
+        XCTAssertEqual(badRequestsB.count, 1)
+        let badBodyB = try decodeJSONBody(from: badRequestsB[0])
+        XCTAssertEqual((badBodyB["response_format"] as? [String: Any])?["type"] as? String, "text")
+        XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+    }
+
+    // MARK: - 9. HTTP 400 Stage Attribution, Out-of-Order Parallel Failures & Mock Fixtures
+
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testPlannerHTTP400SurfacesPlanningStageOnceWithoutEdit() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(makeTiltedShoulderOriginalSpec())
+        let mockPlanner400 = Data(#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid response_format.schema constraint for image property","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.schema.properties.proposals","description":"too many states"}]}]}}"#.utf8)
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [(GeminiRoute, String)] = [
+            (.direct, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            (.custom(customBase), "https://proxy.example.invalid/v1beta/interactions")
+        ]
+
+        for (route, expectedURL) in routes {
+            // 1. 經真實 PosePipeline → GeminiStructuredClient → MockURLProtocol 驗證拋出之 PosePipelineStageError
+            MockURLProtocol.reset()
+            switch route {
+            case .direct: try routeStore.selectDirect()
+            case .custom(let base): try routeStore.saveCustom(base)
+            }
+
+            let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, mockPlanner400)
+            }
+
+            let gateFacts: PoseGateFacts = {
+                guard case .eligible(let facts) = PoseInputGate.evaluate(orig.analyzed.analysis, intent: .posture) else {
+                    fatalError("Expected eligible facts")
+                }
+                return facts
+            }()
+            let directStore = PoseCandidateStore(baseDirectory: tempDir)
+            let directBudget = PoseRequestBudget(totalMax: 3, perPhotoMax: 3)
+
+            do {
+                _ = try await PosePipeline.execute(
+                    runID: UUID(),
+                    photoID: photo.id,
+                    intent: .posture,
+                    originalFilename: photo.originalFilename,
+                    originalDigest: EnhancementCoordinator.sha256Hex(for: orig.pngData),
+                    fingerprint: "fp-planner-400",
+                    signature: ProtectedPoseSignature.make(intent: .posture),
+                    masterEnabled: true,
+                    options: photo.options,
+                    originalUpright: orig.analyzed.image,
+                    originalAnalysis: orig.analyzed.analysis,
+                    gateFacts: gateFacts,
+                    route: route,
+                    apiKey: "AIza-MOCK-PLANNER-400",
+                    budget: directBudget,
+                    structuredClient: structuredClient,
+                    imageClient: imageClient,
+                    bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis),
+                    candidateStore: directStore,
+                    validateActive: {}
+                )
+                XCTFail("Expected PosePipelineStageError on planner HTTP 400")
+            } catch let stageError as PosePipelineStageError {
+                XCTAssertEqual(stageError.stage, .planning)
+                XCTAssertEqual(stageError.aiError, .rejected(status: 400, category: .invalidRequest))
+                XCTAssertEqual(stageError.rejectionDetail, .schemaRejected)
+                XCTAssertTrue((stageError.errorDescription ?? "").contains("分析原相"))
+                XCTAssertTrue((stageError.errorDescription ?? "").contains("HTTP 400"))
+                XCTAssertTrue((stageError.errorDescription ?? "").contains("GEM-REQUEST"))
+            }
+
+            let directReqs = recordedHTTPRequests()
+            XCTAssertEqual(directReqs.count, 1, "總請求數必須為 1，絕無編輯請求")
+            XCTAssertEqual(directReqs[0].request.url?.absoluteString, expectedURL)
+            let directBody = try decodeJSONBody(from: directReqs[0])
+            XCTAssertEqual((directBody["response_format"] as? [String: Any])?["type"] as? String, "text")
+            XCTAssertEqual(directBody["store"] as? Bool, false)
+            XCTAssertTrue(directStore.storedRunIDs().isEmpty)
+
+            // 2. 經 EnhancementCoordinator → PosePipeline → GeminiStructuredClient → MockURLProtocol 驗證 lastFailure 與無編輯請求
+            MockURLProtocol.reset()
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, mockPlanner400)
+            }
+
+            let coordinator = makeCoordinator(bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis))
+            let pf = try await coordinator.preflightPose(photoID: photo.id)
+            let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: route)
+
+            do {
+                _ = try await coordinator.runPose(photoID: photo.id, consent: consent)
+                XCTFail("Expected HTTP 400 from coordinator.runPose")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+            }
+
+            let coordReqs = recordedHTTPRequests()
+            XCTAssertEqual(coordReqs.count, 1, "總請求數必須為 1，絕無編輯或重試請求")
+            XCTAssertEqual(coordReqs[0].request.url?.absoluteString, expectedURL)
+            XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+            let failure = try XCTUnwrap(coordinator.lastFailure(for: photo.id))
+            XCTAssertEqual(failure.stage, .planning)
+            XCTAssertEqual(failure.stepIndex, 1)
+            XCTAssertEqual(failure.rejectionDetail, .schemaRejected)
+            XCTAssertEqual(failure.error, .rejected(status: 400, category: .invalidRequest))
+            XCTAssertTrue(failure.message.contains("分析原相"))
+            XCTAssertTrue(failure.message.contains("HTTP 400"))
+            XCTAssertTrue(failure.message.contains("GEM-REQUEST"))
+            XCTAssertTrue(failure.message.contains(GeminiRequestRejectionDetail.schemaRejected.localizedReason))
+        }
+    }
+
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testEditHTTP400SurfacesEditingStage() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(makeTiltedShoulderOriginalSpec())
+        let planEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: PosePipelineFixtures.makePlanDictionary())
+        let mockField400 = Data(#"{"error":{"code":"invalid_request_error","message":"Unsupported field value","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.mime_type","description":"mock-param-value"}]}]}}"#.utf8)
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [(GeminiRoute, String)] = [
+            (.direct, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            (.custom(customBase), "https://proxy.example.invalid/v1beta/interactions")
+        ]
+
+        for (route, expectedURL) in routes {
+            MockURLProtocol.reset()
+            switch route {
+            case .direct: try routeStore.selectDirect()
+            case .custom(let base): try routeStore.saveCustom(base)
+            }
+
+            let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+            MockURLProtocol.setHandler { request, bodyData in
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+                let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+                if (responseFormat["type"] as? String) == "image" {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, mockField400)
+                }
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnv)
+            }
+
+            let coordinator = makeCoordinator(bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis))
+            let pf = try await coordinator.preflightPose(photoID: photo.id)
+            let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: route)
+
+            do {
+                _ = try await coordinator.runPose(photoID: photo.id, consent: consent)
+                XCTFail("Expected HTTP 400 editing failure")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+            }
+
+            let recorded = recordedHTTPRequests()
+            XCTAssertEqual(recorded.count, 2, "應為 1 規劃 + 1 編輯，不可自動重試或進入驗收")
+            XCTAssertTrue(recorded.allSatisfy { $0.request.url?.absoluteString == expectedURL })
+            XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+            let failure = try XCTUnwrap(coordinator.lastFailure(for: photo.id))
+            XCTAssertEqual(failure.stage, .editing)
+            XCTAssertEqual(failure.stepIndex, 2)
+            XCTAssertEqual(failure.rejectionDetail, .fieldNotAccepted)
+            XCTAssertEqual(failure.error, .rejected(status: 400, category: .invalidRequest))
+            XCTAssertTrue(failure.message.contains("生成候選"))
+            XCTAssertTrue(failure.message.contains("HTTP 400"))
+            XCTAssertTrue(failure.message.contains("GEM-REQUEST"))
+            XCTAssertFalse(failure.message.contains("mock-param-value"))
+        }
+    }
+
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testJudgeHTTP400SurfacesJudgingStage() async throws {
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig = pair.original
+        let cand = pair.candidate
+        let planEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: PosePipelineFixtures.makePlanDictionary())
+        let editEnv = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand.pngData, mimeType: "image/png")
+        let mockJudge400 = Data(#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Mock unlocated parameter error"}}"#.utf8)
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [(GeminiRoute, String)] = [
+            (.direct, "https://generativelanguage.googleapis.com/v1beta/interactions"),
+            (.custom(customBase), "https://proxy.example.invalid/v1beta/interactions")
+        ]
+
+        for (route, expectedURL) in routes {
+            MockURLProtocol.reset()
+            switch route {
+            case .direct: try routeStore.selectDirect()
+            case .custom(let base): try routeStore.saveCustom(base)
+            }
+
+            let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+            MockURLProtocol.setHandler { request, bodyData in
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+                let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+                if (responseFormat["type"] as? String) == "image" {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, editEnv)
+                }
+                let required = (responseFormat["schema"] as? [String: Any])?["required"] as? [String] ?? []
+                if required.contains("proposals") {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnv)
+                }
+                return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, mockJudge400)
+            }
+
+            let coordinator = makeCoordinator(
+                bodyAnalyzer: PosePipelineFixtures.makeMatchingAnalyzer(
+                    [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand.analyzed.image.cgImage, cand.analyzed.analysis)],
+                    fallback: orig.analyzed.analysis
+                )
+            )
+            let pf = try await coordinator.preflightPose(photoID: photo.id)
+            let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: route)
+
+            do {
+                _ = try await coordinator.runPose(photoID: photo.id, consent: consent)
+                XCTFail("Expected HTTP 400 judging failure")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+            }
+
+            let recorded = recordedHTTPRequests()
+            XCTAssertEqual(recorded.count, 3, "應為 1 規劃 + 1 編輯 + 1 驗收")
+            XCTAssertTrue(recorded.allSatisfy { $0.request.url?.absoluteString == expectedURL })
+            XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+            let failure = try XCTUnwrap(coordinator.lastFailure(for: photo.id))
+            XCTAssertEqual(failure.stage, .judging)
+            XCTAssertEqual(failure.stepIndex, 3)
+            XCTAssertEqual(failure.rejectionDetail, .unlocated)
+            XCTAssertEqual(failure.error, .rejected(status: 400, category: .invalidRequest))
+            XCTAssertTrue(failure.message.contains("檢查結果"))
+            XCTAssertTrue(failure.message.contains("HTTP 400"))
+            XCTAssertTrue(failure.message.contains("GEM-REQUEST"))
+        }
+    }
+
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testRedesignOutOfOrderParallelFailureReportsActualFailingStage() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait()
+        let cand1 = try PosePipelineFixtures.renderSyntheticPortrait(makeRedesignCandidateSpec(armRaise: 0.10))
+        let redesignPlanDict = PosePipelineFixtures.makePlanDictionary(
+            postureIssues: ["none"],
+            proposals: [
+                [
+                    "joint_targets": [["joint": "left_wrist", "direction": "up_right", "amplitude": 0.10]],
+                    "composition_change": "none",
+                    "summary": "候選零延遲編輯"
+                ],
+                [
+                    "joint_targets": [
+                        ["joint": "left_wrist", "direction": "up_right", "amplitude": 0.15],
+                        ["joint": "right_wrist", "direction": "outward", "amplitude": 0.08]
+                    ],
+                    "composition_change": "rule_of_thirds",
+                    "summary": "候選一先入驗收"
+                ]
+            ]
+        )
+        let planEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: redesignPlanDict)
+        let editEnv1 = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand1.pngData, mimeType: "image/png")
+        let judgeEnv1 = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: PosePipelineFixtures.makeJudgeDictionary())
+        let mockEdit400 = Data(#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Mock field error","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"store","description":"mock-store-error"}]}]}}"#.utf8)
+
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://proxy.example.invalid")
+        let routes: [GeminiRoute] = [.direct, .custom(customBase)]
+
+        for route in routes {
+            MockURLProtocol.reset()
+            switch route {
+            case .direct: try routeStore.selectDirect()
+            case .custom(let base): try routeStore.saveCustom(base)
+            }
+
+            let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+            libraryStore.setPoseIntent(photo: photo.id, enabled: true, intent: .redesign)
+
+            let tracker = OutOfOrderParallelTracker()
+            MockURLProtocol.setHandler(asyncDelivery: true) { request, bodyData in
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+                let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+                let promptText = ((body["input"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+
+                if (responseFormat["type"] as? String) == "image" {
+                    if promptText.contains("候選零延遲編輯") {
+                        tracker.waitUntilCandidateOneEntersJudge(timeoutSeconds: 3.0)
+                        return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, mockEdit400)
+                    }
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, editEnv1)
+                }
+
+                let required = (responseFormat["schema"] as? [String: Any])?["required"] as? [String] ?? []
+                if required.contains("proposals") {
+                    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnv)
+                }
+
+                tracker.markCandidateOneEnteredJudge()
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, judgeEnv1)
+            }
+
+            let coordinator = makeCoordinator(
+                bodyAnalyzer: PosePipelineFixtures.makeMatchingAnalyzer(
+                    [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand1.analyzed.image.cgImage, cand1.analyzed.analysis)],
+                    fallback: orig.analyzed.analysis
+                )
+            )
+
+            let pf = try await coordinator.preflightPose(photoID: photo.id)
+            let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: route)
+
+            do {
+                _ = try await coordinator.runPose(photoID: photo.id, consent: consent)
+                XCTFail("Expected HTTP 400 from candidate 0 delayed edit")
+            } catch let error as AIError {
+                XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+            }
+
+            XCTAssertTrue(tracker.didEnterJudge, "候選 1 必須已進入驗收才釋放候選 0 嘅 400 回應")
+            XCTAssertTrue(coordinator.candidateStore.storedRunIDs().isEmpty)
+
+            let failure = try XCTUnwrap(coordinator.lastFailure(for: photo.id))
+            XCTAssertEqual(failure.stage, .editing)
+            XCTAssertEqual(failure.stepIndex, 2, "候選 1 已進入驗收，但實際失敗為候選 0 編輯，必須報 stepIndex = 2")
+            XCTAssertEqual(failure.rejectionDetail, .fieldNotAccepted)
+            XCTAssertTrue(failure.message.contains("生成候選"))
+            XCTAssertFalse(failure.message.contains("檢查結果"))
+            XCTAssertTrue(failure.message.contains("HTTP 400"))
+            XCTAssertTrue(failure.message.contains("GEM-REQUEST"))
+        }
+    }
+
+    /// 僅使用合成 mock fixture，不代表 Google 或代理真實會如此回覆。
+    func testRequestFailureLeaksNoSensitiveContent() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(makeTiltedShoulderOriginalSpec())
+        let sentinelKey = "AIza-SENTINEL-LEAK-KEY-98765"
+        let sentinelHost = "secret-proxy.example.invalid"
+        let sentinelPrompt = "sentinel-prompt-snippet-xyz"
+        let sentinelParamValue = "sentinel_param_val_42"
+        let sentinelBase64 = Data("sentinel-photo-bytes-payload".utf8).base64EncodedString()
+
+        let mockErrorPayload = """
+        {
+          "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Schema complexity error at https://\(sentinelHost)/v1beta?key=\(sentinelKey) prompt=\(sentinelPrompt) param=\(sentinelParamValue) img=\(sentinelBase64)",
+            "details": [
+              {
+                "@type": "type.googleapis.com/google.rpc.BadRequest",
+                "fieldViolations": [
+                  {
+                    "field": "response_format.schema.\(sentinelParamValue)",
+                    "description": "key=\(sentinelKey) host=\(sentinelHost) prompt=\(sentinelPrompt) base64=\(sentinelBase64)"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """
+
+        let sentinels = [sentinelKey, sentinelHost, sentinelPrompt, sentinelParamValue, sentinelBase64, "https://"]
+        let customBase = try GeminiEndpoint.normalizeCustomBase("https://\(sentinelHost)")
+        let routes: [GeminiRoute] = [.direct, .custom(customBase)]
+
+        let gateFacts: PoseGateFacts = {
+            guard case .eligible(let facts) = PoseInputGate.evaluate(orig.analyzed.analysis, intent: .posture) else {
+                fatalError("Expected eligible facts")
+            }
+            return facts
+        }()
+
+        for route in routes {
+            MockURLProtocol.reset()
+            switch route {
+            case .direct: try routeStore.selectDirect()
+            case .custom(let base): try routeStore.saveCustom(base)
+            }
+            try keyStore.saveAPIKey(sentinelKey)
+
+            let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data(mockErrorPayload.utf8))
+            }
+
+            // 1. 直接由 PosePipeline.execute 驗證 stageError.errorDescription / recoverySuggestion 不外泄
+            do {
+                _ = try await PosePipeline.execute(
+                    runID: UUID(),
+                    photoID: photo.id,
+                    intent: .posture,
+                    originalFilename: photo.originalFilename,
+                    originalDigest: EnhancementCoordinator.sha256Hex(for: orig.pngData),
+                    fingerprint: "fp-leak",
+                    signature: ProtectedPoseSignature.make(intent: .posture),
+                    masterEnabled: true,
+                    options: photo.options,
+                    originalUpright: orig.analyzed.image,
+                    originalAnalysis: orig.analyzed.analysis,
+                    gateFacts: gateFacts,
+                    route: route,
+                    apiKey: sentinelKey,
+                    budget: PoseRequestBudget(totalMax: 3, perPhotoMax: 3),
+                    structuredClient: structuredClient,
+                    imageClient: imageClient,
+                    bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis),
+                    candidateStore: PoseCandidateStore(baseDirectory: tempDir),
+                    validateActive: {}
+                )
+                XCTFail("Expected PosePipelineStageError")
+            } catch let stageError as PosePipelineStageError {
+                for text in [stageError.errorDescription ?? "", stageError.recoverySuggestion ?? ""] {
+                    for sentinel in sentinels {
+                        XCTAssertFalse(text.contains(sentinel), "StageError leaked \(sentinel): \(text)")
+                    }
+                }
+            }
+
+            // 2. 經 EnhancementCoordinator.runPose 驗證 AIError 及 lastFailure.message 不外泄
+            MockURLProtocol.reset()
+            MockURLProtocol.setHandler { request, _ in
+                (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data(mockErrorPayload.utf8))
+            }
+            let coordinator = makeCoordinator(bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis))
+            let pf = try await coordinator.preflightPose(photoID: photo.id)
+            let consent = try PoseRunConsent(photoID: photo.id, preflight: pf, route: route)
+
+            var caughtAIError: AIError?
+            do {
+                _ = try await coordinator.runPose(photoID: photo.id, consent: consent)
+                XCTFail("Expected AIError.rejected")
+            } catch let error as AIError {
+                caughtAIError = error
+            }
+
+            let aiError = try XCTUnwrap(caughtAIError)
+            let failure = try XCTUnwrap(coordinator.lastFailure(for: photo.id))
+            var inspectedTexts: [String] = [
+                aiError.errorDescription ?? "",
+                aiError.recoverySuggestion ?? "",
+                failure.message
+            ]
+            for detail in GeminiRequestRejectionDetail.allCases {
+                inspectedTexts.append(detail.code)
+                inspectedTexts.append(detail.localizedReason)
+                inspectedTexts.append(detail.recoverySuggestion)
+            }
+
+            for text in inspectedTexts {
+                for sentinel in sentinels {
+                    XCTAssertFalse(text.contains(sentinel), "Error copy leaked \(sentinel): \(text)")
+                }
+            }
+        }
+    }
+
+    /// 驗證 CancellationError、AIError.cancelled、settingsChanged、consentRequired、budgetExceeded 與 routeUnavailable 保持原樣不被包裝，
+    /// 且取消／重新 runPose／開始新相片會清除舊階段與舊失敗紀錄。
+    func testUnwrappedControlErrorsAndFailureCleanupAcrossCancelRerunAndNextPhoto() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(makeTiltedShoulderOriginalSpec())
+        let photos = try libraryStore.add(imageDataList: [orig.pngData, orig.pngData])
+        let photoA = photos[0]
+        let photoB = photos[1]
+        let gateFacts: PoseGateFacts = {
+            guard case .eligible(let facts) = PoseInputGate.evaluate(orig.analyzed.analysis, intent: .posture) else {
+                fatalError("Expected eligible facts")
+            }
+            return facts
+        }()
+
+        let unwrappedErrors: [any Error] = [
+            CancellationError(),
+            AIError.cancelled,
+            AIError.settingsChanged,
+            AIError.consentRequired,
+            AIError.budgetExceeded,
+            AIError.routeUnavailable
+        ]
+
+        for expectedError in unwrappedErrors {
+            let throwingStructured = RecordingStructuredVisionClient { _, _ in
+                throw expectedError
+            }
+            do {
+                _ = try await PosePipeline.execute(
+                    runID: UUID(),
+                    photoID: photoA.id,
+                    intent: .posture,
+                    originalFilename: photoA.originalFilename,
+                    originalDigest: EnhancementCoordinator.sha256Hex(for: orig.pngData),
+                    fingerprint: "fp-unwrap",
+                    signature: ProtectedPoseSignature.make(intent: .posture),
+                    masterEnabled: true,
+                    options: photoA.options,
+                    originalUpright: orig.analyzed.image,
+                    originalAnalysis: orig.analyzed.analysis,
+                    gateFacts: gateFacts,
+                    route: .direct,
+                    apiKey: "AIza-MOCK",
+                    budget: PoseRequestBudget(totalMax: 3, perPhotoMax: 3),
+                    structuredClient: throwingStructured,
+                    imageClient: imageClient,
+                    bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis),
+                    candidateStore: PoseCandidateStore(baseDirectory: tempDir),
+                    validateActive: {}
+                )
+                XCTFail("Expected unwrapped error \(expectedError)")
+            } catch {
+                XCTAssertFalse(error is PosePipelineStageError, "Must not wrap \(expectedError)")
+                if expectedError is CancellationError {
+                    XCTAssertTrue(error is CancellationError)
+                } else {
+                    XCTAssertEqual(error as? AIError, expectedError as? AIError)
+                }
+            }
+        }
+
+        // 先讓 photoA 於編輯階段失敗（留下 lastFailure）
+        let planEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: PosePipelineFixtures.makePlanDictionary())
+        let edit400 = Data(#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Mock failure"}}"#.utf8)
+        MockURLProtocol.setHandler { request, bodyData in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            if (responseFormat["type"] as? String) == "image" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, edit400)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnv)
+        }
+
+        let coordinator = makeCoordinator(bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis))
+        let pfA1 = try await coordinator.preflightPose(photoID: photoA.id)
+        let consentA1 = try PoseRunConsent(photoID: photoA.id, preflight: pfA1, route: .direct)
+        do {
+            _ = try await coordinator.runPose(photoID: photoA.id, consent: consentA1)
+            XCTFail("Expected photoA edit 400")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+        }
+        XCTAssertEqual(coordinator.lastFailure?.photoID, photoA.id)
+        XCTAssertEqual(coordinator.lastFailure?.stepIndex, 2)
+
+        // 新一張相片 (photoB) 開始並取消時，須清除舊階段與舊失敗紀錄及暫存
+        let gate = PoseTestStepGate()
+        let gatedImageClient = RecordingImageEnhancingClient { _, _ in
+            await gate.waitIfArmed()
+            return EnhancedImageResult(imageData: orig.pngData, mimeType: "image/png")
+        }
+        let gatedStructured = RecordingStructuredVisionClient { _, _ in
+            PosePipelineFixtures.makeValidPlan()
+        }
+        let gatedCoord = makeCoordinator(
+            bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis),
+            imageClient: gatedImageClient,
+            structuredClient: gatedStructured
+        )
+
+        // 先令 photoA 在 gatedCoord 失敗
+        let failStructured = RecordingStructuredVisionClient { _, _ in
+            throw AIError.rejected(status: 400, category: .invalidRequest)
+        }
+        let cleanupCoord = makeCoordinator(
+            bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis),
+            imageClient: gatedImageClient,
+            structuredClient: failStructured
+        )
+        let pfFailA = try await cleanupCoord.preflightPose(photoID: photoA.id)
+        let consentFailA = try PoseRunConsent(photoID: photoA.id, preflight: pfFailA, route: .direct)
+        _ = try? await cleanupCoord.runPose(photoID: photoA.id, consent: consentFailA)
+        XCTAssertEqual(cleanupCoord.lastFailure?.photoID, photoA.id)
+
+        // photoA 取消後立即清走舊失敗與階段
+        cleanupCoord.cancel(photoID: photoA.id)
+        XCTAssertNil(cleanupCoord.lastFailure)
+        XCTAssertNil(cleanupCoord.lastFailure(for: photoA.id))
+        XCTAssertNil(cleanupCoord.poseStageByPhotoID[photoA.id])
+        XCTAssertTrue(cleanupCoord.candidateStore.storedRunIDs().isEmpty)
+
+        // 用 gatedCoord 測 photoB 中途取消：先製造失敗再重跑並取消
+        await gate.arm()
+        let pfB = try await gatedCoord.preflightPose(photoID: photoB.id)
+        let consentB = try PoseRunConsent(photoID: photoB.id, preflight: pfB, route: .direct)
+        let taskB = Task {
+            try await gatedCoord.runPose(photoID: photoB.id, consent: consentB)
+        }
+        await gate.waitUntilEntered()
+        gatedCoord.cancel(photoID: photoB.id)
+        await gate.release()
+        do {
+            _ = try await taskB.value
+            XCTFail("Expected AIError.cancelled")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+        XCTAssertNil(gatedCoord.lastFailure)
+        XCTAssertNil(gatedCoord.lastFailure(for: photoB.id))
+        XCTAssertNil(gatedCoord.poseStageByPhotoID[photoB.id])
+        XCTAssertTrue(gatedCoord.candidateStore.storedRunIDs().isEmpty)
+
+        // 先令 photoA 於 coordinator 失敗，再讓 photoB 在同一個 coordinator 開始時清除舊 global lastFailure
+        let pfB2 = try await coordinator.preflightPose(photoID: photoB.id)
+        let consentB2 = try PoseRunConsent(photoID: photoB.id, preflight: pfB2, route: .direct)
+        do {
+            _ = try await coordinator.runPose(photoID: photoB.id, consent: consentB2)
+        } catch {}
+        XCTAssertEqual(coordinator.lastFailure?.photoID, photoB.id)
+        coordinator.cancel(photoID: photoB.id)
+        XCTAssertNil(coordinator.lastFailure)
+        XCTAssertNil(coordinator.lastFailure(for: photoB.id))
+    }
+
+    /// 僅使用合成 mock fixture，直接驗證 `PosePipeline.execute` 於編輯、驗收及並行錯序時拋出 `PosePipelineStageError`。
+    func testDirectPosePipelineStageErrorsForEditJudgeAndOutOfOrderParallel() async throws {
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig = pair.original
+        let cand = pair.candidate
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        let gateFacts: PoseGateFacts = {
+            guard case .eligible(let facts) = PoseInputGate.evaluate(orig.analyzed.analysis, intent: .posture) else {
+                fatalError("Expected eligible facts")
+            }
+            return facts
+        }()
+
+        let planEnv = try PosePipelineFixtures.makeStructuredEnvelopeData(payloadObject: PosePipelineFixtures.makePlanDictionary())
+        let editEnv = try PosePipelineFixtures.makeImageEnvelopeData(imageData: cand.pngData, mimeType: "image/png")
+        let editField400 = Data(#"{"error":{"code":"invalid_request_error","message":"Bad field","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"response_format.mime_type"}]}]}}"#.utf8)
+        let judgeUnlocated400 = Data(#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Opaque error"}}"#.utf8)
+
+        // 1. 直接呼叫 PosePipeline.execute 觸發 editing 400
+        let editStore = PoseCandidateStore(baseDirectory: tempDir)
+        MockURLProtocol.setHandler { request, bodyData in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            if (responseFormat["type"] as? String) == "image" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, editField400)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnv)
+        }
+        do {
+            _ = try await PosePipeline.execute(
+                runID: UUID(),
+                photoID: photo.id,
+                intent: .posture,
+                originalFilename: photo.originalFilename,
+                originalDigest: EnhancementCoordinator.sha256Hex(for: orig.pngData),
+                fingerprint: "fp-edit",
+                signature: ProtectedPoseSignature.make(intent: .posture),
+                masterEnabled: true,
+                options: photo.options,
+                originalUpright: orig.analyzed.image,
+                originalAnalysis: orig.analyzed.analysis,
+                gateFacts: gateFacts,
+                route: .direct,
+                apiKey: "AIza-MOCK",
+                budget: PoseRequestBudget(totalMax: 3, perPhotoMax: 3),
+                structuredClient: structuredClient,
+                imageClient: imageClient,
+                bodyAnalyzer: ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis),
+                candidateStore: editStore,
+                validateActive: {}
+            )
+            XCTFail("Expected PosePipelineStageError(.editing)")
+        } catch let stageError as PosePipelineStageError {
+            XCTAssertEqual(stageError.stage, .editing)
+            XCTAssertEqual(stageError.aiError, .rejected(status: 400, category: .invalidRequest))
+            XCTAssertEqual(stageError.rejectionDetail, .fieldNotAccepted)
+            XCTAssertTrue((stageError.errorDescription ?? "").contains("生成候選"))
+            XCTAssertTrue((stageError.errorDescription ?? "").contains("HTTP 400"))
+            XCTAssertTrue((stageError.errorDescription ?? "").contains("GEM-REQUEST"))
+        }
+        XCTAssertTrue(editStore.storedRunIDs().isEmpty)
+
+        // 2. 直接呼叫 PosePipeline.execute 觸發 judging 400
+        let judgeStore = PoseCandidateStore(baseDirectory: tempDir)
+        MockURLProtocol.setHandler { request, bodyData in
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(bodyData)) as? [String: Any])
+            let responseFormat = try XCTUnwrap(body["response_format"] as? [String: Any])
+            if (responseFormat["type"] as? String) == "image" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, editEnv)
+            }
+            let required = (responseFormat["schema"] as? [String: Any])?["required"] as? [String] ?? []
+            if required.contains("proposals") {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, planEnv)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, judgeUnlocated400)
+        }
+        do {
+            _ = try await PosePipeline.execute(
+                runID: UUID(),
+                photoID: photo.id,
+                intent: .posture,
+                originalFilename: photo.originalFilename,
+                originalDigest: EnhancementCoordinator.sha256Hex(for: orig.pngData),
+                fingerprint: "fp-judge",
+                signature: ProtectedPoseSignature.make(intent: .posture),
+                masterEnabled: true,
+                options: photo.options,
+                originalUpright: orig.analyzed.image,
+                originalAnalysis: orig.analyzed.analysis,
+                gateFacts: gateFacts,
+                route: .direct,
+                apiKey: "AIza-MOCK",
+                budget: PoseRequestBudget(totalMax: 3, perPhotoMax: 3),
+                structuredClient: structuredClient,
+                imageClient: imageClient,
+                bodyAnalyzer: PosePipelineFixtures.makeMatchingAnalyzer(
+                    [(orig.analyzed.image.cgImage, orig.analyzed.analysis), (cand.analyzed.image.cgImage, cand.analyzed.analysis)],
+                    fallback: orig.analyzed.analysis
+                ),
+                candidateStore: judgeStore,
+                validateActive: {}
+            )
+            XCTFail("Expected PosePipelineStageError(.judging)")
+        } catch let stageError as PosePipelineStageError {
+            XCTAssertEqual(stageError.stage, .judging)
+            XCTAssertEqual(stageError.aiError, .rejected(status: 400, category: .invalidRequest))
+            XCTAssertEqual(stageError.rejectionDetail, .unlocated)
+            XCTAssertTrue((stageError.errorDescription ?? "").contains("檢查結果"))
+            XCTAssertTrue((stageError.errorDescription ?? "").contains("HTTP 400"))
+            XCTAssertTrue((stageError.errorDescription ?? "").contains("GEM-REQUEST"))
+        }
+        XCTAssertTrue(judgeStore.storedRunIDs().isEmpty)
+    }
+
+    /// 驗證舊 run 被同相片新 run 取代取消後（不論拋出 CancellationError 或 AIError.cancelled），
+    /// 僅清理舊 runID 暫存，絕不清除新 run 的失敗報告、進行中階段或已產生的候選。
+    func testSupersededCancelledRunDoesNotClearNewerRunFailureReport() async throws {
+        let orig = try PosePipelineFixtures.renderSyntheticPortrait(makeTiltedShoulderOriginalSpec())
+        let photo = try libraryStore.add(imageDataList: [orig.pngData])[0]
+        let analyzer = ControllablePoseBodyAnalyzer(analysis: orig.analyzed.analysis)
+
+        // 1. 舊 run A 遭取代後於請求邊界拋出 CancellationError，不可清走新 run B 的 400 報告
+        let gateCancelError = PoseTestStepGate()
+        let structuredCancelError = RecordingStructuredVisionClient { index, _ in
+            if index == 0 {
+                await gateCancelError.waitIfArmed()
+                try Task.checkCancellation()
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            throw AIError.rejected(status: 400, category: .invalidRequest)
+        }
+        let coordCancelError = makeCoordinator(
+            bodyAnalyzer: analyzer,
+            structuredClient: structuredCancelError
+        )
+        let pfA1 = try await coordCancelError.preflightPose(photoID: photo.id)
+        let consentA1 = try PoseRunConsent(photoID: photo.id, preflight: pfA1, route: .direct)
+        let pfB1 = try await coordCancelError.preflightPose(photoID: photo.id)
+        let consentB1 = try PoseRunConsent(photoID: photo.id, preflight: pfB1, route: .direct)
+
+        await gateCancelError.arm()
+        let taskA1 = Task {
+            try await coordCancelError.runPose(photoID: photo.id, consent: consentA1)
+        }
+        await gateCancelError.waitUntilEntered()
+
+        do {
+            _ = try await coordCancelError.runPose(photoID: photo.id, consent: consentB1)
+            XCTFail("Expected HTTP 400 from run B")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+        }
+
+        let failureB1ByPhoto = try XCTUnwrap(coordCancelError.lastFailure(for: photo.id))
+        let failureB1Global = try XCTUnwrap(coordCancelError.lastFailure)
+        XCTAssertEqual(failureB1ByPhoto.error, .rejected(status: 400, category: .invalidRequest))
+        XCTAssertEqual(failureB1Global.error, .rejected(status: 400, category: .invalidRequest))
+
+        await gateCancelError.release()
+        do {
+            _ = try await taskA1.value
+            XCTFail("Expected AIError.cancelled from superseded run A")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertEqual(coordCancelError.lastFailure(for: photo.id), failureB1ByPhoto)
+        XCTAssertEqual(coordCancelError.lastFailure, failureB1Global)
+        XCTAssertNil(coordCancelError.poseStageByPhotoID[photo.id])
+        XCTAssertFalse(coordCancelError.isProcessing(photoID: photo.id))
+        XCTAssertTrue(coordCancelError.candidateStore.storedRunIDs().isEmpty)
+
+        // 2. 舊 run A 遭取代後直接拋出 AIError.cancelled，同樣不可清走新 run B 的 400 報告
+        let gateAICancelled = PoseTestStepGate()
+        let structuredAICancelled = RecordingStructuredVisionClient { index, _ in
+            if index == 0 {
+                await gateAICancelled.waitIfArmed()
+                throw AIError.cancelled
+            }
+            throw AIError.rejected(status: 400, category: .invalidRequest)
+        }
+        let coordAICancelled = makeCoordinator(
+            bodyAnalyzer: analyzer,
+            structuredClient: structuredAICancelled
+        )
+        let pfA2 = try await coordAICancelled.preflightPose(photoID: photo.id)
+        let consentA2 = try PoseRunConsent(photoID: photo.id, preflight: pfA2, route: .direct)
+        let pfB2 = try await coordAICancelled.preflightPose(photoID: photo.id)
+        let consentB2 = try PoseRunConsent(photoID: photo.id, preflight: pfB2, route: .direct)
+
+        await gateAICancelled.arm()
+        let taskA2 = Task {
+            try await coordAICancelled.runPose(photoID: photo.id, consent: consentA2)
+        }
+        await gateAICancelled.waitUntilEntered()
+
+        do {
+            _ = try await coordAICancelled.runPose(photoID: photo.id, consent: consentB2)
+            XCTFail("Expected HTTP 400 from run B2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .rejected(status: 400, category: .invalidRequest))
+        }
+
+        let failureB2ByPhoto = try XCTUnwrap(coordAICancelled.lastFailure(for: photo.id))
+        let failureB2Global = try XCTUnwrap(coordAICancelled.lastFailure)
+        XCTAssertEqual(failureB2ByPhoto.error, .rejected(status: 400, category: .invalidRequest))
+        XCTAssertEqual(failureB2Global.error, .rejected(status: 400, category: .invalidRequest))
+
+        await gateAICancelled.release()
+        do {
+            _ = try await taskA2.value
+            XCTFail("Expected AIError.cancelled from superseded run A2")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertEqual(coordAICancelled.lastFailure(for: photo.id), failureB2ByPhoto)
+        XCTAssertEqual(coordAICancelled.lastFailure, failureB2Global)
+        XCTAssertNil(coordAICancelled.poseStageByPhotoID[photo.id])
+        XCTAssertFalse(coordAICancelled.isProcessing(photoID: photo.id))
+        XCTAssertTrue(coordAICancelled.candidateStore.storedRunIDs().isEmpty)
+
+        // 3. 舊 run A 結束時若新 run B 仍在執行（editing）或已完成並寫入 candidateStore，
+        // 舊 run 僅可清理自身 runID，絕不可清走 B 的階段、處理中狀態或候選暫存
+        let pair = try PosePipelineFixtures.renderPostureImprovementPair(width: 480, height: 640)
+        let orig3 = pair.original
+        let cand3 = pair.candidate
+        let photo3 = try libraryStore.add(imageDataList: [orig3.pngData])[0]
+        let matchingAnalyzer3 = PosePipelineFixtures.makeMatchingAnalyzer(
+            [(orig3.analyzed.image.cgImage, orig3.analyzed.analysis), (cand3.analyzed.image.cgImage, cand3.analyzed.analysis)],
+            fallback: orig3.analyzed.analysis
+        )
+        let gateA3 = PoseTestStepGate()
+        let gateEditB3 = PoseTestStepGate()
+        let structured3 = RecordingStructuredVisionClient { index, call in
+            if index == 0 {
+                await gateA3.waitIfArmed()
+                try Task.checkCancellation()
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            if call.responseTypeName == "PosePlan" {
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            return PosePipelineFixtures.makePassingJudge()
+        }
+        let image3 = RecordingImageEnhancingClient { _, _ in
+            await gateEditB3.waitIfArmed()
+            return EnhancedImageResult(imageData: cand3.pngData, mimeType: "image/png")
+        }
+        let coord3 = makeCoordinator(
+            bodyAnalyzer: matchingAnalyzer3,
+            imageClient: image3,
+            structuredClient: structured3
+        )
+        let pfA3 = try await coord3.preflightPose(photoID: photo3.id)
+        let consentA3 = try PoseRunConsent(photoID: photo3.id, preflight: pfA3, route: .direct)
+        let pfB3 = try await coord3.preflightPose(photoID: photo3.id)
+        let consentB3 = try PoseRunConsent(photoID: photo3.id, preflight: pfB3, route: .direct)
+
+        await gateA3.arm()
+        let taskA3 = Task {
+            try await coord3.runPose(photoID: photo3.id, consent: consentA3)
+        }
+        await gateA3.waitUntilEntered()
+
+        await gateEditB3.arm()
+        let taskB3 = Task {
+            try await coord3.runPose(photoID: photo3.id, consent: consentB3)
+        }
+        await gateEditB3.waitUntilEntered()
+
+        await gateA3.release()
+        do {
+            _ = try await taskA3.value
+            XCTFail("Expected AIError.cancelled from superseded run A3")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+
+        XCTAssertEqual(coord3.poseStageByPhotoID[photo3.id], .editing)
+        XCTAssertTrue(coord3.isProcessing(photoID: photo3.id))
+
+        await gateEditB3.release()
+        let setB3 = try await taskB3.value
+        let candB3ID = try XCTUnwrap(setB3.candidates.first?.id)
+        XCTAssertTrue(coord3.candidateStore.candidateExists(runID: setB3.runID, candidateID: candB3ID))
+        XCTAssertNil(coord3.poseStageByPhotoID[photo3.id])
+        XCTAssertFalse(coord3.isProcessing(photoID: photo3.id))
+
+        // 4. 舊 run A 結束於新 run B 已完成寫入候選之後，僅清理自身 runID，不影響 B 的待選用候選
+        let gateA4 = PoseTestStepGate()
+        let structured4 = RecordingStructuredVisionClient { index, call in
+            if index == 0 {
+                await gateA4.waitIfArmed()
+                try Task.checkCancellation()
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            if call.responseTypeName == "PosePlan" {
+                return PosePipelineFixtures.makeValidPlan()
+            }
+            return PosePipelineFixtures.makePassingJudge()
+        }
+        let image4 = RecordingImageEnhancingClient { _, _ in
+            EnhancedImageResult(imageData: cand3.pngData, mimeType: "image/png")
+        }
+        let coord4 = makeCoordinator(
+            bodyAnalyzer: matchingAnalyzer3,
+            imageClient: image4,
+            structuredClient: structured4
+        )
+        let pfA4 = try await coord4.preflightPose(photoID: photo3.id)
+        let consentA4 = try PoseRunConsent(photoID: photo3.id, preflight: pfA4, route: .direct)
+        let pfB4 = try await coord4.preflightPose(photoID: photo3.id)
+        let consentB4 = try PoseRunConsent(photoID: photo3.id, preflight: pfB4, route: .direct)
+
+        await gateA4.arm()
+        let taskA4 = Task {
+            try await coord4.runPose(photoID: photo3.id, consent: consentA4)
+        }
+        await gateA4.waitUntilEntered()
+
+        let setB4 = try await coord4.runPose(photoID: photo3.id, consent: consentB4)
+        let candB4ID = try XCTUnwrap(setB4.candidates.first?.id)
+        XCTAssertTrue(coord4.candidateStore.candidateExists(runID: setB4.runID, candidateID: candB4ID))
+
+        await gateA4.release()
+        do {
+            _ = try await taskA4.value
+            XCTFail("Expected AIError.cancelled from superseded run A4")
+        } catch let error as AIError {
+            XCTAssertEqual(error, .cancelled)
+        }
+        XCTAssertTrue(coord4.candidateStore.candidateExists(runID: setB4.runID, candidateID: candB4ID))
+        _ = try await coord4.adopt(candidateID: candB4ID, photoID: photo3.id)
+    }
+}
+
+private final class OutOfOrderParallelTracker: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var enteredJudge = false
+
+    var didEnterJudge: Bool {
+        lock.withLock { enteredJudge }
+    }
+
+    func markCandidateOneEnteredJudge() {
+        lock.withLock { enteredJudge = true }
+        semaphore.signal()
+    }
+
+    func waitUntilCandidateOneEntersJudge(timeoutSeconds: TimeInterval) {
+        _ = semaphore.wait(timeout: .now() + timeoutSeconds)
+    }
 }
 
 private final class CountingOriginalStorage: PhotoStoring, @unchecked Sendable {
